@@ -94,7 +94,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Secret redaction only covers values Whim knows about (credential-looking environment variables and the configured API key).
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.
 - Token counts in the CLI are estimates (~4 bytes/token) unless the server reports usage.
-- CI runs the full test suite on Linux, Windows and macOS, but the Unix-specific tests (symlinks, FIFOs, process groups) do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
+- CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - No MCP, plugins, subagents, or parallel tool execution yet.
