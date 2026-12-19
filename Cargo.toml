@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 ctrlc = "3.5"
+fastrand = "2"
 globset = "0.4"
 ignore = "0.4"
 memchr = "2.7"

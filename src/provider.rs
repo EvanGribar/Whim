@@ -1,0 +1,731 @@
+//! Model providers: an OpenAI-compatible HTTP client (streaming and not) and a
+//! deterministic scripted provider for tests.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use crate::message::{Message, ToolCall};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// Prompt tokens served from the server's prefix cache (llama.cpp `timings.cache_n`
+    /// or OpenAI `prompt_tokens_details.cached_tokens`).
+    pub cache_n: u64,
+    /// Prompt tokens actually evaluated (llama.cpp `timings.prompt_n`).
+    pub prompt_n: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelResponse {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Usage,
+    pub finish_reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderError {
+    Http { status: u16, detail: String },
+    Connection(String),
+    Malformed(String),
+    Interrupted,
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProviderError::Http { status, detail } => write!(f, "HTTP {status}: {detail}"),
+            ProviderError::Connection(m) => write!(f, "connection failed: {m}"),
+            ProviderError::Malformed(m) => write!(f, "malformed response: {m}"),
+            ProviderError::Interrupted => write!(f, "interrupted"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+/// Called with each text delta as it arrives (streaming providers only).
+pub type TextSink<'a> = &'a mut dyn FnMut(&str);
+
+pub trait Provider: Send {
+    fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[Value],
+        on_text: TextSink<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ModelResponse, ProviderError>;
+}
+
+// ---------- robust response parsing ----------
+
+fn as_u64(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn parse_usage(body: &Value) -> Usage {
+    let usage = body.get("usage").filter(|u| u.is_object());
+    let timings = body.get("timings").filter(|t| t.is_object());
+    let cached = usage
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(|d| d.get("cached_tokens"));
+    Usage {
+        prompt_tokens: as_u64(usage.and_then(|u| u.get("prompt_tokens"))),
+        completion_tokens: as_u64(usage.and_then(|u| u.get("completion_tokens"))),
+        cache_n: match timings.and_then(|t| t.get("cache_n")) {
+            Some(v) => as_u64(Some(v)),
+            None => as_u64(cached),
+        },
+        prompt_n: as_u64(timings.and_then(|t| t.get("prompt_n"))),
+    }
+}
+
+fn content_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        // Some servers return content as an array of parts.
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str).or_else(|| p.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn arguments_text(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        // Non-standard servers sometimes return an object; keep it as JSON text.
+        Some(other) => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Assign unique, non-empty call IDs (servers may omit or repeat them).
+fn unique_ids(calls: &mut [ToolCall]) {
+    let mut seen = std::collections::HashSet::new();
+    for (i, c) in calls.iter_mut().enumerate() {
+        if c.id.is_empty() || !seen.insert(c.id.clone()) {
+            let mut n = i;
+            loop {
+                let candidate = format!("call_{n}");
+                if seen.insert(candidate.clone()) {
+                    c.id = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+    }
+}
+
+/// Parse a non-streaming chat completion body, rejecting structural problems
+/// with a clear error instead of panicking or silently returning nothing.
+pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ProviderError::Malformed("response is not a JSON object".into()))?;
+    if let Some(err) = obj.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        return Err(ProviderError::Malformed(format!(
+            "server error: {}",
+            crate::text::clip(&msg, 500)
+        )));
+    }
+    let choice = obj
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(Value::as_object)
+        .ok_or_else(|| ProviderError::Malformed("missing choices[0]".into()))?;
+    let empty = Map::new();
+    let message = choice
+        .get("message")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let content = content_text(message.get("content"));
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for tc in calls {
+            let Some(tc) = tc.as_object() else { continue };
+            let func = tc
+                .get("function")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let name = func
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            tool_calls.push(ToolCall::from_raw(
+                id,
+                name,
+                &arguments_text(func.get("arguments")),
+            ));
+        }
+    }
+    unique_ids(&mut tool_calls);
+    Ok(ModelResponse {
+        content,
+        tool_calls,
+        usage: parse_usage(body),
+        finish_reason: choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("stop")
+            .to_string(),
+    })
+}
+
+/// Incrementally assembles streamed chat-completion chunks (SSE `data:` payloads).
+#[derive(Debug, Default)]
+pub struct StreamAssembler {
+    content: String,
+    calls: BTreeMap<u64, (String, String, String)>, // index -> (id, name, arguments)
+    finish_reason: Option<String>,
+    usage: Usage,
+    pub max_bytes: usize,
+    bytes: usize,
+}
+
+impl StreamAssembler {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            ..Default::default()
+        }
+    }
+
+    /// Feed one parsed chunk; returns the text delta (if any) for display.
+    pub fn feed(&mut self, chunk: &Value) -> Result<Option<String>, ProviderError> {
+        if let Some(err) = chunk.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| err.to_string());
+            return Err(ProviderError::Malformed(format!(
+                "server error: {}",
+                crate::text::clip(&msg, 500)
+            )));
+        }
+        let u = parse_usage(chunk);
+        if u != Usage::default() {
+            // Usage arrives in the final chunk; keep the most complete values.
+            self.usage.prompt_tokens = self.usage.prompt_tokens.max(u.prompt_tokens);
+            self.usage.completion_tokens = self.usage.completion_tokens.max(u.completion_tokens);
+            self.usage.cache_n = self.usage.cache_n.max(u.cache_n);
+            self.usage.prompt_n = self.usage.prompt_n.max(u.prompt_n);
+        }
+        let Some(choice) = chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        else {
+            return Ok(None);
+        };
+        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(fr.to_string());
+        }
+        let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
+            return Ok(None);
+        };
+        let text = content_text(delta.get("content"));
+        self.bytes += text.len();
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for (pos, tc) in calls.iter().enumerate() {
+                let idx = tc
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pos as u64);
+                let entry = self.calls.entry(idx).or_default();
+                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                    if entry.0.is_empty() {
+                        entry.0 = id.to_string();
+                    }
+                }
+                if let Some(func) = tc.get("function") {
+                    if let Some(name) = func.get("name").and_then(Value::as_str) {
+                        // Most servers send the name once; some repeat it in every chunk.
+                        if entry.1.is_empty() {
+                            entry.1 = name.to_string();
+                        } else if entry.1 != name {
+                            entry.1.push_str(name);
+                        }
+                    }
+                    let args = arguments_text(func.get("arguments"));
+                    self.bytes += args.len();
+                    entry.2.push_str(&args);
+                }
+            }
+        }
+        if self.max_bytes > 0 && self.bytes > self.max_bytes {
+            return Err(ProviderError::Malformed(format!(
+                "streamed response exceeded {} bytes",
+                self.max_bytes
+            )));
+        }
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            self.content.push_str(&text);
+            Ok(Some(text))
+        }
+    }
+
+    pub fn finish(self) -> ModelResponse {
+        let mut tool_calls: Vec<ToolCall> = self
+            .calls
+            .into_values()
+            .filter(|(_, name, _)| !name.trim().is_empty())
+            .map(|(id, name, args)| ToolCall::from_raw(id, name.trim(), &args))
+            .collect();
+        unique_ids(&mut tool_calls);
+        ModelResponse {
+            content: self.content,
+            tool_calls,
+            usage: self.usage,
+            finish_reason: self.finish_reason.unwrap_or_else(|| "stop".into()),
+        }
+    }
+}
+
+// ---------- OpenAI-compatible HTTP provider ----------
+
+#[derive(Debug, Clone)]
+pub struct OpenAiConfig {
+    pub base_url: String,
+    pub model: String,
+    /// Sent only to the configured base URL; never logged or persisted.
+    pub api_key: Option<String>,
+    pub temperature: f64,
+    pub max_tokens: u32,
+    pub seed: Option<i64>,
+    /// llama.cpp prefix-cache hint; only sent to loopback servers.
+    pub cache_prompt: bool,
+    pub stream: bool,
+    pub connect_timeout: Duration,
+    /// Maximum idle time waiting for response bytes (prompt evaluation on CPU can be slow).
+    pub read_timeout: Duration,
+    pub max_response_bytes: u64,
+}
+
+impl Default for OpenAiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "local".into(),
+            api_key: None,
+            temperature: 0.0,
+            max_tokens: 2048,
+            seed: Some(0),
+            cache_prompt: true,
+            stream: true,
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(600),
+            max_response_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+/// Host part of an http(s) URL, lowercased, without port or brackets.
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(stripped) = hostport.strip_prefix('[') {
+        stripped.split(']').next()?
+    } else {
+        hostport.split(':').next()?
+    };
+    Some(host.to_ascii_lowercase())
+}
+
+pub fn is_loopback_url(url: &str) -> bool {
+    match url_host(url) {
+        Some(h) => {
+            h == "localhost"
+                || h.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
+}
+
+pub struct OpenAiProvider {
+    cfg: OpenAiConfig,
+    agent: ureq::Agent,
+}
+
+fn install_crypto_provider() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+impl OpenAiProvider {
+    pub fn new(cfg: OpenAiConfig) -> Self {
+        install_crypto_provider();
+        let loopback = is_loopback_url(&cfg.base_url);
+        let mut builder = ureq::Agent::config_builder()
+            // Never follow redirects: they could forward the Authorization header
+            // (and the prompt, which contains workspace code) to another host.
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(cfg.connect_timeout))
+            .timeout_per_read(Some(cfg.read_timeout))
+            .user_agent("whim");
+        if loopback {
+            // Local inference must not be routed through an environment proxy.
+            builder = builder.proxy(None);
+        }
+        let agent: ureq::Agent = builder.build().into();
+        Self { cfg, agent }
+    }
+
+    pub fn config(&self) -> &OpenAiConfig {
+        &self.cfg
+    }
+
+    pub fn build_payload(&self, messages: &[Message], tools: &[Value]) -> Value {
+        let mut payload = json!({
+            "model": self.cfg.model,
+            "messages": messages,
+            "temperature": self.cfg.temperature,
+            "max_tokens": self.cfg.max_tokens,
+            "stream": self.cfg.stream,
+        });
+        if !tools.is_empty() {
+            payload["tools"] = Value::Array(tools.to_vec());
+            payload["tool_choice"] = json!("auto");
+        }
+        if let Some(seed) = self.cfg.seed {
+            payload["seed"] = json!(seed);
+        }
+        if self.cfg.stream {
+            payload["stream_options"] = json!({"include_usage": true});
+        }
+        if self.cfg.cache_prompt && is_loopback_url(&self.cfg.base_url) {
+            payload["cache_prompt"] = json!(true);
+        }
+        payload
+    }
+
+    fn read_error_detail(reader: &mut impl Read) -> String {
+        let mut buf = Vec::new();
+        let _ = reader.take(2000).read_to_end(&mut buf);
+        crate::text::clip(String::from_utf8_lossy(&buf).trim(), 500)
+    }
+}
+
+impl Provider for OpenAiProvider {
+    fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[Value],
+        on_text: TextSink<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ModelResponse, ProviderError> {
+        let url = format!(
+            "{}/chat/completions",
+            self.cfg.base_url.trim_end_matches('/')
+        );
+        let body = serde_json::to_vec(&self.build_payload(messages, tools))
+            .map_err(|e| ProviderError::Malformed(e.to_string()))?;
+        let mut req = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/json");
+        if let Some(key) = self.cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        let resp = req
+            .send(&body[..])
+            .map_err(|e| ProviderError::Connection(format!("{url}: {e}")))?;
+        let status = resp.status().as_u16();
+        let mut reader = resp
+            .into_body()
+            .into_with_config()
+            .limit(self.cfg.max_response_bytes)
+            .reader();
+        if (300..400).contains(&status) {
+            return Err(ProviderError::Http {
+                status,
+                detail: "redirects are not followed; set --base-url to the final URL".into(),
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(ProviderError::Http {
+                status,
+                detail: Self::read_error_detail(&mut reader),
+            });
+        }
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+
+        if !self.cfg.stream {
+            let mut raw = Vec::new();
+            reader
+                .read_to_end(&mut raw)
+                .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            if is_cancelled() {
+                return Err(ProviderError::Interrupted);
+            }
+            let v: Value = serde_json::from_slice(&raw)
+                .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
+            return parse_completion(&v);
+        }
+
+        let mut asm = StreamAssembler::new(self.cfg.max_response_bytes as usize);
+        let mut lines = BufReader::new(reader);
+        let mut line = Vec::new();
+        let mut saw_data = false;
+        loop {
+            if is_cancelled() {
+                return Err(ProviderError::Interrupted);
+            }
+            line.clear();
+            let n = (&mut lines)
+                .take(1 << 20)
+                .read_until(b'\n', &mut line)
+                .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            if !line.ends_with(b"\n") && n >= 1 << 20 {
+                return Err(ProviderError::Malformed("SSE line exceeds 1 MiB".into()));
+            }
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim();
+            if text.is_empty() || text.starts_with(':') {
+                continue;
+            }
+            let Some(data) = text.strip_prefix("data:") else {
+                // A server that ignored stream=true and returned a plain JSON body.
+                if !saw_data && text.starts_with('{') {
+                    let mut rest = text.to_string();
+                    lines
+                        .read_to_string(&mut rest)
+                        .map_err(|e| ProviderError::Connection(e.to_string()))?;
+                    let v: Value = serde_json::from_str(&rest)
+                        .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
+                    return parse_completion(&v);
+                }
+                continue; // event:, id:, retry: fields
+            };
+            let data = data.trim();
+            saw_data = true;
+            if data == "[DONE]" {
+                break;
+            }
+            let chunk: Value = serde_json::from_str(data)
+                .map_err(|e| ProviderError::Malformed(format!("invalid stream chunk: {e}")))?;
+            if let Some(delta) = asm.feed(&chunk)? {
+                on_text(&delta);
+            }
+        }
+        if !saw_data {
+            return Err(ProviderError::Malformed("empty stream".into()));
+        }
+        Ok(asm.finish())
+    }
+}
+
+// ---------- scripted provider ----------
+
+/// Deterministic provider for tests: returns queued responses in order and
+/// records every request it receives.
+#[derive(Clone, Default)]
+pub struct ScriptedProvider {
+    responses: Arc<Mutex<VecDeque<Result<ModelResponse, ProviderError>>>>,
+    pub requests: Arc<Mutex<Vec<(Vec<Message>, Vec<Value>)>>>,
+}
+
+impl ScriptedProvider {
+    pub fn new(responses: Vec<ModelResponse>) -> Self {
+        Self::with_results(responses.into_iter().map(Ok).collect())
+    }
+
+    pub fn with_results(results: Vec<Result<ModelResponse, ProviderError>>) -> Self {
+        Self {
+            responses: Arc::new(Mutex::new(results.into())),
+            requests: Default::default(),
+        }
+    }
+
+    pub fn tool_names(&self, request: usize) -> Vec<String> {
+        self.requests.lock().unwrap()[request]
+            .1
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
+            .collect()
+    }
+}
+
+impl Provider for ScriptedProvider {
+    fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[Value],
+        on_text: TextSink<'_>,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<ModelResponse, ProviderError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((messages.to_vec(), tools.to_vec()));
+        let next = self.responses.lock().unwrap().pop_front();
+        let resp = next.unwrap_or_else(|| {
+            Ok(ModelResponse {
+                content: "done".into(),
+                finish_reason: "stop".into(),
+                ..Default::default()
+            })
+        })?;
+        if !resp.content.is_empty() {
+            on_text(&resp.content);
+        }
+        Ok(resp)
+    }
+}
+
+/// Convenience constructor for scripted tool-call responses.
+pub fn tool_response(calls: Vec<ToolCall>) -> ModelResponse {
+    ModelResponse {
+        content: String::new(),
+        tool_calls: calls,
+        usage: Usage::default(),
+        finish_reason: "tool_calls".into(),
+    }
+}
+
+pub fn text_response(text: &str) -> ModelResponse {
+    ModelResponse {
+        content: text.into(),
+        tool_calls: vec![],
+        usage: Usage::default(),
+        finish_reason: "stop".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_completion_handles_malformed_shapes() {
+        for bad in [
+            json!([1]),
+            json!({}),
+            json!({"choices": []}),
+            json!({"choices": ["x"]}),
+            json!({"error": {"message": "boom"}}),
+        ] {
+            assert!(parse_completion(&bad).is_err(), "{bad}");
+        }
+        let odd = json!({
+            "choices": [{"message": {"content": [{"type": "text", "text": "hi"}], "tool_calls": [
+                "garbage",
+                {"function": {"name": "read", "arguments": "{\"path\": "}},
+                {"id": "dup", "function": {"name": "read", "arguments": {"path": "a"}}},
+                {"id": "dup", "function": {"name": "find", "arguments": null}},
+                {"function": {"name": ""}}
+            ]}}],
+            "usage": {"prompt_tokens": "12", "completion_tokens": -1, "prompt_tokens_details": null},
+        });
+        let r = parse_completion(&odd).unwrap();
+        assert_eq!(r.content, "hi");
+        assert_eq!(r.tool_calls.len(), 3);
+        assert!(r.tool_calls[0].parse_error.is_some());
+        assert_eq!(r.tool_calls[1].arguments, json!({"path": "a"}));
+        let ids: std::collections::HashSet<_> = r.tool_calls.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(ids.len(), 3, "ids must be unique: {ids:?}");
+        assert_eq!(r.usage.prompt_tokens, 12);
+        assert_eq!(r.usage.completion_tokens, 0);
+    }
+
+    #[test]
+    fn stream_assembler_builds_interleaved_tool_calls() {
+        let mut a = StreamAssembler::new(0);
+        let chunks = [
+            json!({"choices": [{"delta": {"content": "Let me "}}]}),
+            json!({"choices": [{"delta": {"content": "look."}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c0", "function": {"name": "read", "arguments": "{\"pa"}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "c1", "function": {"name": "find", "arguments": ""}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "th\": \"a.rs\"}"}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"arguments": "{\"glob\": \"*.rs\"}"}}]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 9}, "timings": {"cache_n": 40, "prompt_n": 10}}),
+        ];
+        let mut shown = String::new();
+        for c in &chunks {
+            if let Some(t) = a.feed(c).unwrap() {
+                shown.push_str(&t);
+            }
+        }
+        let r = a.finish();
+        assert_eq!(shown, "Let me look.");
+        assert_eq!(r.content, "Let me look.");
+        assert_eq!(r.finish_reason, "tool_calls");
+        assert_eq!(r.tool_calls.len(), 2);
+        assert_eq!(r.tool_calls[0].arguments, json!({"path": "a.rs"}));
+        assert_eq!(r.tool_calls[1].arguments, json!({"glob": "*.rs"}));
+        assert_eq!(
+            r.usage,
+            Usage {
+                prompt_tokens: 50,
+                completion_tokens: 9,
+                cache_n: 40,
+                prompt_n: 10
+            }
+        );
+    }
+
+    #[test]
+    fn stream_size_limit() {
+        let mut a = StreamAssembler::new(10);
+        assert!(
+            a.feed(&json!({"choices": [{"delta": {"content": "0123456789abc"}}]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn loopback_detection() {
+        assert!(is_loopback_url("http://127.0.0.1:8080/v1"));
+        assert!(is_loopback_url("http://localhost:11434/v1"));
+        assert!(is_loopback_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
+        assert!(!is_loopback_url("http://127.0.0.1.evil.com/v1"));
+        assert!(!is_loopback_url("http://localhost@evil.com/v1"));
+    }
+}
