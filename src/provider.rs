@@ -283,14 +283,14 @@ impl StreamAssembler {
                     )));
                 }
                 let entry = self.calls.entry(idx).or_default();
-                if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                    if entry.0.is_empty() {
-                        if id.len() > MAX_ID_BYTES {
-                            return Err(ProviderError::Malformed("tool call id too long".into()));
-                        }
-                        self.bytes += id.len();
-                        entry.0 = id.to_string();
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && entry.0.is_empty()
+                {
+                    if id.len() > MAX_ID_BYTES {
+                        return Err(ProviderError::Malformed("tool call id too long".into()));
                     }
+                    self.bytes += id.len();
+                    entry.0 = id.to_string();
                 }
                 if let Some(func) = tc.get("function") {
                     if let Some(name) = func.get("name").and_then(Value::as_str) {
@@ -616,10 +616,10 @@ fn http_exchange(
         }
         let chunk: Value = serde_json::from_str(data)
             .map_err(|e| ProviderError::Malformed(format!("invalid stream chunk: {e}")))?;
-        if let Some(delta) = asm.feed(&chunk)? {
-            if tx.send(WorkerMsg::Text(delta)).is_err() {
-                return Err(ProviderError::Interrupted);
-            }
+        if let Some(delta) = asm.feed(&chunk)?
+            && tx.send(WorkerMsg::Text(delta)).is_err()
+        {
+            return Err(ProviderError::Interrupted);
         }
     }
     if !saw_data {

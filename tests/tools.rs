@@ -392,10 +392,22 @@ fn unknown_tool_lists_available() {
 fn parity_parent_traversal_is_a_boundary_error() {
     let mut fx = Fx::new();
     for tool in ["read", "edit", "write"] {
-        let r = fx.run(tool, json!({"path": "../secret.txt", "old": "a", "new": "b", "content": "x"}));
-        assert_eq!(r.error_class, ErrorClass::PathBoundary, "{tool}: {}", r.text);
+        let r = fx.run(
+            tool,
+            json!({"path": "../secret.txt", "old": "a", "new": "b", "content": "x"}),
+        );
+        assert_eq!(
+            r.error_class,
+            ErrorClass::PathBoundary,
+            "{tool}: {}",
+            r.text
+        );
     }
-    assert_eq!(fx.run("find", json!({"pattern": "x", "path": ".."})).error_class, ErrorClass::PathBoundary);
+    assert_eq!(
+        fx.run("find", json!({"pattern": "x", "path": ".."}))
+            .error_class,
+        ErrorClass::PathBoundary
+    );
 }
 
 #[test]
@@ -424,7 +436,11 @@ fn parity_read_pages_in_200_line_windows() {
     let body: String = (1..=450).map(|i| format!("line {i}\n")).collect();
     fs::write(fx.path("long.txt"), body).unwrap();
     let r = fx.run("read", json!({"path": "long.txt"}));
-    assert!(r.text.starts_with("[long.txt L1-200/450]"), "{}", &r.text[..40]);
+    assert!(
+        r.text.starts_with("[long.txt L1-200/450]"),
+        "{}",
+        &r.text[..40]
+    );
     assert!(r.text.contains("pass start=201"));
     let r = fx.run("read", json!({"path": "long.txt", "start": 401}));
     assert!(r.text.starts_with("[long.txt L401-450/450]"));

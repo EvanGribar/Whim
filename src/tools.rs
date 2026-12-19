@@ -287,13 +287,13 @@ impl ToolRegistry {
         if name == LOAD_TOOLS {
             return self.load_tools(obj);
         }
-        if let Some(cap) = self.specs[idx].capability {
-            if let Err(reason) = perms.check(cap, name, args) {
-                return ToolOutput::err(
-                    ErrorClass::PermissionDenied,
-                    format!("error: permission denied: {reason}"),
-                );
-            }
+        if let Some(cap) = self.specs[idx].capability
+            && let Err(reason) = perms.check(cap, name, args)
+        {
+            return ToolOutput::err(
+                ErrorClass::PermissionDenied,
+                format!("error: permission denied: {reason}"),
+            );
         }
         // A known-but-inactive tool called directly is activated for later turns.
         self.active[idx] = true;
@@ -868,12 +868,12 @@ fn handle_write(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         }
         Ok(_) => {
             // Preserve the existing file's encoding/BOM and newline style.
-            if let Ok((mut f, _)) = env.ws.open_file(&real) {
-                if let Ok(head) = read_head(&mut f, fileio::BINARY_SNIFF_BYTES) {
-                    encoding = Encoding::sniff(&head);
-                    if fileio::detect_newline(&head) == Newline::CrLf && !text.contains("\r\n") {
-                        text = fileio::to_newline(&text, Newline::CrLf);
-                    }
+            if let Ok((mut f, _)) = env.ws.open_file(&real)
+                && let Ok(head) = read_head(&mut f, fileio::BINARY_SNIFF_BYTES)
+            {
+                encoding = Encoding::sniff(&head);
+                if fileio::detect_newline(&head) == Newline::CrLf && !text.contains("\r\n") {
+                    text = fileio::to_newline(&text, Newline::CrLf);
                 }
             }
             if encoding == Encoding::Utf8Bom {

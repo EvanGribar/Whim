@@ -251,13 +251,12 @@ pub fn resolve(
     } else if let Some(k) = env("WHIM_API_KEY") {
         s.api_key = Some(Secret::new(k));
         s.api_key_env = Some("WHIM_API_KEY".into());
-    } else if let Some((name, origin)) = preset_key_env {
-        if url_origin(&s.base_url).as_deref() == Some(origin.as_str()) {
-            if let Some(k) = env(name) {
-                s.api_key = Some(Secret::new(k));
-                s.api_key_env = Some(name.into());
-            }
-        }
+    } else if let Some((name, origin)) = preset_key_env
+        && url_origin(&s.base_url).as_deref() == Some(origin.as_str())
+        && let Some(k) = env(name)
+    {
+        s.api_key = Some(Secret::new(k));
+        s.api_key_env = Some(name.into());
     }
     s.api_key = s.api_key.filter(|k| !k.expose().is_empty());
     if s.api_key.is_none() {

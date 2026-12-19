@@ -78,13 +78,14 @@ impl ObservationStore {
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(id) = name.strip_suffix(".txt") {
-                if valid_obs_id(id) && e.file_type().is_ok_and(|t| t.is_file()) {
-                    if let Ok(n) = id[4..].parse::<u32>() {
-                        self.counter = self.counter.max(n);
-                    }
-                    self.known.insert(id.to_string());
+            if let Some(id) = name.strip_suffix(".txt")
+                && valid_obs_id(id)
+                && e.file_type().is_ok_and(|t| t.is_file())
+            {
+                if let Ok(n) = id[4..].parse::<u32>() {
+                    self.counter = self.counter.max(n);
                 }
+                self.known.insert(id.to_string());
             }
         }
     }

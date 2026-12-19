@@ -59,11 +59,11 @@ pub fn bigram_similarity(a: &str, b: &str) -> f64 {
     }
     let mut hits = 0;
     for w in bb.windows(2) {
-        if let Some(c) = grams.get_mut(&(w[0], w[1])) {
-            if *c > 0 {
-                *c -= 1;
-                hits += 1;
-            }
+        if let Some(c) = grams.get_mut(&(w[0], w[1]))
+            && *c > 0
+        {
+            *c -= 1;
+            hits += 1;
         }
     }
     (2.0 * hits as f64) / ((ab.len() - 1 + bb.len() - 1) as f64)

@@ -147,24 +147,24 @@ impl Default for LoopGuard {
 impl LoopGuard {
     pub fn pre_check(&mut self, tool: &str, args: &Value) -> Decision {
         let fp = fingerprint(tool, args);
-        if let Some(&(epoch, count)) = self.failed_at.get(&fp) {
-            if epoch == self.epoch {
-                self.interventions += 1;
-                if count >= self.max_identical_repeats {
-                    return Decision {
-                        action: Action::Stop,
-                        reason: format!("repeated_failure:{tool} ({}x unchanged)", count + 1),
-                        hint: hint_for(tool, ErrorClass::None),
-                    };
-                }
+        if let Some(&(epoch, count)) = self.failed_at.get(&fp)
+            && epoch == self.epoch
+        {
+            self.interventions += 1;
+            if count >= self.max_identical_repeats {
                 return Decision {
-                    action: Action::Block,
-                    reason: format!(
-                        "identical failed `{tool}` call blocked (no successful changes since it failed)"
-                    ),
+                    action: Action::Stop,
+                    reason: format!("repeated_failure:{tool} ({}x unchanged)", count + 1),
                     hint: hint_for(tool, ErrorClass::None),
                 };
             }
+            return Decision {
+                action: Action::Block,
+                reason: format!(
+                    "identical failed `{tool}` call blocked (no successful changes since it failed)"
+                ),
+                hint: hint_for(tool, ErrorClass::None),
+            };
         }
         Decision::allow()
     }

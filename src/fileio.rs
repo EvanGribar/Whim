@@ -114,11 +114,13 @@ impl TextBody {
         let body = match encoding {
             Encoding::Utf8 | Encoding::Utf8Bom => rest.to_vec(),
             Encoding::Utf16Le | Encoding::Utf16Be => {
-                if rest.len() % 2 != 0 {
+                if !rest.len().is_multiple_of(2) {
                     return Err("malformed UTF-16 (odd byte count)".into());
                 }
                 let units: Vec<u16> = rest
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| {
                         if encoding == Encoding::Utf16Le {
                             u16::from_le_bytes([c[0], c[1]])
