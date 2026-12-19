@@ -309,9 +309,13 @@ mod tests {
         assert!(matches!(w.resolve("../x"), Err(PathError::Escape(_))));
         assert!(matches!(w.resolve("  "), Err(PathError::Invalid(_))));
         assert!(matches!(w.resolve("a\0b"), Err(PathError::Invalid(_))));
+        // Unix walks `..` through the filesystem, so a `..` after a missing
+        // directory is refused as invalid. Windows collapses `..` lexically
+        // before touching the disk (as it also does when opening), so the same
+        // path resolves outside the root and is refused as an escape.
         assert!(matches!(
             w.resolve("missing/../../x"),
-            Err(PathError::Invalid(_))
+            Err(PathError::Invalid(_) | PathError::Escape(_))
         ));
     }
 
