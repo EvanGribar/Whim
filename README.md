@@ -60,7 +60,7 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
 | `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
 | `custom` | `--base-url` | `--api-key-env VAR` or `WHIM_API_KEY` |
 
-API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file, never accepted on the command line, and a key for one provider is never sent to another endpoint (for example, `OPENAI_API_KEY` is not sent to a local server).
+API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file and never accepted on the command line. A preset's variable is only used for that preset's exact origin: `--provider openai --base-url https://other.example/v1` does **not** send `OPENAI_API_KEY`, and it is never sent to a local server. Any key is refused over plain `http://` to a non-loopback host unless you pass `--allow-insecure-http`.
 
 ## What is implemented
 
@@ -68,14 +68,15 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 
 **File safety and fidelity**
 - Every path is canonicalized (symlinks, junctions) and must stay inside the workspace; this includes each file `find` discovers. Directory symlinks are never followed during search; file symlinks are only read when their target is inside the workspace.
-- Files are opened with `O_NOFOLLOW | O_NONBLOCK` on Unix, must be regular files (FIFOs and devices are skipped, not hung on), and are re-checked after opening.
+- Files are opened without following a final symlink (`O_NOFOLLOW | O_NONBLOCK` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), must be regular files (FIFOs and devices are skipped, not hung on), and after opening the path must still resolve inside the workspace to the same file (device+inode / volume+file index).
 - Writes are atomic: an unpredictable temp file created with `O_EXCL`, fsync'd, then renamed. Permission bits are preserved.
 - Edits operate on raw bytes: BOMs, CRLF line endings, invalid UTF-8 and unrelated content are preserved exactly; UTF-16 files (with BOM) round-trip; an LF snippet from the model matches a CRLF file.
 - Reads and searches are incremental with per-line, per-file, hit-count and time limits, and honor `.gitignore`, `.ignore` and `.git/info/exclude`.
 
 **Execution**
 - Explicit permission policy per capability: `exec` (shell) and `write` (file changes), each `allow`, `ask`, or `deny`. Defaults: `exec=ask`, `write=allow`. With no terminal to ask, `ask` means refuse.
-- stdout and stderr are drained while the command runs into bounded head+tail buffers, so memory stays bounded however much a command prints. Timeouts and interrupts kill the whole process group (process tree on Windows).
+- stdout and stderr are drained while the command runs into bounded head+tail buffers, so memory stays bounded however much a command prints.
+- Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call). Unix uses `poll(2)` with no helper threads.
 - Environment variables whose names look like credentials are removed from child processes.
 
 **Runtime**
@@ -84,7 +85,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable. Context compaction rewrites old tool results to short stubs in infrequent batches and keeps the full text retrievable with `read_obs`.
 - Append-only JSONL event log and an atomically written transcript per session under `.whim/sessions/` (directory mode 0700, files 0600, `.whim/.gitignore` keeps them out of git). Known secret values are redacted from the event log, transcript, and tool output sent to the model.
 - Resume: tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
-- No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint.
+- No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
 
 ## Limitations
 
@@ -93,7 +94,9 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Secret redaction only covers values Whim knows about (credential-looking environment variables and the configured API key).
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.
 - Token counts in the CLI are estimates (~4 bytes/token) unless the server reports usage.
-- Tests run on Linux. The crate cross-compiles for Windows (`x86_64-pc-windows-gnu`, checked with no warnings), but the Windows paths (process-tree kill via `taskkill`, `cmd /C`, `%APPDATA%` config) and macOS have not been run yet.
+- CI runs the full test suite on Linux, Windows and macOS, but the Unix-specific tests (symlinks, FIFOs, process groups) do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
+- A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
+- After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - No MCP, plugins, subagents, or parallel tool execution yet.
 
 ## Measurements so far
@@ -112,9 +115,10 @@ These motivate the design but are not established results:
 ```sh
 cargo test                 # unit, integration and CLI tests; no model or network needed
 cargo clippy --all-targets
+cargo fmt --check
 ```
 
-Tests use a scripted provider and in-process HTTP servers; they never run inference. Regression tests for the PR #2 review findings live in `tests/tools.rs`, `tests/agent.rs`, `tests/provider_http.rs` and the module unit tests.
+Tests use a scripted provider and in-process HTTP servers; they never run inference. CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests on Linux/Windows/macOS, an MSRV check and `cargo audit`. Regression tests for the PR #2 review findings live in `tests/tools.rs`, `tests/agent.rs`, `tests/provider_http.rs` and the module unit tests.
 
 ## Project documents
 
