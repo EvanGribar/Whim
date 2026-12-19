@@ -185,7 +185,7 @@ impl Workspace {
                 self.rel(real)
             )));
         }
-        if !same_file(&meta, &again) {
+        if !same_file(&file, &again) {
             return Err(PathError::Escape(format!(
                 "{} changed while opening",
                 self.rel(real)
@@ -204,10 +204,24 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn open_nofollow(path: &Path) -> io::Result<File> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    // Open the link itself rather than its target, then refuse it if it is one.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(io::Error::other("refusing to follow a symlink or junction"));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(io::Error::other("refusing to follow symlink"));
     }
     File::open(path)
@@ -229,20 +243,46 @@ fn clear_nonblocking(file: &File) {
 #[cfg(not(unix))]
 fn clear_nonblocking(_file: &File) {}
 
+/// Filesystem identity of an open file: (device, inode) on Unix,
+/// (volume serial number, file index) on Windows.
 #[cfg(unix)]
-fn same_file(meta: &Metadata, path: &Path) -> bool {
+pub fn file_id(file: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    match fs::metadata(path) {
-        Ok(m) => m.dev() == meta.dev() && m.ino() == meta.ino(),
-        Err(_) => false,
+    let m = file.metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+pub fn file_id(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: valid open handle and a properly sized out-parameter.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            info.dwVolumeSerialNumber as u64,
+            ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        ))
     }
 }
 
-#[cfg(not(unix))]
-fn same_file(meta: &Metadata, path: &Path) -> bool {
-    match fs::metadata(path) {
-        Ok(m) => m.len() == meta.len() && m.is_file(),
-        Err(_) => false,
+#[cfg(not(any(unix, windows)))]
+pub fn file_id(_file: &File) -> io::Result<(u64, u64)> {
+    Err(io::Error::other(
+        "file identity is not supported on this platform",
+    ))
+}
+
+/// True when `path` currently refers to the same file as the open `file`.
+fn same_file(file: &File, path: &Path) -> bool {
+    match (file_id(file), File::open(path).and_then(|f| file_id(&f))) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -306,6 +346,21 @@ mod tests {
         // Dangling link used as a new-file target.
         std::os::unix::fs::symlink("/nonexistent/whim-target", w.root().join("dangling")).unwrap();
         assert!(w.resolve("dangling").is_err());
+    }
+
+    #[test]
+    fn file_identity_distinguishes_same_size_files() {
+        let (_d, w) = ws();
+        fs::write(w.root().join("a.txt"), "same-size-1").unwrap();
+        fs::write(w.root().join("b.txt"), "same-size-2").unwrap();
+        let a = File::open(w.root().join("a.txt")).unwrap();
+        assert!(same_file(&a, &w.root().join("a.txt")));
+        assert!(
+            !same_file(&a, &w.root().join("b.txt")),
+            "equal length must not imply identity"
+        );
+        let (_, meta) = w.open_file(&w.resolve("b.txt").unwrap()).unwrap();
+        assert_eq!(meta.len(), 11);
     }
 
     #[cfg(unix)]
