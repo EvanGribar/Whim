@@ -302,16 +302,14 @@ pub fn atomic_write(ws: &Workspace, target: &Path, data: &[u8]) -> Result<(), Pa
         .map_err(io_err)?;
     tmp.write_all(data).map_err(io_err)?;
     tmp.as_file().sync_all().map_err(io_err)?;
-    match existing_perms {
-        Some(p) => fs::set_permissions(tmp.path(), p).map_err(io_err)?,
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(default_file_mode()))
-                    .map_err(io_err)?;
-            }
-        }
+    // New files get the umask-derived mode (tempfile creates them 0600).
+    #[cfg(unix)]
+    let existing_perms = existing_perms.or_else(|| {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(default_file_mode()))
+    });
+    if let Some(p) = existing_perms {
+        fs::set_permissions(tmp.path(), p).map_err(io_err)?;
     }
     check_parent()?;
     tmp.persist(target).map_err(|e| io_err(e.error))?;
