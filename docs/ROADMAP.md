@@ -23,7 +23,7 @@ Pick **one** mechanism, likely bounded observations + exact source rehydration o
 
 ## Phase 2: minimal usable Whim
 
-A single CLI with local-first setup, session persistence, local-model adapter, optional one remote BYO provider, file/shell tools, security approval and trace export. Build only what must be owned to preserve the proven advantage.
+A single CLI that runs locally, with session persistence, a provider adapter that treats hosted APIs and local servers equally, file/shell tools, security approval and trace export. Build only what must be owned to preserve the proven advantage.
 
 **Exit gate:** completion of real coding tasks, test/diff evidence, crash recovery and safety gates on Windows and at least one other OS. Full run reproducible by another maintainer.
 

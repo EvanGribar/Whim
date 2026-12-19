@@ -1,10 +1,10 @@
 # Whim
 
-**A compact, local-first coding agent runtime, written in Rust.**
+**A compact coding agent runtime, written in Rust, that runs on your machine and works with the model provider you choose, hosted or local.**
 
-> Status: **v0.2.0, active engineering** (December 2026). Whim is usable for everyday coding against a local OpenAI-compatible model server, but it is young: expect rough edges, and read [Limitations](#limitations) before giving it shell access. The Stage 1 ([pilot](evaluation/PILOT.md)) and Stage 2 ([report](evaluation/STAGE2.md)) research findings are preserved verbatim, including negative results. Benchmarking is paused while the runtime is built.
+> Status: **v0.2.0, active engineering** (December 2026). Whim works with any OpenAI-compatible chat-completions endpoint, but it is young: expect rough edges, and read [Limitations](#limitations) before giving it shell access. The Stage 1 ([pilot](evaluation/PILOT.md)) and Stage 2 ([report](evaluation/STAGE2.md)) research findings are preserved verbatim, including negative results. Benchmarking is paused while the runtime is built.
 
-Whim runs on your machine, talks to a model server you choose (llama.cpp, Ollama, LM Studio, vLLM, or a bring-your-own API), and edits code in one workspace directory. There is no Whim server, account, or telemetry.
+Whim runs on your machine and edits code in one workspace directory. The model can be anywhere: a hosted API such as OpenAI or OpenRouter, a local server such as llama.cpp, Ollama, LM Studio or vLLM, or any other OpenAI-compatible endpoint. Whim treats hosted and local providers as equals and does not steer you toward either; pick whichever model does the job. There is no Whim server, account, or telemetry: your prompts go only to the provider you configure.
 
 ## Install
 
@@ -17,12 +17,26 @@ cargo install --path .          # installs the `whim` binary
 
 ## Quick start
 
-```sh
-# Start a local model server, e.g. llama.cpp:
-#   llama-server -m qwen3-4b.gguf --jinja --port 8080
+Pick a provider. A hosted API needs only a key in an environment variable; a local server needs to be running first.
 
+```sh
+# Hosted API (key read from the environment):
+export OPENROUTER_API_KEY=...
+whim --provider openrouter -m <model-id>
+
+export OPENAI_API_KEY=...
+whim --provider openai -m <model-id>
+
+# Local server, e.g. llama.cpp or Ollama:
+#   llama-server -m qwen3-4b.gguf --jinja --port 8080
+whim --provider llamacpp
+whim --provider ollama -m qwen3:4b
+```
+
+Once a provider is set (on the command line or in the config file below), the rest works the same whichever you chose:
+
+```sh
 whim                                  # interactive session in the current directory
-whim --provider ollama -m qwen3:4b    # use Ollama instead
 whim run "fix the failing test in src/parser.rs"   # one task, then exit
 whim run --json "..."                 # machine-readable result
 whim sessions                         # list saved sessions
@@ -42,23 +56,27 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
 
 ```json
 {
-  "provider": "ollama",
-  "model": "qwen3:4b",
+  "provider": "openrouter",
+  "model": "<model-id>",
   "exec": "ask",
   "max_turns": 16,
   "context_budget": 12288
 }
 ```
 
-| Provider preset | Base URL | API key from |
-|---|---|---|
-| `llamacpp` (default) | `http://127.0.0.1:8080/v1` | none |
-| `ollama` | `http://127.0.0.1:11434/v1` | none |
-| `lmstudio` | `http://127.0.0.1:1234/v1` | none |
-| `vllm` | `http://127.0.0.1:8000/v1` | none |
-| `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
-| `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
-| `custom` | `--base-url` | `--api-key-env VAR` or `WHIM_API_KEY` |
+| Provider preset | Where it runs | Base URL | API key from |
+|---|---|---|---|
+| `openai` | hosted | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `openrouter` | hosted | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `llamacpp` | local | `http://127.0.0.1:8080/v1` | none |
+| `ollama` | local | `http://127.0.0.1:11434/v1` | none |
+| `lmstudio` | local | `http://127.0.0.1:1234/v1` | none |
+| `vllm` | local (or your own server) | `http://127.0.0.1:8000/v1` | none |
+| `custom` | anywhere | `--base-url` | `--api-key-env VAR` or `WHIM_API_KEY` |
+
+`custom` covers any other OpenAI-compatible endpoint, hosted or self-hosted. Every preset goes through the same agent loop, tools, permission policy and context handling. The only provider-specific behavior is that llama.cpp's `cache_prompt` hint is sent to loopback servers (turn it off with `--no-cache`).
+
+Some built-in defaults still date from the research phase, which used small local models, and are not a recommendation: with no provider set Whim uses the `llamacpp` preset with model name `local`, `context_budget` is 12,288 tokens and `max_tokens` is 1,024. With a larger model, hosted or local, set `-m`, `--context-budget` and `--max-tokens` (or their config keys) to match it.
 
 API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file and never accepted on the command line. A preset's variable is only used for that preset's exact origin: `--provider openai --base-url https://other.example/v1` does **not** send `OPENAI_API_KEY`, and it is never sent to a local server. Any key is refused over plain `http://` to a non-loopback host unless you pass `--allow-insecure-http`.
 
@@ -94,6 +112,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Secret redaction only covers values Whim knows about (credential-looking environment variables and the configured API key).
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.
 - Token counts in the CLI are estimates (~4 bytes/token) unless the server reports usage.
+- Automated tests use a scripted provider and in-process HTTP servers. No specific provider, hosted or local, has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
@@ -107,7 +126,7 @@ Only one thing has been measured, on the Linux cloud development container, comp
 
 These motivate the design but are not established results:
 - Compacting context in infrequent batches (hysteresis) invalidates the server's prefix cache less often than compacting a little every turn.
-- A small core tool set with on-demand optional tools improves tool-call accuracy for small local models.
+- A small core tool set with on-demand optional tools improves tool-call accuracy, especially for smaller models (the Stage 1 and 2 research used small local models, so this is untested on hosted models).
 - Blocking identical failed calls before execution saves model turns without hurting completion.
 
 ## Development
@@ -129,6 +148,7 @@ Tests use a scripted provider and in-process HTTP servers; they never run infere
 ## Non-goals
 
 - Hosting inference or an agent platform for other people.
+- Favoring local or hosted models. Whim should work equally well with either.
 - Claiming offline behavior while requiring a hosted model.
 - Winning benchmarks by truncation, skipped verification or unsafe permissions.
 - Claiming improvements that have not been measured on matched workloads.

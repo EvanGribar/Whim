@@ -2,7 +2,7 @@
 
 ## Core question
 
-Can an installable, local-first, feature-rich agent harness achieve higher verified task completion with less token spend and execution time than strong existing harnesses, using the *same* underlying models and equivalent safety/capability settings?
+Can an installable, locally running, feature-rich agent harness achieve higher verified task completion with less token spend and execution time than strong existing harnesses, using the *same* underlying models and equivalent safety/capability settings?
 
 A useful distinction: **runtime overhead** (CPU/memory in the Whim process), **model spend** (tokens, thinking, cache writes), **tool overhead** (external process launches and slow commands), and **task quality** are different phenomena. Optimizing one may worsen another.
 

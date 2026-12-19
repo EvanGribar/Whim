@@ -1,6 +1,6 @@
 # Threat model and secure-by-default requirements
 
-Whim is a **local application with potentially powerful filesystem, shell, network and plugin access**. Local-first does not imply safe by default. A compromised repository, file, MCP server or model output can cause damage, even without Whim hosting any cloud service.
+Whim is a **local application with potentially powerful filesystem, shell, network and plugin access**. Running locally does not imply safe by default. A compromised repository, file, MCP server or model output can cause damage, even without Whim hosting any cloud service.
 
 ## Assets / attacker-controlled inputs
 
