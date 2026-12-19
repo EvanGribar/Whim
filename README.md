@@ -8,7 +8,7 @@ Whim runs on your machine, talks to a model server you choose (llama.cpp, Ollama
 
 ## Install
 
-Requires a Rust toolchain (1.85+). No C compiler or CMake is needed.
+Requires a Rust toolchain (1.85+) and the C compiler Rust already expects on your platform (MSVC Build Tools on Windows, Xcode command-line tools on macOS, gcc or clang on Linux); TLS uses `ring`, so CMake is not needed.
 
 ```sh
 cargo install --path .          # installs the `whim` binary
@@ -93,7 +93,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Secret redaction only covers values Whim knows about (credential-looking environment variables and the configured API key).
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.
 - Token counts in the CLI are estimates (~4 bytes/token) unless the server reports usage.
-- Tested on Linux. Windows and macOS code paths exist (process-tree kill, case-insensitive paths, `%APPDATA%` config) but have not been exercised yet.
+- Tests run on Linux. The crate cross-compiles for Windows (`x86_64-pc-windows-gnu`, checked with no warnings), but the Windows paths (process-tree kill via `taskkill`, `cmd /C`, `%APPDATA%` config) and macOS have not been run yet.
 - No MCP, plugins, subagents, or parallel tool execution yet.
 
 ## Measurements so far

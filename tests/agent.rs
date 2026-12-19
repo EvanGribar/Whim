@@ -1,4 +1,5 @@
 //! End-to-end agent tests with scripted providers (no model inference).
+#![cfg_attr(not(unix), allow(unused_imports))]
 
 use std::fs;
 use std::sync::atomic::Ordering;
