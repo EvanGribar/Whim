@@ -1,0 +1,798 @@
+//! Command-line interface and interactive terminal front end.
+
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::{Value, json};
+
+use crate::agent::{
+    Agent, AgentConfig, AgentResult, SYSTEM_PROMPT, Status, UiEvent, valid_session_id,
+};
+use crate::config::{self, Overrides, PRESETS, Settings};
+use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
+use crate::events::{load_events, summarize};
+use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
+use crate::provider::{OpenAiConfig, OpenAiProvider};
+use crate::redact::Redactor;
+use crate::text;
+use crate::tools::{ToolOutput, default_registry};
+
+const USAGE: &str = "\
+whim - compact, local-first coding agent
+
+USAGE:
+  whim [chat] [OPTIONS]            Interactive session (default on a terminal)
+  whim run [OPTIONS] <TASK>...     Run one task and exit (TASK '-' reads stdin)
+  whim resume <SESSION> [TASK]     Continue a saved session (chat if no TASK)
+  whim sessions [-w DIR]           List saved sessions
+  whim inspect <SESSION> [--json]  Summarize a session's event log
+  whim tools [--json]              Show tool schemas and static prompt size
+  whim config                      Show effective settings
+
+OPTIONS:
+  -w, --workspace <DIR>     Workspace root (default: .)
+      --provider <NAME>     llamacpp | ollama | lmstudio | vllm | openai | openrouter | custom
+      --base-url <URL>      OpenAI-compatible base URL (overrides the preset)
+  -m, --model <NAME>        Model name sent to the server
+      --api-key-env <VAR>   Read the API key from this environment variable
+      --exec <MODE>         Shell commands: ask | allow | deny (default: ask)
+      --write <MODE>        File edits: allow | ask | deny (default: allow)
+      --max-turns <N>       Model turns per task (default: 24)
+      --max-tokens <N>      Max completion tokens per turn (default: 2048)
+      --context-budget <N>  Prompt token budget before compaction (default: 12288)
+      --temperature <F>     Sampling temperature (default: 0)
+      --seed <N>            Sampling seed (default: 0)
+      --no-stream           Disable streaming responses
+      --no-cache            Do not send llama.cpp cache_prompt
+      --no-persist          Do not write session files under .whim/
+      --json                (run) Print a JSON result
+  -h, --help                Show this help
+  -V, --version             Show version
+
+Settings are read from the user config file (see `whim config`), then WHIM_*
+environment variables, then flags. Workspace files never change settings.
+";
+
+#[derive(Debug, Default, Clone)]
+pub struct Cli {
+    pub command: String,
+    pub positional: Vec<String>,
+    pub workspace: Option<PathBuf>,
+    pub overrides: Overrides,
+    pub no_persist: bool,
+    pub json: bool,
+    pub help: bool,
+    pub version: bool,
+}
+
+fn parse_num<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
+    v.parse()
+        .map_err(|_| format!("invalid value for {flag}: {v:?}"))
+}
+
+pub fn parse_args(args: &[String]) -> Result<Cli, String> {
+    let mut cli = Cli::default();
+    let mut it = args.iter().peekable();
+    let commands = [
+        "chat", "run", "resume", "sessions", "inspect", "tools", "config",
+    ];
+    let mut rest_is_task = false;
+    while let Some(arg) = it.next() {
+        if rest_is_task {
+            cli.positional.push(arg.clone());
+            continue;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = |name: &str| -> Result<String, String> {
+            match &inline {
+                Some(v) => Ok(v.clone()),
+                None => it
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| format!("{name} requires a value")),
+            }
+        };
+        match flag.as_str() {
+            "-h" | "--help" => cli.help = true,
+            "-V" | "--version" => cli.version = true,
+            "-w" | "--workspace" => cli.workspace = Some(PathBuf::from(value(&flag)?)),
+            "--provider" => cli.overrides.provider = Some(value(&flag)?),
+            "--base-url" => cli.overrides.base_url = Some(value(&flag)?),
+            "-m" | "--model" => cli.overrides.model = Some(value(&flag)?),
+            "--api-key-env" => cli.overrides.api_key_env = Some(value(&flag)?),
+            "--api-key" => return Err("--api-key is not supported (keys on the command line leak via shell history and process lists); use --api-key-env VAR".into()),
+            "--exec" => cli.overrides.exec = Some(value(&flag)?.parse()?),
+            "--write" => cli.overrides.write = Some(value(&flag)?.parse()?),
+            "--max-turns" => cli.overrides.max_turns = Some(parse_num(&flag, &value(&flag)?)?),
+            "--max-tokens" => cli.overrides.max_tokens = Some(parse_num(&flag, &value(&flag)?)?),
+            "--context-budget" => cli.overrides.context_budget = Some(parse_num(&flag, &value(&flag)?)?),
+            "--temperature" => cli.overrides.temperature = Some(parse_num(&flag, &value(&flag)?)?),
+            "--seed" => cli.overrides.seed = Some(parse_num(&flag, &value(&flag)?)?),
+            "--no-stream" => cli.overrides.no_stream = true,
+            "--no-cache" => cli.overrides.no_cache = true,
+            "--no-persist" => cli.no_persist = true,
+            "--json" => cli.json = true,
+            "--" => rest_is_task = true,
+            f if f.starts_with('-') && f != "-" => return Err(format!("unknown option {f}")),
+            _ => {
+                if cli.command.is_empty() && cli.positional.is_empty() && commands.contains(&arg.as_str()) {
+                    cli.command = arg.clone();
+                } else {
+                    cli.positional.push(arg.clone());
+                }
+            }
+        }
+    }
+    if cli.command.is_empty() && !cli.positional.is_empty() {
+        return Err(format!(
+            "unknown command {:?} (use `whim run \"task\"`)",
+            cli.positional[0]
+        ));
+    }
+    Ok(cli)
+}
+
+// ---------- terminal rendering ----------
+
+struct Style {
+    color: bool,
+}
+
+impl Style {
+    fn new() -> Self {
+        Self {
+            color: io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        }
+    }
+    fn paint(&self, code: &str, s: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+    fn dim(&self, s: &str) -> String {
+        self.paint("2", s)
+    }
+    fn red(&self, s: &str) -> String {
+        self.paint("31", s)
+    }
+    fn yellow(&self, s: &str) -> String {
+        self.paint("33", s)
+    }
+    fn bold(&self, s: &str) -> String {
+        self.paint("1", s)
+    }
+}
+
+fn tool_summary(name: &str, args: &Value) -> String {
+    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    let line = match name {
+        "read" => {
+            let range = match (args.get("start"), args.get("end")) {
+                (Some(a), Some(b)) => format!(" L{a}-{b}"),
+                (Some(a), None) => format!(" L{a}-"),
+                _ => String::new(),
+            };
+            format!("read {}{range}", s("path"))
+        }
+        "edit" => format!("edit {}", s("path")),
+        "write" => format!("write {} ({} bytes)", s("path"), s("content").len()),
+        "find" => {
+            let mut parts = vec!["find".to_string()];
+            if !s("pattern").is_empty() {
+                parts.push(format!("/{}/", s("pattern")));
+            }
+            if !s("glob").is_empty() {
+                parts.push(s("glob").to_string());
+            }
+            if !s("path").is_empty() {
+                parts.push(format!("in {}", s("path")));
+            }
+            parts.join(" ")
+        }
+        "exec" => format!("$ {}", s("cmd")),
+        _ => format!("{name} {}", serde_json::to_string(args).unwrap_or_default()),
+    };
+    text::clip(&line.replace('\n', " "), 140)
+}
+
+fn result_summary(out: &ToolOutput) -> String {
+    let first = out.text.lines().next().unwrap_or("");
+    let lines = out.text.lines().count();
+    if out.ok {
+        format!("ok · {} line(s) · {}", lines, text::clip(first, 80))
+    } else {
+        format!("{} · {}", out.error_class.as_str(), text::clip(first, 100))
+    }
+}
+
+// ---------- interrupt handling ----------
+
+static INTERRUPT: OnceLock<Arc<Mutex<Option<Arc<AtomicBool>>>>> = OnceLock::new();
+
+/// First Ctrl-C cancels the running turn; a second one (or one while idle) exits.
+fn install_interrupt_handler() -> Arc<Mutex<Option<Arc<AtomicBool>>>> {
+    INTERRUPT
+        .get_or_init(|| {
+            let slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+            let s2 = slot.clone();
+            let _ = ctrlc::set_handler(move || {
+                let guard = s2.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_ref() {
+                    Some(flag) if !flag.load(Ordering::SeqCst) => {
+                        flag.store(true, Ordering::SeqCst);
+                        eprintln!("\n^C interrupting (press again to quit)");
+                    }
+                    _ => {
+                        eprintln!();
+                        std::process::exit(130);
+                    }
+                }
+            });
+            slot
+        })
+        .clone()
+}
+
+// ---------- agent construction ----------
+
+fn approver_available() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
+fn tty_approver() -> crate::permissions::Approver {
+    let style = Style::new();
+    Box::new(move |cap, _tool, args| {
+        let what = match cap {
+            Capability::Exec => format!(
+                "run: {}",
+                args.get("cmd").and_then(Value::as_str).unwrap_or("")
+            ),
+            Capability::Write => format!(
+                "write: {}",
+                args.get("path").and_then(Value::as_str).unwrap_or("")
+            ),
+        };
+        let always = match cap {
+            Capability::Exec => "always this exact command",
+            Capability::Write => "always for writes",
+        };
+        eprint!(
+            "{} {}\n  [y]es / [n]o / [a]{}: ",
+            style.yellow("whim wants to"),
+            style.bold(&what),
+            &always[1..]
+        );
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line).is_err() {
+            return Approval::Deny;
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => Approval::Once,
+            "a" | "always" => Approval::Always,
+            _ => Approval::Deny,
+        }
+    })
+}
+
+fn load_settings(cli: &Cli) -> Result<Settings, String> {
+    let path = config::default_config_path();
+    let file = match &path {
+        Some(p) => config::load_file(p)?,
+        None => None,
+    };
+    config::resolve(file, path, &|k| std::env::var(k).ok(), &cli.overrides)
+}
+
+fn build_agent(
+    cli: &Cli,
+    s: &Settings,
+    resume: Option<&str>,
+    interactive_ui: bool,
+) -> Result<Agent, String> {
+    let workspace = cli.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
+    let provider = OpenAiProvider::new(OpenAiConfig {
+        base_url: s.base_url.clone(),
+        model: s.model.clone(),
+        api_key: s.api_key.clone(),
+        temperature: s.temperature,
+        max_tokens: s.max_tokens,
+        seed: s.seed,
+        cache_prompt: s.cache_prompt,
+        stream: s.stream,
+        ..Default::default()
+    });
+    let mut perms = PermissionPolicy::new(s.exec, s.write);
+    if approver_available() {
+        perms = perms.with_approver(tty_approver());
+    }
+    let config = AgentConfig {
+        max_turns: s.max_turns,
+        budget: ContextBudget {
+            max_tokens: s.context_budget,
+            ..Default::default()
+        },
+        persist: !cli.no_persist,
+        ..Default::default()
+    };
+    let redactor = Redactor::from_env(s.api_key.clone());
+    let mut agent = match resume {
+        Some(id) => Agent::resume(&workspace, Box::new(provider), config, perms, redactor, id),
+        None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),
+    }
+    .map_err(|e| format!("cannot start session in {}: {e}", workspace.display()))?;
+    if interactive_ui {
+        let style = Style::new();
+        let mut at_line_start = true;
+        agent.set_observer(Box::new(move |ev| match ev {
+            UiEvent::Text(t) => {
+                print!("{t}");
+                let _ = io::stdout().flush();
+                at_line_start = t.ends_with('\n');
+            }
+            UiEvent::ToolStart { name, args } => {
+                if !at_line_start {
+                    println!();
+                    at_line_start = true;
+                }
+                eprintln!(
+                    "{}",
+                    style.dim(&format!("  → {}", tool_summary(name, args)))
+                );
+            }
+            UiEvent::ToolEnd { output, .. } => {
+                let line = format!("    {}", result_summary(output));
+                eprintln!(
+                    "{}",
+                    if output.ok {
+                        style.dim(&line)
+                    } else {
+                        style.red(&line)
+                    }
+                );
+            }
+            UiEvent::Notice(n) => eprintln!(
+                "{}",
+                style.yellow(&format!("  {}", n.lines().next().unwrap_or("")))
+            ),
+        }));
+    }
+    Ok(agent)
+}
+
+fn run_with_interrupt(agent: &mut Agent, task: &str) -> AgentResult {
+    let slot = install_interrupt_handler();
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent.cancel_handle());
+    let r = agent.run(task);
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    r
+}
+
+fn status_line(r: &AgentResult) -> String {
+    format!(
+        "[{} | {} turns | {} tools | {}+{} tok | cache_n={} | guard={} | {}ms | session={}]",
+        r.status.as_str(),
+        r.turns,
+        r.tool_calls,
+        r.prompt_tokens,
+        r.completion_tokens,
+        r.cache_n,
+        r.guard_interventions,
+        r.wall_ms,
+        r.session_id
+    )
+}
+
+fn exit_code(status: Status) -> i32 {
+    match status {
+        Status::Completed => 0,
+        Status::Interrupted => 130,
+        _ => 2,
+    }
+}
+
+// ---------- commands ----------
+
+fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32, String> {
+    let mut task = task_words.join(" ");
+    if task == "-" {
+        task.clear();
+        io::Read::read_to_string(&mut io::stdin(), &mut task).map_err(|e| e.to_string())?;
+    }
+    if task.trim().is_empty() {
+        return Err("a task is required: whim run \"describe the change\"".into());
+    }
+    let s = load_settings(cli)?;
+    warn_exec_mode(&s);
+    let mut agent = build_agent(cli, &s, resume, !cli.json)?;
+    let r = run_with_interrupt(&mut agent, &task);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+    } else {
+        // Streaming already printed the answer as it arrived.
+        if !s.stream && !r.final_answer.is_empty() {
+            println!("{}", r.final_answer);
+        } else if r.turns > 0 {
+            println!();
+        }
+        match r.status {
+            Status::Completed => {}
+            Status::ProviderError => eprintln!("{}", r.final_answer),
+            _ => eprintln!("stopped: {}", r.stop_reason),
+        }
+        eprintln!("{}", Style::new().dim(&status_line(&r)));
+    }
+    Ok(exit_code(r.status))
+}
+
+fn warn_exec_mode(s: &Settings) {
+    if s.exec == Mode::Ask && !approver_available() {
+        eprintln!(
+            "note: shell commands need approval but there is no terminal to ask; they will be refused (use --exec allow to permit them)"
+        );
+    }
+    if s.exec == Mode::Allow {
+        eprintln!(
+            "warning: --exec allow runs model-chosen shell commands with your full user privileges (no sandbox)"
+        );
+    }
+}
+
+fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
+    let s = load_settings(cli)?;
+    let mut agent = build_agent(cli, &s, resume, true)?;
+    install_interrupt_handler();
+    let style = Style::new();
+    eprintln!(
+        "{} {} · {} · {} · exec={} · /help for commands",
+        style.bold("whim"),
+        env!("CARGO_PKG_VERSION"),
+        s.model,
+        s.base_url,
+        s.exec
+    );
+    eprintln!(
+        "{}",
+        style.dim(&format!(
+            "workspace {} · session {}",
+            agent.workspace().root().display(),
+            agent.session_id()
+        ))
+    );
+    if s.exec == Mode::Allow {
+        eprintln!("{}", style.yellow("warning: shell commands run without asking, with your full user privileges (no sandbox)"));
+    }
+    let stdin = io::stdin();
+    loop {
+        eprint!("{} ", style.bold("›"));
+        let _ = io::stderr().flush();
+        let mut input = String::new();
+        loop {
+            let mut line = String::new();
+            match stdin.lock().read_line(&mut line) {
+                Ok(0) => {
+                    if input.is_empty() {
+                        eprintln!();
+                        return Ok(0);
+                    }
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            let trimmed = line.trim_end_matches(['\n', '\r']);
+            if let Some(cont) = trimmed.strip_suffix('\\') {
+                input.push_str(cont);
+                input.push('\n');
+                eprint!("{} ", style.dim("…"));
+                let _ = io::stderr().flush();
+                continue;
+            }
+            input.push_str(trimmed);
+            break;
+        }
+        let input = input.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if let Some(cmd) = input.strip_prefix('/') {
+            let mut parts = cmd.split_whitespace();
+            match parts.next().unwrap_or("") {
+                "exit" | "quit" | "q" => return Ok(0),
+                "help" => eprintln!(
+                    "/exit  quit\n/reset  clear the conversation\n/tools  list active tools\n/session  show session id\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
+                ),
+                "reset" => {
+                    agent.reset();
+                    eprintln!("conversation cleared");
+                }
+                "tools" => eprintln!("{}", agent.active_tools().join(", ")),
+                "session" => eprintln!(
+                    "{} (resume with: whim resume {})",
+                    agent.session_id(),
+                    agent.session_id()
+                ),
+                "exec" => match parts.next().map(str::parse::<Mode>) {
+                    Some(Ok(m)) => {
+                        agent.permissions.exec = m;
+                        eprintln!("exec={m}");
+                    }
+                    _ => eprintln!("usage: /exec ask|allow|deny"),
+                },
+                other => eprintln!("unknown command /{other} (try /help)"),
+            }
+            continue;
+        }
+        let r = run_with_interrupt(&mut agent, input);
+        if !s.stream && !r.final_answer.is_empty() {
+            println!("{}", r.final_answer);
+        } else {
+            println!();
+        }
+        if r.status != Status::Completed {
+            eprintln!("{}", style.yellow(&format!("stopped: {}", r.stop_reason)));
+        }
+        eprintln!("{}", style.dim(&status_line(&r)));
+    }
+}
+
+fn sessions_dir(cli: &Cli) -> PathBuf {
+    cli.workspace
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".whim")
+        .join("sessions")
+}
+
+fn cmd_sessions(cli: &Cli) -> Result<i32, String> {
+    let dir = sessions_dir(cli);
+    let mut ids: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| valid_session_id(n))
+            .collect(),
+        Err(_) => vec![],
+    };
+    ids.sort();
+    if ids.is_empty() {
+        eprintln!("no sessions in {}", dir.display());
+    }
+    for id in ids {
+        let ev = dir.join(&id).join("events.jsonl");
+        let summary = load_events(&ev).map(|e| summarize(&e)).ok();
+        let task = load_events(&ev)
+            .ok()
+            .and_then(|e| {
+                e.iter()
+                    .find(|x| x["type"] == "task")
+                    .and_then(|x| x["task"].as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        match summary {
+            Some(s) => println!(
+                "{id}  {:<13} {}",
+                s.final_status,
+                text::clip(task.lines().next().unwrap_or(""), 70)
+            ),
+            None => println!("{id}  (no events)"),
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_inspect(cli: &Cli) -> Result<i32, String> {
+    let target = cli
+        .positional
+        .first()
+        .ok_or("inspect requires a session id or events.jsonl path")?;
+    let direct = Path::new(target);
+    let path = if direct.is_file() {
+        direct.to_path_buf()
+    } else if valid_session_id(target) {
+        sessions_dir(cli).join(target).join("events.jsonl")
+    } else {
+        return Err(format!("invalid session id {target:?}"));
+    };
+    let events = load_events(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let s = summarize(&events);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+        return Ok(0);
+    }
+    println!("Session: {} ({})", s.session_id, s.final_status);
+    println!("  events              : {}", s.event_count);
+    println!("  turns / tool calls  : {} / {}", s.turns, s.tool_calls);
+    println!(
+        "  prompt / completion : {} / {} tok",
+        s.prompt_tokens, s.completion_tokens
+    );
+    println!("  cache_n / prompt_n  : {} / {}", s.cache_n, s.prompt_n);
+    println!("  guard interventions : {}", s.guard_interventions);
+    println!("  compactions         : {}", s.compactions);
+    if !s.in_flight_tools.is_empty() {
+        println!(
+            "  UNKNOWN in-flight   : {} (started, no recorded result)",
+            s.in_flight_tools.join(", ")
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_tools(cli: &Cli) -> Result<i32, String> {
+    let reg = default_registry();
+    let schemas = reg.active_schemas();
+    let schema_chars = serde_json::to_string(&schemas).unwrap_or_default().len();
+    let sys_tok = estimate_tokens(SYSTEM_PROMPT);
+    let schema_tok = estimate_schema_tokens(&schemas);
+    if cli.json {
+        let v = json!({
+            "system_prompt_chars": SYSTEM_PROMPT.len(),
+            "system_prompt_est_tokens": sys_tok,
+            "core_schema_chars": schema_chars,
+            "core_schema_est_tokens": schema_tok,
+            "active_tools": reg.names(true),
+            "optional_tools": reg.names(false),
+            "schemas": schemas,
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(0);
+    }
+    println!(
+        "whim {} static prompt footprint (estimates at ~4 bytes/token)",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "  system prompt : {:5} chars (~{sys_tok} tok)",
+        SYSTEM_PROMPT.len()
+    );
+    println!("  core schemas  : {schema_chars:5} chars (~{schema_tok} tok)");
+    println!("  active tools  : {}", reg.names(true).join(", "));
+    println!("  optional tools: {}", reg.names(false).join(", "));
+    Ok(0)
+}
+
+fn cmd_config(cli: &Cli) -> Result<i32, String> {
+    let s = load_settings(cli)?;
+    let path = s
+        .config_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(none)".into());
+    println!("config file   : {path}");
+    println!("provider      : {}", s.provider);
+    println!("base_url      : {}", s.base_url);
+    println!("model         : {}", s.model);
+    println!(
+        "api key       : {}",
+        match (&s.api_key, &s.api_key_env) {
+            (Some(_), Some(env)) => format!("set (from ${env})"),
+            _ => "none".into(),
+        }
+    );
+    println!("exec / write  : {} / {}", s.exec, s.write);
+    println!("stream        : {}", s.stream);
+    println!("max_turns     : {}", s.max_turns);
+    println!("context_budget: {}", s.context_budget);
+    println!(
+        "presets       : {}",
+        PRESETS
+            .iter()
+            .map(|p| format!("{}={}", p.name, p.base_url))
+            .collect::<Vec<_>>()
+            .join("  ")
+    );
+    Ok(0)
+}
+
+pub fn main_with(args: &[String]) -> i32 {
+    let cli = match parse_args(args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}\n\nRun `whim --help` for usage.");
+            return 1;
+        }
+    };
+    if cli.version {
+        println!("whim {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+    if cli.help {
+        print!("{USAGE}");
+        return 0;
+    }
+    let result = match cli.command.as_str() {
+        "run" => cmd_run(&cli, None, &cli.positional),
+        "chat" => cmd_chat(&cli, None),
+        "resume" => match cli.positional.split_first() {
+            Some((id, task)) if valid_session_id(id) => {
+                if task.is_empty() {
+                    cmd_chat(&cli, Some(id))
+                } else {
+                    cmd_run(&cli, Some(id), task)
+                }
+            }
+            Some((id, _)) => Err(format!("invalid session id {id:?}")),
+            None => Err("resume requires a session id (see `whim sessions`)".into()),
+        },
+        "sessions" => cmd_sessions(&cli),
+        "inspect" => cmd_inspect(&cli),
+        "tools" => cmd_tools(&cli),
+        "config" => cmd_config(&cli),
+        "" if io::stdin().is_terminal() => cmd_chat(&cli, None),
+        _ => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_run_with_options() {
+        let c = parse_args(&args(&[
+            "run",
+            "-w",
+            "/tmp/x",
+            "--exec=allow",
+            "--max-turns",
+            "5",
+            "fix",
+            "the",
+            "bug",
+        ]))
+        .unwrap();
+        assert_eq!(c.command, "run");
+        assert_eq!(c.positional, ["fix", "the", "bug"]);
+        assert_eq!(c.workspace, Some(PathBuf::from("/tmp/x")));
+        assert_eq!(c.overrides.exec, Some(Mode::Allow));
+        assert_eq!(c.overrides.max_turns, Some(5));
+    }
+
+    #[test]
+    fn rejects_unknown_and_api_key_flag() {
+        assert!(parse_args(&args(&["run", "--bogus", "x"])).is_err());
+        assert!(parse_args(&args(&["run", "--api-key", "sk-123", "x"])).is_err());
+        assert!(parse_args(&args(&["--exec", "maybe"])).is_err());
+        assert!(parse_args(&args(&["frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn double_dash_passes_task_verbatim() {
+        let c = parse_args(&args(&["run", "--", "--explain", "-w"])).unwrap();
+        assert_eq!(c.positional, ["--explain", "-w"]);
+    }
+
+    #[test]
+    fn summaries_are_single_line() {
+        assert_eq!(
+            tool_summary("exec", &json!({"cmd": "cargo test\n--all"})),
+            "$ cargo test --all"
+        );
+        assert_eq!(
+            tool_summary("read", &json!({"path": "a.rs", "start": 3, "end": 9})),
+            "read a.rs L3-9"
+        );
+    }
+}

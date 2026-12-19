@@ -1,6 +1,8 @@
 //! Whim: a compact, local-first coding agent runtime.
 
 pub mod agent;
+pub mod cli;
+pub mod config;
 pub mod context;
 pub mod events;
 pub mod fileio;
