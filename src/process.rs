@@ -111,8 +111,11 @@ impl BoundedSink {
 fn shell_command(cmd: &str) -> Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        // cmd.exe does its own parsing; MSVCRT-style quoting would mangle
+        // commands that contain quotes, so pass the line through untouched.
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(cmd);
+        c.raw_arg(format!("/D /S /C \"{cmd}\""));
         c
     }
     #[cfg(not(windows))]
@@ -481,9 +484,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::sync::Arc;
-    #[cfg(unix)]
     use std::thread;
 
     #[test]
@@ -653,5 +654,127 @@ mod tests {
         unsafe { std::env::set_var("WHIM_TEST_ONLY_API_KEY", "should-not-leak-123") };
         let r = run_command("env", dir.path(), Duration::from_secs(10), 1 << 20, None).unwrap();
         assert!(!r.stdout.contains("should-not-leak-123"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_exit_code_stdout_stderr_and_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = run_command(
+            r#"echo "quoted arg"& (echo err)1>&2& exit /b 3"#,
+            dir.path(),
+            Duration::from_secs(10),
+            4096,
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.exit_code, 3);
+        assert_eq!(r.stdout.trim(), "\"quoted arg\"");
+        assert_eq!(r.stderr.trim(), "err");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_timeout_kills_process_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Instant::now();
+        let r = run_command(
+            "ping -n 30 127.0.0.1 >nul",
+            dir.path(),
+            Duration::from_millis(300),
+            4096,
+            None,
+        )
+        .unwrap();
+        assert!(r.timed_out);
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_huge_output_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = run_command(
+            "for /L %i in (1,1,20000) do @echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            dir.path(),
+            Duration::from_secs(120),
+            8192,
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert!(r.truncated);
+        assert!(r.stdout_bytes > 1_000_000);
+        assert!(r.stdout.len() < 8192 + 100);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cancel_flag_stops_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let f2 = flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            f2.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        let r = run_command(
+            "ping -n 30 127.0.0.1 >nul",
+            dir.path(),
+            Duration::from_secs(60),
+            4096,
+            Some(&flag),
+        )
+        .unwrap();
+        assert!(r.cancelled);
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_background_processes_are_killed_when_command_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Instant::now();
+        let r = run_command(
+            r#"start /b cmd /c "ping -n 3 127.0.0.1 >nul & echo late> late.txt" & echo started"#,
+            dir.path(),
+            Duration::from_secs(20),
+            4096,
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert!(r.stdout.contains("started"));
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "waited: {:?}",
+            t.elapsed()
+        );
+        // The background job would write late.txt after ~2 s if it survived.
+        thread::sleep(Duration::from_secs(4));
+        assert!(
+            !dir.path().join("late.txt").exists(),
+            "background process survived"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_secrets_not_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: test-only env mutation; name is unique to this test.
+        unsafe { std::env::set_var("WHIM_TEST_ONLY_WIN_API_KEY", "should-not-leak-456") };
+        let r = run_command("set", dir.path(), Duration::from_secs(10), 1 << 20, None).unwrap();
+        assert!(r.exit_code == 0);
+        assert!(!r.stdout.contains("should-not-leak-456"));
     }
 }
