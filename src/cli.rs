@@ -39,8 +39,8 @@ OPTIONS:
       --api-key-env <VAR>   Read the API key from this environment variable
       --exec <MODE>         Shell commands: ask | allow | deny (default: ask)
       --write <MODE>        File edits: allow | ask | deny (default: allow)
-      --max-turns <N>       Model turns per task (default: 24)
-      --max-tokens <N>      Max completion tokens per turn (default: 2048)
+      --max-turns <N>       Model turns per task (default: 16)
+      --max-tokens <N>      Max completion tokens per turn (default: 1024)
       --context-budget <N>  Prompt token budget before compaction (default: 12288)
       --temperature <F>     Sampling temperature (default: 0)
       --seed <N>            Sampling seed (default: 0)

@@ -45,7 +45,7 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
   "provider": "ollama",
   "model": "qwen3:4b",
   "exec": "ask",
-  "max_turns": 24,
+  "max_turns": 16,
   "context_budget": 12288
 }
 ```

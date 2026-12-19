@@ -373,7 +373,7 @@ impl Default for OpenAiConfig {
             api_key: None,
             allow_insecure_http: false,
             temperature: 0.0,
-            max_tokens: 2048,
+            max_tokens: 1024,
             seed: Some(0),
             cache_prompt: true,
             stream: true,

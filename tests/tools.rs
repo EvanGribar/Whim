@@ -385,3 +385,47 @@ fn unknown_tool_lists_available() {
     assert_eq!(r.error_class, ErrorClass::ToolUnknown);
     assert!(r.text.contains("read, edit"));
 }
+
+// ---- Parity with the Python v0.1.0 test suite (tests/test_*.py at 5d54291) ----
+
+#[test]
+fn parity_parent_traversal_is_a_boundary_error() {
+    let mut fx = Fx::new();
+    for tool in ["read", "edit", "write"] {
+        let r = fx.run(tool, json!({"path": "../secret.txt", "old": "a", "new": "b", "content": "x"}));
+        assert_eq!(r.error_class, ErrorClass::PathBoundary, "{tool}: {}", r.text);
+    }
+    assert_eq!(fx.run("find", json!({"pattern": "x", "path": ".."})).error_class, ErrorClass::PathBoundary);
+}
+
+#[test]
+fn parity_small_observation_stays_inline() {
+    let mut store = ObservationStore::new(None, 200);
+    let (text, id) = store.maybe_spill("short output");
+    assert_eq!(text, "short output");
+    assert!(id.is_none());
+}
+
+#[test]
+fn parity_find_without_pattern_lists_files_with_cap() {
+    let mut fx = Fx::new();
+    for i in 0..100 {
+        fs::write(fx.path(&format!("f{i:03}.txt")), "x").unwrap();
+    }
+    let r = fx.run("find", json!({"glob": "*.txt"}));
+    assert!(r.ok);
+    assert_eq!(r.text.lines().filter(|l| l.ends_with(".txt")).count(), 80);
+    assert!(r.text.contains("...(20 more files)"), "{}", r.text);
+}
+
+#[test]
+fn parity_read_pages_in_200_line_windows() {
+    let mut fx = Fx::new();
+    let body: String = (1..=450).map(|i| format!("line {i}\n")).collect();
+    fs::write(fx.path("long.txt"), body).unwrap();
+    let r = fx.run("read", json!({"path": "long.txt"}));
+    assert!(r.text.starts_with("[long.txt L1-200/450]"), "{}", &r.text[..40]);
+    assert!(r.text.contains("pass start=201"));
+    let r = fx.run("read", json!({"path": "long.txt", "start": 401}));
+    assert!(r.text.starts_with("[long.txt L401-450/450]"));
+}

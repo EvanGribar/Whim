@@ -43,7 +43,7 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_turns: 24,
+            max_turns: 16,
             budget: ContextBudget::default(),
             inline_obs_limit: 3_600,
             limits: Limits::default(),

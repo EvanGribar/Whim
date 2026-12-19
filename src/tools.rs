@@ -144,7 +144,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             exec_timeout: Duration::from_secs(30),
-            max_exec_timeout: Duration::from_secs(600),
+            max_exec_timeout: Duration::from_secs(300),
             max_exec_output_bytes: 32 * 1024,
             max_edit_bytes: 8 * 1024 * 1024,
             read_lines: 200,
