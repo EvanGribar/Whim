@@ -1,0 +1,196 @@
+//! Chat message types in OpenAI-compatible wire format.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// Raw JSON argument text exactly as the model produced it.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallMsg {
+    pub id: String,
+    #[serde(rename = "type", default = "function_type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+fn function_type() -> String {
+    "function".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    /// `null` is meaningful for assistant messages that only carry tool calls.
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallMsg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            content: Some(text.into()),
+            tool_calls: vec![],
+            tool_call_id: None,
+        }
+    }
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: Some(text.into()),
+            tool_calls: vec![],
+            tool_call_id: None,
+        }
+    }
+    pub fn assistant(text: Option<String>, tool_calls: Vec<ToolCallMsg>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: text,
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+    pub fn tool(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: Some(text.into()),
+            tool_calls: vec![],
+            tool_call_id: Some(id.into()),
+        }
+    }
+}
+
+/// A tool call parsed from a model response.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Parsed arguments (always a JSON object when `parse_error` is None).
+    pub arguments: Value,
+    pub raw_arguments: String,
+    /// Set when the model's argument text was not a JSON object.
+    pub parse_error: Option<String>,
+}
+
+impl ToolCall {
+    /// Build a call from raw argument text, recording (not hiding) parse failures.
+    pub fn from_raw(id: impl Into<String>, name: impl Into<String>, raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let (arguments, parse_error) = if trimmed.is_empty() {
+            (Value::Object(Default::default()), None)
+        } else {
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(v @ Value::Object(_)) => (v, None),
+                Ok(other) => (
+                    Value::Object(Default::default()),
+                    Some(format!(
+                        "arguments must be a JSON object, got {}",
+                        json_kind(&other)
+                    )),
+                ),
+                Err(e) => (
+                    Value::Object(Default::default()),
+                    Some(format!("arguments are not valid JSON: {e}")),
+                ),
+            }
+        };
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+            raw_arguments: raw.to_string(),
+            parse_error,
+        }
+    }
+
+    /// Build a call from already-structured arguments (tests, scripted providers).
+    pub fn new(id: impl Into<String>, name: impl Into<String>, arguments: Value) -> Self {
+        let raw = serde_json::to_string(&arguments).unwrap_or_default();
+        Self::from_raw(id, name, &raw)
+    }
+
+    pub fn to_msg(&self) -> ToolCallMsg {
+        let arguments = if self.raw_arguments.is_empty() {
+            "{}".to_string()
+        } else {
+            self.raw_arguments.clone()
+        };
+        ToolCallMsg {
+            id: self.id.clone(),
+            kind: function_type(),
+            function: FunctionCall {
+                name: self.name.clone(),
+                arguments,
+            },
+        }
+    }
+}
+
+pub fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wire_format() {
+        let m = Message::assistant(
+            None,
+            vec![ToolCall::new("c1", "read", json!({"path": "a"})).to_msg()],
+        );
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["content"], Value::Null);
+        assert_eq!(v["tool_calls"][0]["type"], "function");
+        assert_eq!(
+            v["tool_calls"][0]["function"]["arguments"],
+            "{\"path\":\"a\"}"
+        );
+        let t = serde_json::to_value(Message::tool("c1", "ok")).unwrap();
+        assert_eq!(
+            t,
+            json!({"role": "tool", "content": "ok", "tool_call_id": "c1"})
+        );
+    }
+
+    #[test]
+    fn parse_errors_are_kept() {
+        assert!(
+            ToolCall::from_raw("a", "read", "{\"path\": ")
+                .parse_error
+                .is_some()
+        );
+        assert!(
+            ToolCall::from_raw("a", "read", "[1,2]")
+                .parse_error
+                .is_some()
+        );
+        assert!(ToolCall::from_raw("a", "read", "").parse_error.is_none());
+    }
+}

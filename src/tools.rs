@@ -1,0 +1,1241 @@
+//! Compact tool plane: specs, permission-checked dispatch and handlers.
+
+use std::fs;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::context::ObservationStore;
+use crate::fileio::{self, BoundedLines, Encoding, Newline, TextBody};
+use crate::permissions::{Capability, PermissionPolicy};
+use crate::process;
+use crate::text;
+use crate::walk::{self, WalkStats};
+use crate::workspace::{IGNORED_DIRS, PathError, Workspace};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ErrorClass {
+    #[default]
+    None,
+    InvalidArgs,
+    PathBoundary,
+    NotFound,
+    IsDir,
+    NotRegular,
+    Binary,
+    TooLarge,
+    EditMiss,
+    EditAmbiguous,
+    ExecFail,
+    ExecTimeout,
+    PermissionDenied,
+    Interrupted,
+    ToolUnknown,
+    EmptySearch,
+    Io,
+    Internal,
+}
+
+impl ErrorClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorClass::None => "",
+            ErrorClass::InvalidArgs => "invalid_args",
+            ErrorClass::PathBoundary => "path_boundary",
+            ErrorClass::NotFound => "not_found",
+            ErrorClass::IsDir => "is_dir",
+            ErrorClass::NotRegular => "not_regular",
+            ErrorClass::Binary => "binary",
+            ErrorClass::TooLarge => "too_large",
+            ErrorClass::EditMiss => "edit_miss",
+            ErrorClass::EditAmbiguous => "edit_ambiguous",
+            ErrorClass::ExecFail => "exec_fail",
+            ErrorClass::ExecTimeout => "exec_timeout",
+            ErrorClass::PermissionDenied => "permission_denied",
+            ErrorClass::Interrupted => "interrupted",
+            ErrorClass::ToolUnknown => "tool_unknown",
+            ErrorClass::EmptySearch => "empty_search",
+            ErrorClass::Io => "io_error",
+            ErrorClass::Internal => "internal_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolOutput {
+    pub ok: bool,
+    pub text: String,
+    pub error_class: ErrorClass,
+    pub exit_code: Option<i32>,
+    /// True when the tool changed workspace state (used by the loop guard).
+    pub mutated: bool,
+}
+
+impl ToolOutput {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            text: text.into(),
+            error_class: ErrorClass::None,
+            exit_code: None,
+            mutated: false,
+        }
+    }
+    pub fn err(class: ErrorClass, text: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            text: text.into(),
+            error_class: class,
+            exit_code: None,
+            mutated: false,
+        }
+    }
+    /// Successful but empty result (e.g. a search with no hits).
+    pub fn empty(class: ErrorClass, text: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            text: text.into(),
+            error_class: class,
+            exit_code: None,
+            mutated: false,
+        }
+    }
+    fn mutated(mut self) -> Self {
+        self.mutated = true;
+        self
+    }
+}
+
+fn path_err(e: PathError) -> ToolOutput {
+    let class = match e {
+        PathError::Escape(_) => ErrorClass::PathBoundary,
+        PathError::Invalid(_) => ErrorClass::InvalidArgs,
+        PathError::NotRegular(_) => ErrorClass::NotRegular,
+        PathError::Io(_) => ErrorClass::Io,
+    };
+    ToolOutput::err(class, format!("error: {e}"))
+}
+
+/// Resource limits applied by tool handlers.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub exec_timeout: Duration,
+    pub max_exec_timeout: Duration,
+    pub max_exec_output_bytes: usize,
+    /// Largest file `edit`/`write` will load or produce.
+    pub max_edit_bytes: u64,
+    /// Default number of lines `read` returns.
+    pub read_lines: usize,
+    pub max_read_output_bytes: usize,
+    pub max_line_chars: usize,
+    /// Files larger than this are counted but their total line count is not computed.
+    pub max_line_count_bytes: u64,
+    pub max_search_file_bytes: u64,
+    pub search_deadline: Duration,
+    pub max_search_hits: usize,
+    pub max_walk_files: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            exec_timeout: Duration::from_secs(30),
+            max_exec_timeout: Duration::from_secs(300),
+            max_exec_output_bytes: 32 * 1024,
+            max_edit_bytes: 8 * 1024 * 1024,
+            read_lines: 200,
+            max_read_output_bytes: 64 * 1024,
+            max_line_chars: 2000,
+            max_line_count_bytes: 32 * 1024 * 1024,
+            max_search_file_bytes: 4 * 1024 * 1024,
+            search_deadline: Duration::from_secs(10),
+            max_search_hits: 80,
+            max_walk_files: 200_000,
+        }
+    }
+}
+
+/// Everything a handler may touch.
+pub struct ToolEnv<'a> {
+    pub ws: &'a Workspace,
+    pub limits: &'a Limits,
+    pub obs: &'a ObservationStore,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+type Handler = fn(&ToolEnv<'_>, &Map<String, Value>) -> ToolOutput;
+
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub parameters: Value,
+    pub capability: Option<Capability>,
+    /// Core tools are exposed from the first request; others via `load_tools`.
+    pub core: bool,
+    handler: Handler,
+}
+
+impl ToolSpec {
+    pub fn schema(&self) -> Value {
+        json!({"type": "function", "function": {"name": self.name, "description": self.description, "parameters": self.parameters}})
+    }
+}
+
+pub struct ToolRegistry {
+    specs: Vec<ToolSpec>,
+    active: Vec<bool>,
+}
+
+pub const LOAD_TOOLS: &str = "load_tools";
+
+impl ToolRegistry {
+    pub fn new(specs: Vec<ToolSpec>) -> Self {
+        let active = specs.iter().map(|s| s.core).collect();
+        Self { specs, active }
+    }
+
+    pub fn names(&self, active: bool) -> Vec<&'static str> {
+        self.specs
+            .iter()
+            .zip(&self.active)
+            .filter(|(_, a)| **a == active)
+            .map(|(s, _)| s.name)
+            .collect()
+    }
+
+    pub fn is_active(&self, name: &str) -> bool {
+        self.specs
+            .iter()
+            .zip(&self.active)
+            .any(|(s, a)| s.name == name && *a)
+    }
+
+    /// Activate tools by name. Returns (activated, unknown).
+    pub fn activate(&mut self, names: &[String]) -> (Vec<String>, Vec<String>) {
+        let mut done = Vec::new();
+        let mut missing = Vec::new();
+        for n in names {
+            match self.specs.iter().position(|s| s.name == n) {
+                Some(i) => {
+                    self.active[i] = true;
+                    done.push(n.clone());
+                }
+                None => missing.push(n.clone()),
+            }
+        }
+        (done, missing)
+    }
+
+    /// Schemas sent to the provider, in stable registration order. The
+    /// `load_tools` description names the inactive tools so they can be found.
+    pub fn active_schemas(&self) -> Vec<Value> {
+        let inactive = self.names(false);
+        self.specs
+            .iter()
+            .zip(&self.active)
+            .filter(|(_, a)| **a)
+            .map(|(s, _)| {
+                let mut v = s.schema();
+                if s.name == LOAD_TOOLS {
+                    let desc = if inactive.is_empty() {
+                        "Activate optional tools (none available).".to_string()
+                    } else {
+                        format!("Activate optional tools: {}.", inactive.join(", "))
+                    };
+                    v["function"]["description"] = Value::String(desc);
+                }
+                v
+            })
+            .collect()
+    }
+
+    pub fn capability(&self, name: &str) -> Option<Capability> {
+        self.specs
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.capability)
+    }
+
+    /// Validate, permission-check and run a tool. Never panics: handler panics
+    /// are reported as internal errors.
+    pub fn execute(
+        &mut self,
+        env: &ToolEnv<'_>,
+        perms: &mut PermissionPolicy,
+        name: &str,
+        args: &Value,
+    ) -> ToolOutput {
+        let Some(idx) = self.specs.iter().position(|s| s.name == name) else {
+            return ToolOutput::err(
+                ErrorClass::ToolUnknown,
+                format!(
+                    "error: unknown tool '{name}'. Available: {}",
+                    self.names(true).join(", ")
+                ),
+            );
+        };
+        let Some(obj) = args.as_object() else {
+            return ToolOutput::err(
+                ErrorClass::InvalidArgs,
+                format!("error: arguments for '{name}' must be a JSON object"),
+            );
+        };
+        if name == LOAD_TOOLS {
+            return self.load_tools(obj);
+        }
+        if let Some(cap) = self.specs[idx].capability
+            && let Err(reason) = perms.check(cap, name, args)
+        {
+            return ToolOutput::err(
+                ErrorClass::PermissionDenied,
+                format!("error: permission denied: {reason}"),
+            );
+        }
+        // A known-but-inactive tool called directly is activated for later turns.
+        self.active[idx] = true;
+        let handler = self.specs[idx].handler;
+        match catch_unwind(AssertUnwindSafe(|| handler(env, obj))) {
+            Ok(out) => out,
+            Err(_) => ToolOutput::err(
+                ErrorClass::Internal,
+                format!("error: internal error in tool '{name}'"),
+            ),
+        }
+    }
+
+    fn load_tools(&mut self, args: &Map<String, Value>) -> ToolOutput {
+        let names: Option<Vec<String>> = args.get("names").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        });
+        match names {
+            Some(names) if !names.is_empty() => {
+                let (done, missing) = self.activate(&names);
+                let mut msg = format!(
+                    "activated: {}",
+                    if done.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        done.join(", ")
+                    }
+                );
+                if missing.is_empty() {
+                    ToolOutput::ok(msg)
+                } else {
+                    msg.push_str(&format!("; unknown: {}", missing.join(", ")));
+                    ToolOutput::err(ErrorClass::ToolUnknown, msg)
+                }
+            }
+            _ => {
+                let catalog: Vec<String> = self
+                    .specs
+                    .iter()
+                    .zip(&self.active)
+                    .filter(|(_, a)| !**a)
+                    .map(|(s, _)| format!("{} ({})", s.name, s.description))
+                    .collect();
+                ToolOutput::ok(format!(
+                    "optional tools: {}",
+                    if catalog.is_empty() {
+                        "(none)".into()
+                    } else {
+                        catalog.join(", ")
+                    }
+                ))
+            }
+        }
+    }
+}
+
+// ---------- argument helpers ----------
+
+fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, ToolOutput> {
+    match args.get(key) {
+        Some(Value::String(s)) => Ok(s),
+        Some(_) => Err(ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            format!("error: '{key}' must be a string"),
+        )),
+        None => Err(ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            format!("error: '{key}' is required"),
+        )),
+    }
+}
+
+fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, ToolOutput> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            format!("error: '{key}' must be a string"),
+        )),
+    }
+}
+
+/// Accepts JSON integers, integral floats and numeric strings (small models emit all three).
+fn opt_int(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, ToolOutput> {
+    let bad = || {
+        ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            format!("error: '{key}' must be an integer"),
+        )
+    };
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Some(i))
+            } else {
+                match n.as_f64() {
+                    Some(f) if f.fract() == 0.0 && f.abs() < 1e15 => Ok(Some(f as i64)),
+                    _ => Err(bad()),
+                }
+            }
+        }
+        Some(Value::String(s)) => s.trim().parse::<i64>().map(Some).map_err(|_| bad()),
+        Some(_) => Err(bad()),
+    }
+}
+
+fn opt_f64(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, ToolOutput> {
+    let bad = || {
+        ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            format!("error: '{key}' must be a number"),
+        )
+    };
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_f64().map(Some).ok_or_else(bad),
+        Some(Value::String(s)) => s.trim().parse::<f64>().map(Some).map_err(|_| bad()),
+        Some(_) => Err(bad()),
+    }
+}
+
+macro_rules! tri {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(out) => return out,
+        }
+    };
+}
+
+// ---------- shared helpers ----------
+
+fn list_dir_names(dir: &Path, cap: usize) -> (Vec<String>, usize) {
+    let mut names = Vec::new();
+    let mut total = 0;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if IGNORED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            total += 1;
+            if names.len() < cap {
+                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                names.push(if is_dir { format!("{name}/") } else { name });
+            }
+        }
+    }
+    names.sort();
+    (names, total)
+}
+
+fn suggest_siblings(ws: &Workspace, target: &Path) -> String {
+    let mut parent = target.parent();
+    while let Some(p) = parent {
+        if p.exists() || !ws.contains(p) {
+            break;
+        }
+        parent = p.parent();
+    }
+    let Some(parent) = parent.filter(|p| ws.contains(p) && p.is_dir()) else {
+        return String::new();
+    };
+    let (entries, _) = list_dir_names(parent, 2000);
+    if entries.is_empty() {
+        return String::new();
+    }
+    let want = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut scored: Vec<(f64, &String)> = entries
+        .iter()
+        .map(|e| (text::bigram_similarity(&want, e.trim_end_matches('/')), e))
+        .filter(|(s, _)| *s >= 0.4)
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let rel_parent = match ws.rel(parent) {
+        r if r.is_empty() => ".".to_string(),
+        r => r,
+    };
+    let shown: Vec<&str> = entries.iter().take(15).map(String::as_str).collect();
+    let mut hint = format!("in {rel_parent}: {}", shown.join(", "));
+    if !scored.is_empty() {
+        let close: Vec<&str> = scored.iter().take(3).map(|(_, e)| e.as_str()).collect();
+        hint = format!("closest: {}; {hint}", close.join(", "));
+    }
+    hint
+}
+
+fn not_found(ws: &Workspace, raw: &str, target: &Path) -> ToolOutput {
+    let hint = suggest_siblings(ws, target);
+    let mut msg = format!("error: not found: {raw}");
+    if !hint.is_empty() {
+        msg.push_str(&format!(" ({hint})"));
+    }
+    ToolOutput::err(ErrorClass::NotFound, msg)
+}
+
+/// Open a resolved path as a regular file, distinguishing missing/dir cases.
+fn open_existing(
+    env: &ToolEnv<'_>,
+    raw: &str,
+    real: &Path,
+) -> Result<(fs::File, fs::Metadata), ToolOutput> {
+    match fs::metadata(real) {
+        Err(_) => Err(not_found(env.ws, raw, real)),
+        Ok(m) if m.is_dir() => Err(ToolOutput::err(
+            ErrorClass::IsDir,
+            format!("error: is a directory: {raw}"),
+        )),
+        Ok(_) => env.ws.open_file(real).map_err(path_err),
+    }
+}
+
+fn read_head(file: &mut fs::File, n: usize) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(n);
+    file.by_ref().take(n as u64).read_to_end(&mut head)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(head)
+}
+
+// ---------- read ----------
+
+fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
+    let raw = tri!(req_str(args, "path"));
+    let start = tri!(opt_int(args, "start"));
+    let end = tri!(opt_int(args, "end"));
+    let real = match env.ws.resolve(raw) {
+        Ok(p) => p,
+        Err(e) => return path_err(e),
+    };
+    let rel = env.ws.rel(&real);
+
+    if real.is_dir() {
+        let (names, total) = list_dir_names(&real, 200);
+        let shown = if rel.is_empty() { ".".to_string() } else { rel };
+        let mut body = if names.is_empty() {
+            "(empty)".to_string()
+        } else {
+            names.join("\n")
+        };
+        if total > names.len() {
+            body.push_str(&format!("\n...({} more)", total - names.len()));
+        }
+        return ToolOutput::ok(format!("[{shown}/]\n{body}"));
+    }
+
+    let (mut file, meta) = match open_existing(env, raw, &real) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let head = match read_head(&mut file, fileio::BINARY_SNIFF_BYTES) {
+        Ok(h) => h,
+        Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: {e}")),
+    };
+    if meta.len() == 0 {
+        return ToolOutput::ok(format!("[{rel}: empty]"));
+    }
+    if fileio::looks_binary(&head) {
+        return ToolOutput::err(
+            ErrorClass::Binary,
+            format!("error: {rel} is a binary file ({} bytes)", meta.len()),
+        );
+    }
+
+    let s_idx = start.unwrap_or(1).max(1) as usize;
+    let explicit_end = end.map(|e| e.max(0) as usize);
+    let e_idx = explicit_end
+        .unwrap_or(s_idx + env.limits.read_lines - 1)
+        .max(s_idx);
+    let count_all = meta.len() <= env.limits.max_line_count_bytes;
+
+    // UTF-16 files are transcoded in memory (bounded by max_edit_bytes).
+    let lines: Box<dyn Iterator<Item = std::io::Result<fileio::Line>>> =
+        if Encoding::sniff(&head).is_utf16() {
+            let data = match fileio::read_limited(&mut file, env.limits.max_edit_bytes) {
+                Ok(d) => d,
+                Err(e) => return ToolOutput::err(ErrorClass::TooLarge, format!("error: {e}")),
+            };
+            let body = match TextBody::decode(&data) {
+                Ok(b) => b.body,
+                Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: {e}")),
+            };
+            Box::new(
+                BoundedLines::new(std::io::Cursor::new(body), env.limits.max_line_chars)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        } else {
+            if head.starts_with(Encoding::Utf8Bom.bom()) {
+                let _ = file.seek(SeekFrom::Start(3));
+            }
+            Box::new(BoundedLines::new(
+                BufReader::new(file),
+                env.limits.max_line_chars,
+            ))
+        };
+
+    let mut out = String::new();
+    let mut total = 0usize;
+    let mut last_shown = 0usize;
+    let mut capped = false;
+    for line in lines {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: {e}")),
+        };
+        total += 1;
+        if total >= s_idx && total <= e_idx && !capped {
+            let marker = if line.truncated {
+                " ...[line truncated]"
+            } else {
+                ""
+            };
+            let entry = format!("{total}: {}{marker}\n", line.text);
+            if out.len() + entry.len() > env.limits.max_read_output_bytes {
+                capped = true;
+            } else {
+                out.push_str(&entry);
+                last_shown = total;
+            }
+        }
+        if total > e_idx && !count_all {
+            break;
+        }
+    }
+    let total_str = if count_all || total <= e_idx {
+        total.to_string()
+    } else {
+        "?".to_string()
+    };
+    if total < s_idx {
+        return ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            format!("error: start={s_idx} is past the end of {rel} ({total} lines)"),
+        );
+    }
+    let header = format!("[{rel} L{s_idx}-{last_shown}/{total_str}]");
+    let mut text = format!("{header}\n{}", out.trim_end_matches('\n'));
+    let more = last_shown < total || (!count_all && total > e_idx);
+    if more && (capped || explicit_end.is_none()) {
+        text.push_str(&format!("\n...(more lines; pass start={})", last_shown + 1));
+    }
+    ToolOutput::ok(text)
+}
+
+// ---------- edit ----------
+
+fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    memchr::memmem::find_iter(hay, needle).collect()
+}
+
+fn line_of(hay: &[u8], pos: usize) -> usize {
+    memchr::memchr_iter(b'\n', &hay[..pos]).count() + 1
+}
+
+/// Locate the line window most similar to `old` for a helpful miss message.
+fn best_edit_match(content: &str, old: &str) -> Option<(usize, String, f64)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let old_lines: Vec<&str> = old.lines().map(str::trim).collect();
+    if lines.is_empty() || old_lines.is_empty() {
+        return None;
+    }
+    let window = old_lines.len();
+    let max_start = lines.len().saturating_sub(window);
+    let step = if max_start <= 2000 {
+        1
+    } else {
+        max_start / 2000
+    };
+    let mut best = (0.0f64, 0usize);
+    let mut i = 0;
+    while i <= max_start {
+        let score: f64 = old_lines
+            .iter()
+            .zip(&lines[i..(i + window).min(lines.len())])
+            .map(|(a, b)| text::bigram_similarity(a, b.trim()))
+            .sum::<f64>()
+            / window as f64;
+        if score > best.0 {
+            best = (score, i);
+        }
+        i += step;
+    }
+    if best.0 < 0.35 {
+        return None;
+    }
+    let lo = best.1.saturating_sub(2);
+    let hi = (best.1 + window + 2).min(lines.len());
+    let snippet = (lo..hi)
+        .map(|n| format!("{}: {}", n + 1, text::clip(lines[n], 300)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((best.1 + 1, snippet, best.0))
+}
+
+fn edit_preview(rel: &str, line: usize, old: &str, new: &str) -> String {
+    let mut out = vec![format!("@@ {rel} L{line} @@")];
+    let olds: Vec<String> = old.lines().map(|l| format!("-{l}")).collect();
+    let news: Vec<String> = new.lines().map(|l| format!("+{l}")).collect();
+    let all: Vec<String> = olds.into_iter().chain(news).collect();
+    let n = all.len();
+    out.extend(all.into_iter().take(24));
+    if n > 24 {
+        out.push(format!("...({} more diff lines)", n - 24));
+    }
+    out.join("\n")
+}
+
+fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
+    let raw = tri!(req_str(args, "path"));
+    let old = tri!(req_str(args, "old"));
+    let new = tri!(req_str(args, "new"));
+    if old.is_empty() {
+        return ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            "error: non-empty 'old' string is required",
+        );
+    }
+    let real = match env.ws.resolve(raw) {
+        Ok(p) => p,
+        Err(e) => return path_err(e),
+    };
+    let (mut file, _) = match open_existing(env, raw, &real) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let rel = env.ws.rel(&real);
+    let data = match fileio::read_limited(&mut file, env.limits.max_edit_bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            return ToolOutput::err(
+                ErrorClass::TooLarge,
+                format!("error: cannot edit {rel}: {e}"),
+            );
+        }
+    };
+    drop(file);
+    if fileio::looks_binary(&data) {
+        return ToolOutput::err(
+            ErrorClass::Binary,
+            format!("error: {rel} is a binary file; refusing to edit"),
+        );
+    }
+    let mut tb = match TextBody::decode(&data) {
+        Ok(tb) => tb,
+        Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: cannot edit {rel}: {e}")),
+    };
+    let nl = fileio::detect_newline(&tb.body);
+
+    // Match exactly first; for CRLF files also try the model's LF text as CRLF.
+    let mut old_b = old.as_bytes().to_vec();
+    let mut new_s = new.to_string();
+    let mut hits = find_all(&tb.body, &old_b);
+    let mut converted = false;
+    if hits.is_empty() && nl == Newline::CrLf && old.contains('\n') && !old.contains("\r\n") {
+        let conv = fileio::to_newline(old, Newline::CrLf).into_bytes();
+        let conv_hits = find_all(&tb.body, &conv);
+        if !conv_hits.is_empty() {
+            old_b = conv;
+            hits = conv_hits;
+            converted = true;
+        }
+    }
+    if nl == Newline::CrLf && (converted || !old.contains('\n')) && !new.contains("\r\n") {
+        new_s = fileio::to_newline(new, Newline::CrLf);
+    }
+
+    if hits.is_empty() {
+        let lossy = String::from_utf8_lossy(&tb.body);
+        let mut msg = format!("error: 'old' not found in {rel}.");
+        match best_edit_match(&lossy, old) {
+            Some((line, snippet, ratio)) => msg.push_str(&format!(
+                " Closest region (~{}% similar) near L{line}:\n{snippet}\nCopy the exact text (including indentation) and retry.",
+                (ratio * 100.0) as u32
+            )),
+            None => msg.push_str(" Read the file to verify the exact lines before retrying."),
+        }
+        return ToolOutput::err(ErrorClass::EditMiss, msg);
+    }
+    if hits.len() > 1 {
+        let lines: Vec<String> = hits
+            .iter()
+            .take(5)
+            .map(|&p| format!("L{}", line_of(&tb.body, p)))
+            .collect();
+        return ToolOutput::err(
+            ErrorClass::EditAmbiguous,
+            format!(
+                "error: 'old' matched {} locations in {rel} ({}). Add surrounding context so it matches once.",
+                hits.len(),
+                lines.join(", ")
+            ),
+        );
+    }
+
+    let pos = hits[0];
+    let line_start = tb.body[..pos]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line_end = |buf: &[u8], from: usize| {
+        buf[from..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(buf.len(), |i| from + i)
+    };
+    let old_lines =
+        String::from_utf8_lossy(&tb.body[line_start..line_end(&tb.body, pos + old_b.len())])
+            .replace('\r', "");
+    let mut updated = Vec::with_capacity(tb.body.len() + new_s.len());
+    updated.extend_from_slice(&tb.body[..pos]);
+    updated.extend_from_slice(new_s.as_bytes());
+    updated.extend_from_slice(&tb.body[pos + old_b.len()..]);
+    if updated.len() as u64 > env.limits.max_edit_bytes {
+        return ToolOutput::err(
+            ErrorClass::TooLarge,
+            format!("error: edited {rel} would exceed the size limit"),
+        );
+    }
+    let new_lines =
+        String::from_utf8_lossy(&updated[line_start..line_end(&updated, pos + new_s.len())])
+            .replace('\r', "");
+    tb.body = updated;
+    let bytes = match tb.encode() {
+        Ok(b) => b,
+        Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: {e}")),
+    };
+    if let Err(e) = fileio::atomic_write(env.ws, &real, &bytes) {
+        return path_err(e);
+    }
+    let line = line_of(&tb.body, pos);
+    ToolOutput::ok(format!(
+        "edited {rel}\n{}",
+        edit_preview(&rel, line, &old_lines, &new_lines)
+    ))
+    .mutated()
+}
+
+// ---------- write ----------
+
+fn handle_write(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
+    let raw = tri!(req_str(args, "path"));
+    let content = tri!(req_str(args, "content"));
+    if content.len() as u64 > env.limits.max_edit_bytes {
+        return ToolOutput::err(
+            ErrorClass::TooLarge,
+            "error: content exceeds the write size limit",
+        );
+    }
+    let real = match env.ws.resolve(raw) {
+        Ok(p) => p,
+        Err(e) => return path_err(e),
+    };
+    let rel = env.ws.rel(&real);
+    let mut text = content.to_string();
+    let mut encoding = Encoding::Utf8;
+    match fs::symlink_metadata(&real) {
+        Ok(m) if m.is_dir() => {
+            return ToolOutput::err(ErrorClass::IsDir, format!("error: is a directory: {raw}"));
+        }
+        Ok(m) if !m.is_file() => {
+            return ToolOutput::err(
+                ErrorClass::NotRegular,
+                format!("error: not a regular file: {raw}"),
+            );
+        }
+        Ok(_) => {
+            // Preserve the existing file's encoding/BOM and newline style.
+            if let Ok((mut f, _)) = env.ws.open_file(&real)
+                && let Ok(head) = read_head(&mut f, fileio::BINARY_SNIFF_BYTES)
+            {
+                encoding = Encoding::sniff(&head);
+                if fileio::detect_newline(&head) == Newline::CrLf && !text.contains("\r\n") {
+                    text = fileio::to_newline(&text, Newline::CrLf);
+                }
+            }
+            if encoding == Encoding::Utf8Bom {
+                text = text.trim_start_matches('\u{feff}').to_string();
+            }
+        }
+        Err(_) => {}
+    }
+    let tb = TextBody {
+        encoding,
+        body: text.into_bytes(),
+    };
+    let bytes = match tb.encode() {
+        Ok(b) => b,
+        Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: {e}")),
+    };
+    if let Err(e) = fileio::atomic_write(env.ws, &real, &bytes) {
+        return path_err(e);
+    }
+    let n_lines = content.lines().count();
+    ToolOutput::ok(format!(
+        "wrote {rel} ({n_lines} lines, {} bytes)",
+        bytes.len()
+    ))
+    .mutated()
+}
+
+// ---------- find ----------
+
+fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
+    let pattern = tri!(opt_str(args, "pattern")).filter(|p| !p.is_empty());
+    let glob_pat = tri!(opt_str(args, "glob")).filter(|g| !g.is_empty());
+    let raw_dir = tri!(opt_str(args, "path")).unwrap_or(".");
+    let base = match env.ws.resolve(raw_dir) {
+        Ok(p) => p,
+        Err(e) => return path_err(e),
+    };
+    if !base.exists() {
+        return not_found(env.ws, raw_dir, &base);
+    }
+    let glob = match glob_pat.map(globset::Glob::new) {
+        None => None,
+        Some(Ok(g)) => Some(g.compile_matcher()),
+        Some(Err(e)) => {
+            return ToolOutput::err(ErrorClass::InvalidArgs, format!("error: invalid glob: {e}"));
+        }
+    };
+    let regex = pattern.map(|p| {
+        regex::RegexBuilder::new(p)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .build()
+            .or_else(|_| {
+                regex::RegexBuilder::new(&regex::escape(p))
+                    .case_insensitive(true)
+                    .build()
+            })
+    });
+    let regex = match regex {
+        None => None,
+        Some(Ok(r)) => Some(r),
+        Some(Err(e)) => {
+            return ToolOutput::err(
+                ErrorClass::InvalidArgs,
+                format!("error: invalid pattern: {e}"),
+            );
+        }
+    };
+
+    let deadline = Instant::now() + env.limits.search_deadline;
+    let max_hits = env.limits.max_search_hits;
+    let mut stats = WalkStats::default();
+    let mut considered = 0usize;
+    let mut sample: Vec<String> = Vec::new();
+    let mut hits: Vec<String> = Vec::new();
+    let mut file_hits = 0usize;
+    let mut skipped_large = 0usize;
+    let mut skipped_binary = 0usize;
+    let mut hit_cap = false;
+
+    let mut visit = |real: &Path, rel: String| -> bool {
+        if let Some(g) = &glob {
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            if !g.is_match(&rel) && !g.is_match(name) {
+                return true;
+            }
+        }
+        considered += 1;
+        if sample.len() < 10 {
+            sample.push(rel.clone());
+        }
+        let Some(rx) = &regex else {
+            file_hits += 1;
+            if hits.len() < max_hits {
+                hits.push(rel);
+            }
+            return true;
+        };
+        if fs::metadata(real).map(|m| m.len()).unwrap_or(0) > env.limits.max_search_file_bytes {
+            skipped_large += 1;
+            return true;
+        }
+        let Ok((mut f, _)) = env.ws.open_file(real) else {
+            return true;
+        };
+        let Ok(head) = read_head(&mut f, fileio::BINARY_SNIFF_BYTES) else {
+            return true;
+        };
+        if fileio::looks_binary(&head) || Encoding::sniff(&head).is_utf16() {
+            skipped_binary += 1;
+            return true;
+        }
+        for (n, line) in BoundedLines::new(BufReader::new(f), 64 * 1024).enumerate() {
+            let Ok(line) = line else { break };
+            if let Some(m) = rx.find(&line.text) {
+                let t = line.text.trim();
+                let shown = if t.len() <= 160 {
+                    t.to_string()
+                } else {
+                    let s = text::floor_boundary(&line.text, m.start().saturating_sub(60));
+                    format!("...{}", text::clip(&line.text[s..], 157))
+                };
+                hits.push(format!("{rel}:{}: {shown}", n + 1));
+                if hits.len() >= max_hits {
+                    hit_cap = true;
+                    return false;
+                }
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+        }
+        true
+    };
+
+    if base.is_file() {
+        let rel = env.ws.rel(&base);
+        visit(&base, rel);
+    } else {
+        walk::walk_files(
+            env.ws,
+            &base,
+            env.limits.max_walk_files,
+            Some(deadline),
+            &mut stats,
+            |f| visit(&f.real, f.rel),
+        );
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    if stats.truncated || Instant::now() > deadline {
+        notes.push("search stopped early (time/file limit); narrow path or glob".into());
+    }
+    if skipped_large > 0 {
+        notes.push(format!("{skipped_large} large file(s) skipped"));
+    }
+    if skipped_binary > 0 && regex.is_some() {
+        notes.push(format!("{skipped_binary} binary file(s) skipped"));
+    }
+    let note = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n[{}]", notes.join("; "))
+    };
+
+    if hits.is_empty() {
+        let what = match pattern {
+            Some(p) => format!("no matches for {p:?} across {considered} file(s)"),
+            None => format!("no files matched glob={:?}", glob_pat.unwrap_or("*")),
+        };
+        let samples = if sample.is_empty() {
+            "(none)".to_string()
+        } else {
+            sample.join(", ")
+        };
+        return ToolOutput::empty(
+            ErrorClass::EmptySearch,
+            format!("{what}. Sample files: {samples}{note}"),
+        );
+    }
+    let mut out = hits.join("\n");
+    if regex.is_none() && file_hits > hits.len() {
+        out.push_str(&format!("\n...({} more files)", file_hits - hits.len()));
+    }
+    if hit_cap {
+        out.push_str(&format!(
+            "\n...(capped at {max_hits} hits; narrow path or glob)"
+        ));
+    }
+    out.push_str(&note);
+    ToolOutput::ok(out)
+}
+
+// ---------- exec ----------
+
+fn handle_exec(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
+    let cmd = tri!(req_str(args, "cmd"));
+    if cmd.trim().is_empty() {
+        return ToolOutput::err(ErrorClass::InvalidArgs, "error: 'cmd' is required");
+    }
+    let timeout = match tri!(opt_f64(args, "timeout")) {
+        Some(t) if t.is_finite() && t > 0.0 => {
+            Duration::from_secs_f64(t).min(env.limits.max_exec_timeout)
+        }
+        _ => env.limits.exec_timeout,
+    };
+    let res = match process::run_command(
+        cmd,
+        env.ws.root(),
+        timeout,
+        env.limits.max_exec_output_bytes,
+        env.cancel,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return ToolOutput::err(
+                ErrorClass::ExecFail,
+                format!("error: failed to start command: {e}"),
+            );
+        }
+    };
+    let mut parts = Vec::new();
+    if !res.stdout.trim().is_empty() {
+        parts.push(res.stdout.trim_end().to_string());
+    }
+    if !res.stderr.trim().is_empty() {
+        parts.push(format!("[stderr]\n{}", res.stderr.trim_end()));
+    }
+    let mut body = if parts.is_empty() {
+        "(no output)".to_string()
+    } else {
+        parts.join("\n")
+    };
+    if res.truncated {
+        body.push_str(&format!(
+            "\n[output truncated: {} stdout + {} stderr bytes total]",
+            res.stdout_bytes, res.stderr_bytes
+        ));
+    }
+    // Any command may have changed files; treat every completed exec as a mutation.
+    let mut out = if res.cancelled {
+        ToolOutput::err(
+            ErrorClass::Interrupted,
+            format!(
+                "error: command interrupted after {}ms\n{body}",
+                res.duration_ms
+            ),
+        )
+    } else if res.timed_out {
+        ToolOutput::err(
+            ErrorClass::ExecTimeout,
+            format!(
+                "error: command timed out after {}ms\n{body}",
+                res.duration_ms
+            ),
+        )
+    } else if res.exit_code != 0 {
+        ToolOutput::err(
+            ErrorClass::ExecFail,
+            format!("exit {} ({}ms)\n{body}", res.exit_code, res.duration_ms),
+        )
+    } else {
+        ToolOutput::ok(format!("exit 0 ({}ms)\n{body}", res.duration_ms))
+    };
+    out.exit_code = Some(res.exit_code);
+    out.mutated = true;
+    out
+}
+
+// ---------- read_obs ----------
+
+fn handle_read_obs(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
+    let id = tri!(req_str(args, "id"));
+    let start = tri!(opt_int(args, "start")).unwrap_or(1).max(1) as usize;
+    let end = tri!(opt_int(args, "end"))
+        .map(|e| e.max(1) as usize)
+        .unwrap_or(start + 199);
+    env.obs.read_range(id.trim(), start, end)
+}
+
+fn handle_load_tools_placeholder(_: &ToolEnv<'_>, _: &Map<String, Value>) -> ToolOutput {
+    ToolOutput::err(
+        ErrorClass::Internal,
+        "error: load_tools is handled by the registry",
+    )
+}
+
+/// Whim's compact default registry.
+///
+/// Core tools stay small so local models keep tool-call accuracy and prompt
+/// evaluation cost low. `load_tools` is core so optional tools are actually
+/// discoverable through the provider request.
+pub fn default_registry() -> ToolRegistry {
+    let path_obj = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});
+    ToolRegistry::new(vec![
+        ToolSpec {
+            name: "read",
+            description: "Read file lines or list a directory.",
+            parameters: path_obj(
+                json!({"path": {"type": "string"}, "start": {"type": "integer"}, "end": {"type": "integer"}}),
+                &["path"],
+            ),
+            capability: None,
+            core: true,
+            handler: handle_read,
+        },
+        ToolSpec {
+            name: "edit",
+            description: "Replace exact unique text in a file.",
+            parameters: path_obj(
+                json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}),
+                &["path", "old", "new"],
+            ),
+            capability: Some(Capability::Write),
+            core: true,
+            handler: handle_edit,
+        },
+        ToolSpec {
+            name: "write",
+            description: "Write full content to a file.",
+            parameters: path_obj(
+                json!({"path": {"type": "string"}, "content": {"type": "string"}}),
+                &["path", "content"],
+            ),
+            capability: Some(Capability::Write),
+            core: true,
+            handler: handle_write,
+        },
+        ToolSpec {
+            name: "find",
+            description: "Find files by glob and/or regex content match.",
+            parameters: json!({"type": "object", "properties": {"pattern": {"type": "string"}, "glob": {"type": "string"}, "path": {"type": "string"}}}),
+            capability: None,
+            core: true,
+            handler: handle_find,
+        },
+        ToolSpec {
+            name: "exec",
+            description: "Run a shell command in the workspace.",
+            parameters: json!({"type": "object", "properties": {"cmd": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["cmd"]}),
+            capability: Some(Capability::Exec),
+            core: true,
+            handler: handle_exec,
+        },
+        ToolSpec {
+            name: LOAD_TOOLS,
+            description: "Activate optional tools.",
+            parameters: json!({"type": "object", "properties": {"names": {"type": "array", "items": {"type": "string"}}}}),
+            capability: None,
+            core: true,
+            handler: handle_load_tools_placeholder,
+        },
+        ToolSpec {
+            name: "read_obs",
+            description: "Read lines from a stored observation (e.g. obs_0001).",
+            parameters: path_obj(
+                json!({"id": {"type": "string"}, "start": {"type": "integer"}, "end": {"type": "integer"}}),
+                &["id"],
+            ),
+            capability: None,
+            core: false,
+            handler: handle_read_obs,
+        },
+    ])
+}

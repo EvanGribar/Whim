@@ -9,10 +9,10 @@
 - **D-005 Solo developer comprehensibility:** architectural complexity needs evidence; do not adopt esoteric infrastructure simply because AI coding tools can generate it.
 - **D-006 Reuse prior art:** inspect existing research/implementations and licensing before new code. An upstream extension remains an acceptable outcome.
 - **D-007 User autonomy:** no mandatory accounts, tracking or dependency on Whim-operated servers.
+- **D-008 Implementation language: Rust (owner decision, 2026-12-19).** The Python v0.1.0 runtime from PR #2 (commit `5d54291`) was rewritten in Rust as a single static binary. This was the project owner's call, not the outcome of a profiling result; the only measurements taken so far are startup time and peak RSS of `whim tools` (see README), which say nothing about agent task performance. The Python code remains in git history. Dependencies are kept to established crates with a clear job (serde_json, ureq+rustls, regex, ignore, globset, tempfile, ctrlc, libc).
 
 ## Unresolved / must not be advertised as decided
 
-- Implementation language (TypeScript, Rust, hybrid).
 - Which benchmark tasks, local-model hardware and paid API budget.
 - Whether the initial implementation is a standalone harness or a proven upstream extension.
 - State store and event protocol.

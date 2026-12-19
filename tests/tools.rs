@@ -1,0 +1,447 @@
+//! Regression tests for the tool plane, including the PR #2 review findings.
+
+use std::fs;
+
+use serde_json::{Value, json};
+use whim::context::ObservationStore;
+use whim::permissions::{Mode, PermissionPolicy};
+use whim::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
+use whim::workspace::Workspace;
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    ws: Workspace,
+    limits: Limits,
+    obs: ObservationStore,
+    reg: ToolRegistry,
+    perms: PermissionPolicy,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        Fx {
+            _dir: dir,
+            ws,
+            limits: Limits::default(),
+            obs: ObservationStore::new(None, 4000),
+            reg: default_registry(),
+            perms: PermissionPolicy::allow_all(),
+        }
+    }
+    fn run(&mut self, tool: &str, args: Value) -> ToolOutput {
+        let env = ToolEnv {
+            ws: &self.ws,
+            limits: &self.limits,
+            obs: &self.obs,
+            cancel: None,
+        };
+        self.reg.execute(&env, &mut self.perms, tool, &args)
+    }
+    fn path(&self, rel: &str) -> std::path::PathBuf {
+        self.ws.root().join(rel)
+    }
+}
+
+#[test]
+fn core_schema_is_compact_and_exposes_load_tools() {
+    let fx = Fx::new();
+    let schemas = fx.reg.active_schemas();
+    let names: Vec<&str> = schemas
+        .iter()
+        .map(|s| s["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["read", "edit", "write", "find", "exec", "load_tools"]
+    );
+    let load = &schemas[5]["function"]["description"];
+    assert!(
+        load.as_str().unwrap().contains("read_obs"),
+        "optional tools must be discoverable: {load}"
+    );
+    let size = serde_json::to_string(&schemas).unwrap().len();
+    assert!(size < 1700, "core schema grew to {size} bytes");
+}
+
+#[test]
+fn write_read_edit_roundtrip() {
+    let mut fx = Fx::new();
+    assert!(
+        fx.run(
+            "write",
+            json!({"path": "src/calc.py", "content": "def add(a, b):\n    return a - b\n"})
+        )
+        .ok
+    );
+    let r = fx.run("read", json!({"path": "src/calc.py"}));
+    assert!(r.ok, "{}", r.text);
+    assert!(r.text.contains("2:     return a - b"));
+    let e = fx.run(
+        "edit",
+        json!({"path": "src/calc.py", "old": "return a - b", "new": "return a + b"}),
+    );
+    assert!(e.ok, "{}", e.text);
+    assert!(e.text.contains("+    return a + b"));
+    assert!(
+        fs::read_to_string(fx.path("src/calc.py"))
+            .unwrap()
+            .contains("return a + b")
+    );
+}
+
+#[test]
+fn read_accepts_numeric_strings_and_rejects_garbage() {
+    let mut fx = Fx::new();
+    fs::write(fx.path("a.txt"), "1\n2\n3\n4\n").unwrap();
+    let r = fx.run("read", json!({"path": "a.txt", "start": "2", "end": 3.0}));
+    assert!(r.ok, "{}", r.text);
+    assert!(r.text.contains("2: 2") && r.text.contains("3: 3") && !r.text.contains("4: 4"));
+    let bad = fx.run("read", json!({"path": "a.txt", "start": "two"}));
+    assert_eq!(bad.error_class, ErrorClass::InvalidArgs);
+    let notobj = fx.run("read", json!(["a.txt"]));
+    assert_eq!(notobj.error_class, ErrorClass::InvalidArgs);
+}
+
+#[test]
+fn read_bounds_huge_lines_and_reports_binary() {
+    let mut fx = Fx::new();
+    let mut big = "x".repeat(1_000_000);
+    big.push_str("\nsecond\n");
+    fs::write(fx.path("min.js"), &big).unwrap();
+    let r = fx.run("read", json!({"path": "min.js"}));
+    assert!(r.ok);
+    assert!(r.text.len() < 5000, "read returned {} bytes", r.text.len());
+    assert!(r.text.contains("[line truncated]"));
+    assert!(r.text.contains("2: second"));
+    fs::write(fx.path("bin"), b"\x7fELF\x00\x00\x01").unwrap();
+    assert_eq!(
+        fx.run("read", json!({"path": "bin"})).error_class,
+        ErrorClass::Binary
+    );
+}
+
+#[test]
+fn read_missing_suggests_siblings() {
+    let mut fx = Fx::new();
+    fs::write(fx.path("defaults.ini"), "[app]\n").unwrap();
+    let r = fx.run("read", json!({"path": "default.ini"}));
+    assert_eq!(r.error_class, ErrorClass::NotFound);
+    assert!(r.text.contains("defaults.ini"));
+}
+
+#[test]
+fn edit_miss_and_ambiguous_are_actionable() {
+    let mut fx = Fx::new();
+    fs::write(
+        fx.path("app.py"),
+        "def greet(name):\n    print('hello', name)\n    return True\n",
+    )
+    .unwrap();
+    let e = fx.run(
+        "edit",
+        json!({"path": "app.py", "old": "def greet(name):\n    print('hi', name)", "new": "pass"}),
+    );
+    assert_eq!(e.error_class, ErrorClass::EditMiss);
+    assert!(e.text.contains("Closest region"), "{}", e.text);
+    assert!(e.text.contains("print('hello', name)"));
+    fs::write(fx.path("dup.py"), "x = 1\ny = 2\nx = 1\n").unwrap();
+    let a = fx.run(
+        "edit",
+        json!({"path": "dup.py", "old": "x = 1", "new": "x = 2"}),
+    );
+    assert_eq!(a.error_class, ErrorClass::EditAmbiguous);
+    assert!(a.text.contains("L1") && a.text.contains("L3"));
+}
+
+#[test]
+fn edit_preserves_crlf_bom_invalid_bytes_and_unrelated_content() {
+    let mut fx = Fx::new();
+    // UTF-8 BOM + CRLF + an invalid byte far from the edit.
+    let original: &[u8] = b"\xEF\xBB\xBFfirst\r\ndef f():\r\n    return 1\r\nlatin1: \xE9\r\n";
+    fs::write(fx.path("w.py"), original).unwrap();
+    let e = fx.run(
+        "edit",
+        json!({"path": "w.py", "old": "def f():\n    return 1", "new": "def f():\n    return 2"}),
+    );
+    assert!(e.ok, "{}", e.text);
+    let after = fs::read(fx.path("w.py")).unwrap();
+    assert_eq!(
+        after,
+        b"\xEF\xBB\xBFfirst\r\ndef f():\r\n    return 2\r\nlatin1: \xE9\r\n"
+    );
+}
+
+#[test]
+fn edit_preserves_utf16() {
+    let mut fx = Fx::new();
+    let mut data = vec![0xFF, 0xFE];
+    for u in "name = \"é\"\r\n".encode_utf16() {
+        data.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(fx.path("u16.txt"), &data).unwrap();
+    assert!(
+        fx.run("edit", json!({"path": "u16.txt", "old": "é", "new": "ü"}))
+            .ok
+    );
+    let after = fs::read(fx.path("u16.txt")).unwrap();
+    assert_eq!(&after[..2], &[0xFF, 0xFE]);
+    let units: Vec<u16> = after[2..]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert_eq!(String::from_utf16(&units).unwrap(), "name = \"ü\"\r\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_and_write_preserve_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fx = Fx::new();
+    fs::write(fx.path("run.sh"), "#!/bin/sh\necho a\n").unwrap();
+    fs::set_permissions(fx.path("run.sh"), fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(
+        fx.run(
+            "edit",
+            json!({"path": "run.sh", "old": "echo a", "new": "echo b"})
+        )
+        .ok
+    );
+    assert_eq!(
+        fs::metadata(fx.path("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
+    );
+    assert!(
+        fx.run(
+            "write",
+            json!({"path": "run.sh", "content": "#!/bin/sh\necho c\n"})
+        )
+        .ok
+    );
+    assert_eq!(
+        fs::metadata(fx.path("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
+    );
+}
+
+#[test]
+fn write_keeps_existing_crlf_style() {
+    let mut fx = Fx::new();
+    fs::write(fx.path("c.txt"), "a\r\nb\r\n").unwrap();
+    assert!(
+        fx.run("write", json!({"path": "c.txt", "content": "x\ny\n"}))
+            .ok
+    );
+    assert_eq!(fs::read(fx.path("c.txt")).unwrap(), b"x\r\ny\r\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_does_not_use_predictable_temp_or_follow_planted_link() {
+    let mut fx = Fx::new();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.txt");
+    fs::write(&victim, "untouched").unwrap();
+    // The old Python implementation wrote to `.<name>.whim.tmp`; plant a link there.
+    std::os::unix::fs::symlink(&victim, fx.path(".target.txt.whim.tmp")).unwrap();
+    assert!(
+        fx.run("write", json!({"path": "target.txt", "content": "new"}))
+            .ok
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(fs::read_to_string(fx.path("target.txt")).unwrap(), "new");
+}
+
+#[test]
+fn find_glob_regex_gitignore_and_empty_hint() {
+    let mut fx = Fx::new();
+    fs::create_dir_all(fx.path("docs/migrations")).unwrap();
+    fs::write(
+        fx.path("docs/migrations/2025-auth.md"),
+        "Migrate /v1/legacy-auth -> /v2/token\n",
+    )
+    .unwrap();
+    fs::create_dir_all(fx.path(".git")).unwrap();
+    fs::write(fx.path(".git/config"), "legacy-auth ignored\n").unwrap();
+    fs::create_dir_all(fx.path("build")).unwrap();
+    fs::write(fx.path("build/gen.md"), "legacy-auth generated\n").unwrap();
+    fs::write(fx.path(".gitignore"), "build/\n").unwrap();
+
+    let hit = fx.run("find", json!({"pattern": "legacy-auth"}));
+    assert!(hit.ok, "{}", hit.text);
+    assert!(hit.text.contains("docs/migrations/2025-auth.md:1:"));
+    assert!(
+        !hit.text.contains(".git/") && !hit.text.contains("build/"),
+        "{}",
+        hit.text
+    );
+
+    let glob = fx.run("find", json!({"glob": "*.md"}));
+    assert_eq!(glob.text.trim(), "docs/migrations/2025-auth.md");
+
+    let miss = fx.run("find", json!({"pattern": "does_not_exist_xyz"}));
+    assert!(miss.ok);
+    assert_eq!(miss.error_class, ErrorClass::EmptySearch);
+    assert!(miss.text.contains("Sample files"));
+}
+
+#[cfg(unix)]
+#[test]
+fn find_never_reads_through_symlinks_out_of_workspace() {
+    let mut fx = Fx::new();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("id_rsa"), "PRIVATE KEY MATERIAL\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("id_rsa"), fx.path("innocent.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), fx.path("linked_dir")).unwrap();
+    fs::write(fx.path("real.txt"), "nothing here\n").unwrap();
+    let r = fx.run("find", json!({"pattern": "PRIVATE KEY"}));
+    assert!(!r.text.contains("PRIVATE KEY MATERIAL"), "{}", r.text);
+    assert_eq!(r.error_class, ErrorClass::EmptySearch);
+    let r = fx.run("read", json!({"path": "innocent.txt"}));
+    assert_eq!(r.error_class, ErrorClass::PathBoundary);
+}
+
+#[cfg(unix)]
+#[test]
+fn find_skips_fifos_instead_of_hanging() {
+    let mut fx = Fx::new();
+    let c = std::ffi::CString::new(fx.path("pipe").to_str().unwrap()).unwrap();
+    // SAFETY: valid C path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    fs::write(fx.path("a.txt"), "needle\n").unwrap();
+    let r = fx.run("find", json!({"pattern": "needle"}));
+    assert!(r.text.contains("a.txt:1: needle"));
+}
+
+#[test]
+fn exec_is_denied_by_default_policy() {
+    let mut fx = Fx::new();
+    fx.perms = PermissionPolicy::default();
+    let r = fx.run("exec", json!({"cmd": "echo hi"}));
+    assert_eq!(r.error_class, ErrorClass::PermissionDenied);
+    fx.perms = PermissionPolicy::new(Mode::Ask, Mode::Allow);
+    assert_eq!(
+        fx.run("exec", json!({"cmd": "echo hi"})).error_class,
+        ErrorClass::PermissionDenied
+    );
+    fx.perms = PermissionPolicy::new(Mode::Allow, Mode::Deny);
+    assert_eq!(
+        fx.run("write", json!({"path": "x", "content": "y"}))
+            .error_class,
+        ErrorClass::PermissionDenied
+    );
+    assert!(!fx.path("x").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_reports_exit_codes_and_bounded_output() {
+    let mut fx = Fx::new();
+    let r = fx.run("exec", json!({"cmd": "exit 3"}));
+    assert_eq!(r.error_class, ErrorClass::ExecFail);
+    assert_eq!(r.exit_code, Some(3));
+    fx.limits.max_exec_output_bytes = 1024;
+    let r = fx.run("exec", json!({"cmd": "yes | head -c 2000000"}));
+    assert!(r.ok);
+    assert!(r.text.contains("output truncated"));
+    assert!(r.text.len() < 2000);
+    let t = fx.run("exec", json!({"cmd": "sleep 5", "timeout": 0.2}));
+    assert_eq!(t.error_class, ErrorClass::ExecTimeout);
+}
+
+#[test]
+fn load_tools_activates_optional_tools() {
+    let mut fx = Fx::new();
+    assert!(!fx.reg.is_active("read_obs"));
+    let r = fx.run("load_tools", json!({}));
+    assert!(r.text.contains("read_obs"));
+    let r = fx.run("load_tools", json!({"names": ["read_obs"]}));
+    assert!(r.ok);
+    assert!(fx.reg.is_active("read_obs"));
+    let names: Vec<String> = fx
+        .reg
+        .active_schemas()
+        .iter()
+        .map(|s| s["function"]["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names.last().unwrap(), "read_obs");
+    let r = fx.run("load_tools", json!({"names": ["nope"]}));
+    assert_eq!(r.error_class, ErrorClass::ToolUnknown);
+}
+
+#[test]
+fn unknown_tool_lists_available() {
+    let mut fx = Fx::new();
+    let r = fx.run("delete_everything", json!({}));
+    assert_eq!(r.error_class, ErrorClass::ToolUnknown);
+    assert!(r.text.contains("read, edit"));
+}
+
+// ---- Parity with the Python v0.1.0 test suite (tests/test_*.py at 5d54291) ----
+
+#[test]
+fn parity_parent_traversal_is_a_boundary_error() {
+    let mut fx = Fx::new();
+    for tool in ["read", "edit", "write"] {
+        let r = fx.run(
+            tool,
+            json!({"path": "../secret.txt", "old": "a", "new": "b", "content": "x"}),
+        );
+        assert_eq!(
+            r.error_class,
+            ErrorClass::PathBoundary,
+            "{tool}: {}",
+            r.text
+        );
+    }
+    assert_eq!(
+        fx.run("find", json!({"pattern": "x", "path": ".."}))
+            .error_class,
+        ErrorClass::PathBoundary
+    );
+}
+
+#[test]
+fn parity_small_observation_stays_inline() {
+    let mut store = ObservationStore::new(None, 200);
+    let (text, id) = store.maybe_spill("short output");
+    assert_eq!(text, "short output");
+    assert!(id.is_none());
+}
+
+#[test]
+fn parity_find_without_pattern_lists_files_with_cap() {
+    let mut fx = Fx::new();
+    for i in 0..100 {
+        fs::write(fx.path(&format!("f{i:03}.txt")), "x").unwrap();
+    }
+    let r = fx.run("find", json!({"glob": "*.txt"}));
+    assert!(r.ok);
+    assert_eq!(r.text.lines().filter(|l| l.ends_with(".txt")).count(), 80);
+    assert!(r.text.contains("...(20 more files)"), "{}", r.text);
+}
+
+#[test]
+fn parity_read_pages_in_200_line_windows() {
+    let mut fx = Fx::new();
+    let body: String = (1..=450).map(|i| format!("line {i}\n")).collect();
+    fs::write(fx.path("long.txt"), body).unwrap();
+    let r = fx.run("read", json!({"path": "long.txt"}));
+    assert!(
+        r.text.starts_with("[long.txt L1-200/450]"),
+        "{}",
+        &r.text[..40]
+    );
+    assert!(r.text.contains("pass start=201"));
+    let r = fx.run("read", json!({"path": "long.txt", "start": 401}));
+    assert!(r.text.starts_with("[long.txt L401-450/450]"));
+}

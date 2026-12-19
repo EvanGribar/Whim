@@ -2,3 +2,4 @@
 /.pilot/
 /.whim/
 __pycache__/
+/target/
