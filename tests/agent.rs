@@ -1,0 +1,590 @@
+//! End-to-end agent tests with scripted providers (no model inference).
+
+use std::fs;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use whim::agent::{Agent, AgentConfig, Status, UiEvent};
+use whim::events::{load_events, summarize};
+use whim::message::{Role, ToolCall};
+use whim::permissions::{Approval, Capability, Mode, PermissionPolicy};
+use whim::provider::{
+    ModelResponse, ProviderError, ScriptedProvider, Usage, text_response, tool_response,
+};
+use whim::redact::Redactor;
+
+fn call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+    ToolCall::new(id, name, args)
+}
+
+fn agent(
+    ws: &std::path::Path,
+    p: &ScriptedProvider,
+    cfg: AgentConfig,
+    perms: PermissionPolicy,
+) -> Agent {
+    Agent::new(ws, Box::new(p.clone()), cfg, perms, Redactor::default()).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn vertical_slice_bugfix_with_edit_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    fs::write(
+        ws.join("mathlib.sh"),
+        "multiply() { echo $(( $1 + $2 )); }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("test.sh"),
+        ". ./mathlib.sh\n[ \"$(multiply 3 4)\" = 12 ] && echo OK || exit 1\n",
+    )
+    .unwrap();
+    let with_usage = |mut r: ModelResponse, u: Usage| {
+        r.usage = u;
+        r
+    };
+    let p = ScriptedProvider::new(vec![
+        with_usage(
+            tool_response(vec![call("c1", "find", json!({"glob": "*.sh"}))]),
+            Usage {
+                prompt_tokens: 120,
+                completion_tokens: 12,
+                cache_n: 0,
+                prompt_n: 120,
+            },
+        ),
+        with_usage(
+            tool_response(vec![call(
+                "c2",
+                "edit",
+                json!({"path": "mathlib.sh", "old": "$1 - $2", "new": "$1 * $2"}),
+            )]),
+            Usage {
+                prompt_tokens: 160,
+                completion_tokens: 20,
+                cache_n: 100,
+                prompt_n: 60,
+            },
+        ),
+        // Identical failed edit: blocked by the loop guard without executing.
+        with_usage(
+            tool_response(vec![call(
+                "c3",
+                "edit",
+                json!({"path": "mathlib.sh", "old": "$1 - $2", "new": "$1 * $2"}),
+            )]),
+            Usage {
+                prompt_tokens: 220,
+                completion_tokens: 20,
+                cache_n: 150,
+                prompt_n: 70,
+            },
+        ),
+        with_usage(
+            tool_response(vec![call(
+                "c4",
+                "edit",
+                json!({"path": "mathlib.sh", "old": "$1 + $2", "new": "$1 * $2"}),
+            )]),
+            Usage {
+                prompt_tokens: 260,
+                completion_tokens: 20,
+                cache_n: 210,
+                prompt_n: 50,
+            },
+        ),
+        with_usage(
+            tool_response(vec![call("c5", "exec", json!({"cmd": "sh test.sh"}))]),
+            Usage {
+                prompt_tokens: 300,
+                completion_tokens: 15,
+                cache_n: 250,
+                prompt_n: 50,
+            },
+        ),
+        with_usage(
+            text_response("Fixed multiply and verified test.sh prints OK."),
+            Usage {
+                prompt_tokens: 320,
+                completion_tokens: 18,
+                cache_n: 290,
+                prompt_n: 30,
+            },
+        ),
+    ]);
+    let mut a = agent(
+        ws,
+        &p,
+        AgentConfig {
+            max_turns: 10,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("Fix multiply in mathlib.sh and verify it passes.");
+    assert_eq!(r.status, Status::Completed, "{r:?}");
+    assert_eq!(
+        (r.turns, r.tool_calls, r.guard_interventions, r.cache_n),
+        (6, 5, 1, 1000)
+    );
+    assert!(
+        fs::read_to_string(ws.join("mathlib.sh"))
+            .unwrap()
+            .contains("$1 * $2")
+    );
+    let reqs = p.requests.lock().unwrap();
+    let exec_result = reqs[5]
+        .0
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Tool)
+        .unwrap();
+    assert!(
+        exec_result.content.as_deref().unwrap().contains("OK"),
+        "{exec_result:?}"
+    );
+    drop(reqs);
+
+    let events = load_events(r.events_path.as_ref().unwrap()).unwrap();
+    let s = summarize(&events);
+    assert_eq!(s.final_status, "completed");
+    assert_eq!(s.guard_interventions, 1);
+    assert!(s.in_flight_tools.is_empty());
+}
+
+#[test]
+fn search_streak_stops_cleanly_and_every_call_gets_a_result() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("readme.txt"), "hello world\n").unwrap();
+    // Find-only turns: successful reads would reset the streak.
+    let p = ScriptedProvider::new(
+        (0..8)
+            .map(|i| {
+                tool_response(vec![call(
+                    &format!("s{i}"),
+                    "find",
+                    json!({"pattern": format!("missing_{i}")}),
+                )])
+            })
+            .collect(),
+    );
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            max_turns: 10,
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    let r = a.run("Find a nonexistent token.");
+    assert_eq!(r.status, Status::LoopDetected);
+    assert!(r.stop_reason.contains("search_streak"));
+    assert!(r.tool_calls <= 5);
+    assert_tool_calls_answered(a.messages());
+}
+
+fn assert_tool_calls_answered(msgs: &[whim::message::Message]) {
+    for (i, m) in msgs.iter().enumerate() {
+        for tc in &m.tool_calls {
+            let answered = msgs[i + 1..]
+                .iter()
+                .take_while(|n| n.role == Role::Tool)
+                .any(|n| n.tool_call_id.as_deref() == Some(&tc.id));
+            assert!(answered, "tool call {} has no result", tc.id);
+        }
+    }
+}
+
+#[test]
+fn progressive_discovery_through_provider_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call(
+            "c1",
+            "load_tools",
+            json!({"names": ["read_obs"]}),
+        )]),
+        text_response("ok"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    assert_eq!(a.run("x").status, Status::Completed);
+    let first = p.tool_names(0);
+    assert!(
+        first.contains(&"load_tools".to_string()),
+        "load_tools must be in the first request: {first:?}"
+    );
+    assert!(!first.contains(&"read_obs".to_string()));
+    let reqs = p.requests.lock().unwrap();
+    let desc = reqs[0]
+        .1
+        .iter()
+        .find(|s| s["function"]["name"] == "load_tools")
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(reqs);
+    assert!(desc.contains("read_obs"), "{desc}");
+    assert!(p.tool_names(1).contains(&"read_obs".to_string()));
+}
+
+#[test]
+fn spilled_output_activates_read_obs_and_is_retrievable() {
+    let dir = tempfile::tempdir().unwrap();
+    let big: String = (1..=400)
+        .map(|i| format!("row {i:04} {}\n", "z".repeat(20)))
+        .collect();
+    fs::write(dir.path().join("big.txt"), &big).unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call(
+            "c1",
+            "read",
+            json!({"path": "big.txt", "start": 1, "end": 400}),
+        )]),
+        tool_response(vec![call(
+            "c2",
+            "read_obs",
+            json!({"id": "obs_0001", "start": 300, "end": 301}),
+        )]),
+        text_response("done"),
+    ]);
+    let cfg = AgentConfig {
+        inline_obs_limit: 2000,
+        ..Default::default()
+    };
+    let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
+    assert_eq!(a.run("read it").status, Status::Completed);
+    assert!(p.tool_names(1).contains(&"read_obs".to_string()));
+    let reqs = p.requests.lock().unwrap();
+    let spilled = reqs[1].0.last().unwrap().content.clone().unwrap();
+    assert!(
+        spilled.contains("obs_0001") && spilled.len() < 2500,
+        "{}",
+        spilled.len()
+    );
+    let reread = reqs[2].0.last().unwrap().content.clone().unwrap();
+    assert!(reread.contains("row 0299"), "{reread}");
+}
+
+#[test]
+fn invalid_tool_arguments_are_reported_not_executed() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![ToolCall::from_raw(
+            "c1",
+            "write",
+            "{\"path\": \"x.txt\", \"content\": ",
+        )]),
+        tool_response(vec![call("c2", "nope", json!({}))]),
+        text_response("gave up"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    let r = a.run("x");
+    assert_eq!(r.status, Status::Completed);
+    assert!(!dir.path().join("x.txt").exists());
+    let reqs = p.requests.lock().unwrap();
+    assert!(
+        reqs[1]
+            .0
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("not valid JSON")
+    );
+    assert!(
+        reqs[2]
+            .0
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("unknown tool")
+    );
+}
+
+#[test]
+fn provider_errors_and_truncation_are_distinct_statuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::with_results(vec![Err(ProviderError::Malformed(
+        "missing choices[0]".into(),
+    ))]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    let r = a.run("x");
+    assert_eq!(r.status, Status::ProviderError);
+    assert!(r.final_answer.contains("missing choices"));
+
+    let mut cut = text_response("The answer is");
+    cut.finish_reason = "length".into();
+    let p = ScriptedProvider::new(vec![cut]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    assert_eq!(a.run("x").status, Status::Truncated);
+}
+
+#[test]
+fn exec_approval_flow_and_denial_feedback() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let asked2 = asked.clone();
+    let perms = PermissionPolicy::new(Mode::Ask, Mode::Allow).with_approver(Box::new(
+        move |cap, _tool, args| {
+            assert_eq!(cap, Capability::Exec);
+            asked2
+                .lock()
+                .unwrap()
+                .push(args["cmd"].as_str().unwrap().to_string());
+            Approval::Deny
+        },
+    ));
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "exec", json!({"cmd": "touch pwned"}))]),
+        text_response("ok"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        perms,
+    );
+    a.run("x");
+    assert_eq!(*asked.lock().unwrap(), vec!["touch pwned"]);
+    assert!(!dir.path().join("pwned").exists());
+    let reqs = p.requests.lock().unwrap();
+    assert!(
+        reqs[1]
+            .0
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("permission denied")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interruption_kills_running_tool_and_keeps_transcript_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![
+            call("c1", "exec", json!({"cmd": "sleep 30"})),
+            call("c2", "read", json!({"path": "."})),
+        ]),
+        text_response("never"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let cancel = a.cancel_handle();
+    a.set_observer(Box::new(move |ev| {
+        if let UiEvent::ToolStart { name: "exec", .. } = ev {
+            let c = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                c.store(true, Ordering::SeqCst);
+            });
+        }
+    }));
+    let t = std::time::Instant::now();
+    let r = a.run("x");
+    assert_eq!(r.status, Status::Interrupted);
+    assert!(t.elapsed().as_secs() < 5);
+    assert_tool_calls_answered(a.messages());
+    assert_eq!(
+        p.requests.lock().unwrap().len(),
+        1,
+        "no further model request after interrupt"
+    );
+    // The conversation can continue after an interruption.
+    assert_eq!(a.run("go on").status, Status::Completed);
+}
+
+#[test]
+fn resume_reconciles_unfinished_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "read", json!({"path": "."}))]),
+        text_response("first done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    a.run("first task");
+    let sid = a.session_id().to_string();
+    drop(a);
+
+    // Simulate a crash mid-tool: append a dangling tool call to the transcript.
+    let tpath = dir
+        .path()
+        .join(".whim/sessions")
+        .join(&sid)
+        .join("transcript.json");
+    let mut t: serde_json::Value = serde_json::from_slice(&fs::read(&tpath).unwrap()).unwrap();
+    t["messages"].as_array_mut().unwrap().push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": "dangling", "type": "function", "function": {"name": "exec", "arguments": "{\"cmd\":\"make deploy\"}"}}]}));
+    fs::write(&tpath, serde_json::to_vec(&t).unwrap()).unwrap();
+
+    let p2 = ScriptedProvider::new(vec![text_response("resumed")]);
+    let mut b = Agent::resume(
+        dir.path(),
+        Box::new(p2.clone()),
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+        Redactor::default(),
+        &sid,
+    )
+    .unwrap();
+    let r = b.run("continue");
+    assert_eq!(r.status, Status::Completed);
+    let reqs = p2.requests.lock().unwrap();
+    let msgs = &reqs[0].0;
+    let unknown = msgs
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("dangling"))
+        .unwrap();
+    assert!(
+        unknown
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("result unknown")
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.content.as_deref() == Some("first task"))
+    );
+    assert_tool_calls_answered(msgs);
+
+    assert!(
+        Agent::resume(
+            dir.path(),
+            Box::new(ScriptedProvider::default()),
+            AgentConfig::default(),
+            PermissionPolicy::default(),
+            Redactor::default(),
+            "../../etc"
+        )
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn secrets_are_redacted_from_model_context_and_persisted_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sk-live-0123456789abcdef";
+    fs::write(dir.path().join(".env"), format!("API_KEY={secret}\n")).unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "read", json!({"path": ".env"}))]),
+        text_response("done"),
+    ]);
+    let mut a = Agent::new(
+        dir.path(),
+        Box::new(p.clone()),
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+        Redactor::new(vec![secret.to_string()]),
+    )
+    .unwrap();
+    a.run(&format!("my key is {secret}"));
+    let reqs = p.requests.lock().unwrap();
+    assert!(
+        !reqs[1]
+            .0
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .contains(secret)
+    );
+    let sdir = dir.path().join(".whim/sessions").join(a.session_id());
+    for f in ["events.jsonl", "transcript.json"] {
+        let body = fs::read_to_string(sdir.join(f)).unwrap();
+        assert!(!body.contains(secret), "{f} leaks the secret");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(sdir.join("events.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".whim/.gitignore")).unwrap(),
+        "*\n"
+    );
+}
+
+#[test]
+fn conversation_continues_across_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![text_response("one"), text_response("two")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    assert_eq!(a.run("first").final_answer, "one");
+    assert_eq!(a.run("second").final_answer, "two");
+    let reqs = p.requests.lock().unwrap();
+    let roles: Vec<Role> = reqs[1].0.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::System, Role::User, Role::Assistant, Role::User]
+    );
+}

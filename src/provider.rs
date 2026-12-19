@@ -388,6 +388,9 @@ pub struct OpenAiProvider {
 fn install_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
+    // ring avoids the aws-lc C/CMake build on every platform; post-quantum key
+    // exchange is not needed for talking to a model endpoint today.
+    #[allow(deprecated)]
     ONCE.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
@@ -562,12 +565,15 @@ impl Provider for OpenAiProvider {
 
 // ---------- scripted provider ----------
 
+/// One recorded request: the messages and tool schemas sent.
+pub type RecordedRequest = (Vec<Message>, Vec<Value>);
+
 /// Deterministic provider for tests: returns queued responses in order and
 /// records every request it receives.
 #[derive(Clone, Default)]
 pub struct ScriptedProvider {
     responses: Arc<Mutex<VecDeque<Result<ModelResponse, ProviderError>>>>,
-    pub requests: Arc<Mutex<Vec<(Vec<Message>, Vec<Value>)>>>,
+    pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
 impl ScriptedProvider {
