@@ -8,7 +8,7 @@ Whim runs on your machine, talks to a model server you choose (llama.cpp, Ollama
 
 ## Install
 
-Requires a Rust toolchain (1.85+) and the C compiler Rust already expects on your platform (MSVC Build Tools on Windows, Xcode command-line tools on macOS, gcc or clang on Linux); TLS uses `ring`, so CMake is not needed.
+Requires a Rust toolchain (1.88+) and the C compiler Rust already expects on your platform (MSVC Build Tools on Windows, Xcode command-line tools on macOS, gcc or clang on Linux); TLS uses `ring`, so CMake is not needed.
 
 ```sh
 cargo install --path .          # installs the `whim` binary
