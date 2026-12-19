@@ -2,14 +2,15 @@
 
 ## Product promise
 
-A local app that orchestrates AI agents with rich real-world capabilities and **high verified output quality per unit of time, money and compute**. It should remain productive with local inference, support optional BYO cloud model APIs, and never require Whim-operated infrastructure.
+A local app that orchestrates AI agents with rich real-world capabilities and **high verified output quality per unit of time, money and compute**. The app runs locally, works equally well with hosted model APIs and local inference servers, favors neither, and never requires Whim-operated infrastructure.
 
 **Who:** individual power users and developers, initially AI-assisted software developers who already understand tools, branches, diffs and terminal commands. Later: general-purpose local automation with strict permission controls.
 
 ## Non-negotiable behavior
 
 - Fully local control-plane, files, session store, search/index, configuration, telemetry and tool execution. No mandatory account, cloud service or calls to a Whim endpoint. Explicit network usage only when user picks a remote model/tool.
-- Offline mode: compatible user-installed local LLM, locally available dependencies and tools, no hidden download requirement after installation.
+- Provider neutrality: hosted APIs (OpenAI, OpenRouter and other OpenAI-compatible services) and local servers (llama.cpp, Ollama, LM Studio, vLLM) are equal options. No preset, prompt or default should quietly assume one kind of model.
+- Offline mode, for users who choose a local model: compatible user-installed local LLM, locally available dependencies and tools, no hidden download requirement after installation.
 - Bring your own models; support modern streaming, tool calling, context limits, retries, cancellation and honest capability negotiation. Do not silently emulate unsupported model features.
 - Persist sessions and resume after process interruption without silently repeating destructive operations.
 - Default-deny or ask for consequential shell/file/network writes; provide clear audit trails and granular scopes.
@@ -37,7 +38,7 @@ This is a **destination map**, not an instruction to implement all capabilities 
 
 1. “Fix this failing test”: inspect local code, edit safely, run tests, report verified result and diff.
 2. “Understand this large codebase”: discover relevant files without flooding context.
-3. “Work offline”: same local application and filesystem tools with a local model runtime and no external request.
+3. “Use the model that fits”: switch between a hosted frontier model and a local model without changing tools, permissions or workflow; with a local model, work offline with no external request.
 4. “Continue after crash”: recover state without rerunning previously completed shell actions blindly.
 5. “Use many integrations”: register many tools while exposing only relevant schemas and verifying discovery recall.
 6. “Run long task”: durable trace, bounded spending, approval gates and proper partial progress.
@@ -45,7 +46,7 @@ This is a **destination map**, not an instruction to implement all capabilities 
 
 ## Human-facing quality gates
 
-- Fresh install to first local working task on Windows, macOS and Linux follows documented reproducible steps.
+- Fresh install to first working task on Windows, macOS and Linux, with either a hosted API key or a local server, follows documented reproducible steps.
 - Errors explain what happened and what to do next.
 - Accessible, readable terminal interaction; no compulsory dashboard/browser.
 - Clearly visible model/provider, cost estimate, active tool, permissions and task state.

@@ -29,7 +29,7 @@ This is a **qualitative research snapshot, not an audited feature-parity table**
 
 ### Competitive positioning we could reasonably test
 
-**Proposed position:** a local-first agent runtime where full developer-grade capabilities are available, but context and resource expenditure scales with *what the task needs*, not everything the installation supports.
+**Proposed position:** an agent runtime that runs on the user's machine, works equally with hosted and local models, and where full developer-grade capabilities are available, but context and resource expenditure scales with *what the task needs*, not everything the installation supports.
 
 Differentiation is **not** “Rust,” “small binary,” “AI native,” “has MCP,” “has subagents,” or “supports many models.” All are copyable features and/or already exist.
 
@@ -37,7 +37,7 @@ A meaningful demonstration would show Whim on the same model and verified task s
 1. matches or improves completion and safety;
 2. reduces charged tokens per *verified success* and/or wall-clock time;
 3. delivers important end-user features without eager context or memory penalties;
-4. remains robust with large plugin catalogs, long sessions, low-power hardware and optional offline local models.
+4. remains robust with large plugin catalogs, long sessions and low-power hardware, across both hosted and local models (including offline use with a local model).
 
 ### Competition risks
 

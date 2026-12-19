@@ -2,7 +2,7 @@
 
 ## Design principle: rich capabilities, demand-loaded costs
 
-A compact **policy-enforcing local core** orchestrates model turns and tool actions. Everything else is an optional capability loaded only when needed. The same core must support local and optional remote inference, headless use and rich interfaces.
+A compact **policy-enforcing local core** orchestrates model turns and tool actions. Everything else is an optional capability loaded only when needed. The same core must support hosted and local inference equally, headless use and rich interfaces.
 
 ```text
                     CLI / TUI / headless SDK / optional desktop
@@ -14,7 +14,7 @@ A compact **policy-enforcing local core** orchestrates model turns and tool acti
        +---------------+------------------+------------------------+
                        |                  |
              provider adapter       capability registry
-             local or BYO API       tools / MCP / skills / plugins
+             hosted or local        tools / MCP / skills / plugins
                        |                  |
              response stream     permission broker + OS sandbox
                                           |
@@ -35,7 +35,7 @@ Crash recovery: a command that started but has no confirmed completion is **unkn
 
 Normalize: streaming deltas, tool calls, typed refusal/errors, usage/cached usage, context-size declarations, thinking settings, cancellation, and optional modalities. Do **not** erase important provider-specific fields. Support capability negotiation and fallbacks with explicit warnings.
 
-**Local model support** is a product requirement; locally running Ollama or compatible runtimes are potential adapters, but verify versions, tool-call schema adherence and actual offline installation pathways.
+**Hosted and local providers are equally first-class.** Hosted APIs (OpenAI, OpenRouter and compatible services) and local runtimes (llama.cpp, Ollama, LM Studio, vLLM) go through the same adapter. For each, verify versions, streaming and tool-call schema adherence; for local runtimes, also verify actual offline installation pathways.
 
 ### 3. Context/observation engine
 
