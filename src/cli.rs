@@ -46,6 +46,7 @@ OPTIONS:
       --seed <N>            Sampling seed (default: 0)
       --no-stream           Disable streaming responses
       --no-cache            Do not send llama.cpp cache_prompt
+      --allow-insecure-http Allow sending an API key over http:// to a non-local host
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
   -h, --help                Show this help
@@ -114,6 +115,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--temperature" => cli.overrides.temperature = Some(parse_num(&flag, &value(&flag)?)?),
             "--seed" => cli.overrides.seed = Some(parse_num(&flag, &value(&flag)?)?),
             "--no-stream" => cli.overrides.no_stream = true,
+            "--allow-insecure-http" => cli.overrides.allow_insecure_http = true,
             "--no-cache" => cli.overrides.no_cache = true,
             "--no-persist" => cli.no_persist = true,
             "--json" => cli.json = true,
@@ -302,6 +304,7 @@ fn build_agent(
         base_url: s.base_url.clone(),
         model: s.model.clone(),
         api_key: s.api_key.clone(),
+        allow_insecure_http: s.allow_insecure_http,
         temperature: s.temperature,
         max_tokens: s.max_tokens,
         seed: s.seed,
@@ -322,7 +325,7 @@ fn build_agent(
         persist: !cli.no_persist,
         ..Default::default()
     };
-    let redactor = Redactor::from_env(s.api_key.clone());
+    let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
     let mut agent = match resume {
         Some(id) => Agent::resume(&workspace, Box::new(provider), config, perms, redactor, id),
         None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),

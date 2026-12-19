@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use crate::permissions::Mode;
+use crate::provider::{is_loopback_url, url_origin};
+use crate::secret::Secret;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preset {
@@ -73,8 +75,11 @@ pub struct FileConfig {
     pub write: Option<String>,
     pub max_turns: Option<u32>,
     pub context_budget: Option<usize>,
+    /// Allow sending an API key over plain HTTP to a non-loopback host.
+    pub allow_insecure_http: Option<bool>,
 }
 
+/// Resolved settings. `Debug` is safe to print: `api_key` is a redacted [`Secret`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub provider: String,
@@ -82,7 +87,7 @@ pub struct Settings {
     pub model: String,
     /// Where the key came from (env var name) — the value itself is in `api_key`.
     pub api_key_env: Option<String>,
-    pub api_key: Option<String>,
+    pub api_key: Option<Secret>,
     pub temperature: f64,
     pub max_tokens: u32,
     pub seed: Option<i64>,
@@ -92,6 +97,7 @@ pub struct Settings {
     pub write: Mode,
     pub max_turns: u32,
     pub context_budget: usize,
+    pub allow_insecure_http: bool,
     pub config_path: Option<PathBuf>,
 }
 
@@ -112,6 +118,7 @@ impl Default for Settings {
             write: Mode::Allow,
             max_turns: 24,
             context_budget: 12_288,
+            allow_insecure_http: false,
             config_path: None,
         }
     }
@@ -133,6 +140,7 @@ pub struct Overrides {
     pub write: Option<Mode>,
     pub max_turns: Option<u32>,
     pub context_budget: Option<usize>,
+    pub allow_insecure_http: bool,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -204,7 +212,7 @@ pub fn resolve(
             })?;
             s.provider = p.name.into();
             s.base_url = p.base_url.into();
-            preset_key_env = p.key_env;
+            preset_key_env = p.key_env.zip(url_origin(p.base_url));
         }
         None => {
             if explicit_url.is_some() {
@@ -232,21 +240,40 @@ pub fn resolve(
     }
 
     // API key: an explicitly named env var, else WHIM_API_KEY, else the preset's
-    // conventional variable. A generic key is never sent to an unrelated endpoint.
+    // conventional variable. A preset's variable is bound to that preset's own
+    // origin: overriding the base URL never carries e.g. OPENAI_API_KEY along.
     let key_env = o.api_key_env.clone().or(f.api_key_env.clone());
     if let Some(name) = key_env {
-        s.api_key = Some(
-            env(&name).ok_or_else(|| format!("API key environment variable {name} is not set"))?,
-        );
+        s.api_key = Some(Secret::new(env(&name).ok_or_else(|| {
+            format!("API key environment variable {name} is not set")
+        })?));
         s.api_key_env = Some(name);
     } else if let Some(k) = env("WHIM_API_KEY") {
-        s.api_key = Some(k);
+        s.api_key = Some(Secret::new(k));
         s.api_key_env = Some("WHIM_API_KEY".into());
-    } else if let Some(name) = preset_key_env {
-        if let Some(k) = env(name) {
-            s.api_key = Some(k);
-            s.api_key_env = Some(name.into());
+    } else if let Some((name, origin)) = preset_key_env {
+        if url_origin(&s.base_url).as_deref() == Some(origin.as_str()) {
+            if let Some(k) = env(name) {
+                s.api_key = Some(Secret::new(k));
+                s.api_key_env = Some(name.into());
+            }
         }
+    }
+    s.api_key = s.api_key.filter(|k| !k.expose().is_empty());
+    if s.api_key.is_none() {
+        s.api_key_env = None;
+    }
+
+    s.allow_insecure_http = o.allow_insecure_http || f.allow_insecure_http.unwrap_or(false);
+    if s.api_key.is_some()
+        && s.base_url.to_ascii_lowercase().starts_with("http://")
+        && !is_loopback_url(&s.base_url)
+        && !s.allow_insecure_http
+    {
+        return Err(format!(
+            "refusing to send an API key over unencrypted HTTP to {}; use https:// (or --allow-insecure-http if you accept the risk)",
+            s.base_url
+        ));
     }
 
     s.temperature = o.temperature.or(f.temperature).unwrap_or(s.temperature);
@@ -331,12 +358,101 @@ mod tests {
             ..Default::default()
         };
         let s = resolve(None, None, &env, &o).unwrap();
-        assert_eq!(s.api_key.as_deref(), Some("sk-abc12345678"));
+        assert_eq!(
+            s.api_key.as_ref().map(Secret::expose),
+            Some("sk-abc12345678")
+        );
         let o = Overrides {
             api_key_env: Some("MISSING_KEY".into()),
             ..Default::default()
         };
         assert!(resolve(None, None, &env, &o).is_err());
+    }
+
+    #[test]
+    fn preset_key_is_bound_to_preset_origin() {
+        let env = env_of(&[("OPENAI_API_KEY", "sk-openai-0123456789")]);
+        for url in [
+            "https://evil.example/v1",
+            "https://api.openai.com.evil.example/v1",
+            "http://api.openai.com/v1",
+            "https://api.openai.com:8443/v1",
+        ] {
+            let o = Overrides {
+                provider: Some("openai".into()),
+                base_url: Some(url.into()),
+                ..Default::default()
+            };
+            let s = resolve(None, None, &env, &o).unwrap();
+            assert!(
+                s.api_key.is_none(),
+                "OPENAI_API_KEY must not follow an overridden base URL {url}"
+            );
+        }
+        // Same origin with a different path is still the preset's endpoint.
+        let o = Overrides {
+            provider: Some("openai".into()),
+            base_url: Some("https://API.openai.com/v1/".into()),
+            ..Default::default()
+        };
+        assert!(resolve(None, None, &env, &o).unwrap().api_key.is_some());
+    }
+
+    #[test]
+    fn refuses_keys_over_remote_plain_http() {
+        let env = env_of(&[("MY_KEY", "sk-explicit-0123456789")]);
+        let remote = Overrides {
+            base_url: Some("http://10.0.0.5:8080/v1".into()),
+            api_key_env: Some("MY_KEY".into()),
+            ..Default::default()
+        };
+        assert!(
+            resolve(None, None, &env, &remote)
+                .unwrap_err()
+                .contains("unencrypted HTTP")
+        );
+        let allowed = Overrides {
+            allow_insecure_http: true,
+            ..remote.clone()
+        };
+        assert!(
+            resolve(None, None, &env, &allowed)
+                .unwrap()
+                .api_key
+                .is_some()
+        );
+        let local = Overrides {
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            ..remote
+        };
+        assert!(
+            resolve(None, None, &env, &local).is_ok(),
+            "loopback HTTP with a key is fine"
+        );
+        let nokey = Overrides {
+            base_url: Some("http://10.0.0.5:8080/v1".into()),
+            ..Default::default()
+        };
+        assert!(
+            resolve(None, None, &env_of(&[]), &nokey).is_ok(),
+            "remote HTTP without a key is fine"
+        );
+    }
+
+    #[test]
+    fn settings_debug_is_redacted() {
+        let env = env_of(&[("OPENAI_API_KEY", "sk-openai-0123456789")]);
+        let s = resolve(
+            None,
+            None,
+            &env,
+            &Overrides {
+                provider: Some("openai".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!format!("{s:?}").contains("0123456789"));
     }
 
     #[test]

@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use crate::message::{Message, ToolCall};
+use crate::secret::Secret;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -165,6 +166,11 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
     let content = content_text(message.get("content"));
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        if calls.len() > MAX_TOOL_CALLS {
+            return Err(ProviderError::Malformed(format!(
+                "more than {MAX_TOOL_CALLS} tool calls in one response"
+            )));
+        }
         for tc in calls {
             let Some(tc) = tc.as_object() else { continue };
             let func = tc
@@ -204,6 +210,11 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
             .to_string(),
     })
 }
+
+/// Upper bounds on model-supplied tool-call metadata.
+pub const MAX_TOOL_CALLS: usize = 64;
+pub const MAX_ID_BYTES: usize = 256;
+pub const MAX_NAME_BYTES: usize = 128;
 
 /// Incrementally assembles streamed chat-completion chunks (SSE `data:` payloads).
 #[derive(Debug, Default)]
@@ -266,9 +277,18 @@ impl StreamAssembler {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(pos as u64);
+                if !self.calls.contains_key(&idx) && self.calls.len() >= MAX_TOOL_CALLS {
+                    return Err(ProviderError::Malformed(format!(
+                        "more than {MAX_TOOL_CALLS} tool calls in one response"
+                    )));
+                }
                 let entry = self.calls.entry(idx).or_default();
                 if let Some(id) = tc.get("id").and_then(Value::as_str) {
                     if entry.0.is_empty() {
+                        if id.len() > MAX_ID_BYTES {
+                            return Err(ProviderError::Malformed("tool call id too long".into()));
+                        }
+                        self.bytes += id.len();
                         entry.0 = id.to_string();
                     }
                 }
@@ -277,8 +297,13 @@ impl StreamAssembler {
                         // Most servers send the name once; some repeat it in every chunk.
                         if entry.1.is_empty() {
                             entry.1 = name.to_string();
+                            self.bytes += name.len();
                         } else if entry.1 != name {
                             entry.1.push_str(name);
+                            self.bytes += name.len();
+                        }
+                        if entry.1.len() > MAX_NAME_BYTES {
+                            return Err(ProviderError::Malformed("tool name too long".into()));
                         }
                     }
                     let args = arguments_text(func.get("arguments"));
@@ -325,7 +350,9 @@ pub struct OpenAiConfig {
     pub base_url: String,
     pub model: String,
     /// Sent only to the configured base URL; never logged or persisted.
-    pub api_key: Option<String>,
+    pub api_key: Option<Secret>,
+    /// Permit sending `api_key` over plain HTTP to a non-loopback host.
+    pub allow_insecure_http: bool,
     pub temperature: f64,
     pub max_tokens: u32,
     pub seed: Option<i64>,
@@ -344,6 +371,7 @@ impl Default for OpenAiConfig {
             base_url: "http://127.0.0.1:8080/v1".into(),
             model: "local".into(),
             api_key: None,
+            allow_insecure_http: false,
             temperature: 0.0,
             max_tokens: 2048,
             seed: Some(0),
@@ -367,6 +395,38 @@ pub fn url_host(url: &str) -> Option<String> {
         hostport.split(':').next()?
     };
     Some(host.to_ascii_lowercase())
+}
+
+/// `scheme://host:port` with the default port made explicit, lowercased.
+pub fn url_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let host = url_host(url)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let after_host = match hostport.rfind(']') {
+        Some(i) => &hostport[i + 1..],
+        None => hostport.find(':').map_or("", |i| &hostport[i..]),
+    };
+    let port = match after_host.strip_prefix(':') {
+        Some(p) if !p.is_empty() => p.parse::<u16>().ok()?,
+        _ => default_port,
+    };
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// Whether a credential may be sent to `url`: HTTPS anywhere, HTTP only to loopback
+/// unless explicitly allowed.
+pub fn key_allowed_for(url: &str, allow_insecure_http: bool) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || is_loopback_url(url)
+        || (allow_insecure_http && lower.starts_with("http://"))
 }
 
 pub fn is_loopback_url(url: &str) -> bool {
@@ -451,7 +511,128 @@ impl OpenAiProvider {
     }
 }
 
+enum WorkerMsg {
+    Text(String),
+    Done(Result<ModelResponse, ProviderError>),
+}
+
+/// Performs one HTTP exchange on a worker thread, forwarding text deltas.
+/// Returns early (with `Interrupted`) once `stop` is set or the receiver is gone.
+fn http_exchange(
+    agent: &ureq::Agent,
+    cfg: &OpenAiConfig,
+    body: &[u8],
+    tx: &mpsc::SyncSender<WorkerMsg>,
+    stop: &AtomicBool,
+) -> Result<ModelResponse, ProviderError> {
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let mut req = agent.post(&url).header("Content-Type", "application/json");
+    if let Some(key) = cfg.api_key.as_ref().filter(|k| !k.expose().is_empty()) {
+        if !key_allowed_for(&cfg.base_url, cfg.allow_insecure_http) {
+            return Err(ProviderError::Connection(format!(
+                "refusing to send an API key over unencrypted HTTP to {}",
+                cfg.base_url
+            )));
+        }
+        req = req.header("Authorization", &format!("Bearer {}", key.expose()));
+    }
+    let resp = req
+        .send(body)
+        .map_err(|e| ProviderError::Connection(format!("{url}: {e}")))?;
+    let status = resp.status().as_u16();
+    let mut reader = resp
+        .into_body()
+        .into_with_config()
+        .limit(cfg.max_response_bytes)
+        .reader();
+    if (300..400).contains(&status) {
+        return Err(ProviderError::Http {
+            status,
+            detail: "redirects are not followed; set --base-url to the final URL".into(),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(ProviderError::Http {
+            status,
+            detail: OpenAiProvider::read_error_detail(&mut reader),
+        });
+    }
+    let stopped = || stop.load(Ordering::SeqCst);
+
+    if !cfg.stream {
+        let mut raw = Vec::new();
+        reader
+            .read_to_end(&mut raw)
+            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+        if stopped() {
+            return Err(ProviderError::Interrupted);
+        }
+        let v: Value = serde_json::from_slice(&raw)
+            .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
+        return parse_completion(&v);
+    }
+
+    let mut asm = StreamAssembler::new(cfg.max_response_bytes as usize);
+    let mut lines = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut saw_data = false;
+    loop {
+        if stopped() {
+            return Err(ProviderError::Interrupted);
+        }
+        line.clear();
+        let n = (&mut lines)
+            .take(1 << 20)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") && n >= 1 << 20 {
+            return Err(ProviderError::Malformed("SSE line exceeds 1 MiB".into()));
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim();
+        if text.is_empty() || text.starts_with(':') {
+            continue;
+        }
+        let Some(data) = text.strip_prefix("data:") else {
+            // A server that ignored stream=true and returned a plain JSON body.
+            if !saw_data && text.starts_with('{') {
+                let mut rest = text.to_string();
+                lines
+                    .read_to_string(&mut rest)
+                    .map_err(|e| ProviderError::Connection(e.to_string()))?;
+                let v: Value = serde_json::from_str(&rest)
+                    .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
+                return parse_completion(&v);
+            }
+            continue; // event:, id:, retry: fields
+        };
+        let data = data.trim();
+        saw_data = true;
+        if data == "[DONE]" {
+            break;
+        }
+        let chunk: Value = serde_json::from_str(data)
+            .map_err(|e| ProviderError::Malformed(format!("invalid stream chunk: {e}")))?;
+        if let Some(delta) = asm.feed(&chunk)? {
+            if tx.send(WorkerMsg::Text(delta)).is_err() {
+                return Err(ProviderError::Interrupted);
+            }
+        }
+    }
+    if !saw_data {
+        return Err(ProviderError::Malformed("empty stream".into()));
+    }
+    Ok(asm.finish())
+}
+
 impl Provider for OpenAiProvider {
+    /// The HTTP exchange runs on a worker thread so that cancellation is
+    /// observed within ~50 ms even while connecting or while a stream is
+    /// stalled. On cancel the worker is told to stop and abandoned; a worker
+    /// blocked in a socket read exits at its next read or at `read_timeout`.
     fn complete(
         &mut self,
         messages: &[Message],
@@ -459,107 +640,37 @@ impl Provider for OpenAiProvider {
         on_text: TextSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelResponse, ProviderError> {
-        let url = format!(
-            "{}/chat/completions",
-            self.cfg.base_url.trim_end_matches('/')
-        );
         let body = serde_json::to_vec(&self.build_payload(messages, tools))
             .map_err(|e| ProviderError::Malformed(e.to_string()))?;
-        let mut req = self
-            .agent
-            .post(&url)
-            .header("Content-Type", "application/json");
-        if let Some(key) = self.cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
-            req = req.header("Authorization", &format!("Bearer {key}"));
-        }
-        let resp = req
-            .send(&body[..])
-            .map_err(|e| ProviderError::Connection(format!("{url}: {e}")))?;
-        let status = resp.status().as_u16();
-        let mut reader = resp
-            .into_body()
-            .into_with_config()
-            .limit(self.cfg.max_response_bytes)
-            .reader();
-        if (300..400).contains(&status) {
-            return Err(ProviderError::Http {
-                status,
-                detail: "redirects are not followed; set --base-url to the final URL".into(),
-            });
-        }
-        if !(200..300).contains(&status) {
-            return Err(ProviderError::Http {
-                status,
-                detail: Self::read_error_detail(&mut reader),
-            });
-        }
-        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
-
-        if !self.cfg.stream {
-            let mut raw = Vec::new();
-            reader
-                .read_to_end(&mut raw)
-                .map_err(|e| ProviderError::Connection(e.to_string()))?;
-            if is_cancelled() {
-                return Err(ProviderError::Interrupted);
-            }
-            let v: Value = serde_json::from_slice(&raw)
-                .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
-            return parse_completion(&v);
-        }
-
-        let mut asm = StreamAssembler::new(self.cfg.max_response_bytes as usize);
-        let mut lines = BufReader::new(reader);
-        let mut line = Vec::new();
-        let mut saw_data = false;
+        let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (agent, cfg, stop2) = (self.agent.clone(), self.cfg.clone(), stop.clone());
+        let worker = std::thread::Builder::new()
+            .name("whim-http".into())
+            .spawn(move || {
+                let r = http_exchange(&agent, &cfg, &body, &tx, &stop2);
+                let _ = tx.send(WorkerMsg::Done(r));
+            })
+            .map_err(|e| ProviderError::Connection(format!("cannot start request thread: {e}")))?;
         loop {
-            if is_cancelled() {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                stop.store(true, Ordering::SeqCst);
                 return Err(ProviderError::Interrupted);
             }
-            line.clear();
-            let n = (&mut lines)
-                .take(1 << 20)
-                .read_until(b'\n', &mut line)
-                .map_err(|e| ProviderError::Connection(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            if !line.ends_with(b"\n") && n >= 1 << 20 {
-                return Err(ProviderError::Malformed("SSE line exceeds 1 MiB".into()));
-            }
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim();
-            if text.is_empty() || text.starts_with(':') {
-                continue;
-            }
-            let Some(data) = text.strip_prefix("data:") else {
-                // A server that ignored stream=true and returned a plain JSON body.
-                if !saw_data && text.starts_with('{') {
-                    let mut rest = text.to_string();
-                    lines
-                        .read_to_string(&mut rest)
-                        .map_err(|e| ProviderError::Connection(e.to_string()))?;
-                    let v: Value = serde_json::from_str(&rest)
-                        .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
-                    return parse_completion(&v);
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(WorkerMsg::Text(t)) => on_text(&t),
+                Ok(WorkerMsg::Done(r)) => {
+                    let _ = worker.join();
+                    return r;
                 }
-                continue; // event:, id:, retry: fields
-            };
-            let data = data.trim();
-            saw_data = true;
-            if data == "[DONE]" {
-                break;
-            }
-            let chunk: Value = serde_json::from_str(data)
-                .map_err(|e| ProviderError::Malformed(format!("invalid stream chunk: {e}")))?;
-            if let Some(delta) = asm.feed(&chunk)? {
-                on_text(&delta);
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ProviderError::Connection(
+                        "request thread ended unexpectedly".into(),
+                    ));
+                }
             }
         }
-        if !saw_data {
-            return Err(ProviderError::Malformed("empty stream".into()));
-        }
-        Ok(asm.finish())
     }
 }
 
@@ -723,6 +834,76 @@ mod tests {
             a.feed(&json!({"choices": [{"delta": {"content": "0123456789abc"}}]}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn stream_bounds_metadata_and_call_count() {
+        let mut a = StreamAssembler::new(1 << 20);
+        let many: Vec<Value> = (0..=MAX_TOOL_CALLS)
+            .map(|i| json!({"index": i, "id": format!("c{i}"), "function": {"name": "read"}}))
+            .collect();
+        assert!(
+            a.feed(&json!({"choices": [{"delta": {"tool_calls": many}}]}))
+                .is_err()
+        );
+        let mut a = StreamAssembler::new(1 << 20);
+        let long_id = "x".repeat(MAX_ID_BYTES + 1);
+        assert!(
+            a.feed(&json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": long_id}]}}]}))
+                .is_err()
+        );
+        // A name streamed in many differing fragments is bounded.
+        let mut a = StreamAssembler::new(1 << 20);
+        let mut failed = false;
+        for i in 0..1000 {
+            let c = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": format!("n{i}")}}]}}]});
+            if a.feed(&c).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "name growth must be bounded");
+        // ids and names count toward the total byte budget.
+        let mut a = StreamAssembler::new(100);
+        let calls: Vec<Value> = (0..10)
+            .map(
+                |i| json!({"index": i, "id": format!("id-{i:0>40}"), "function": {"name": "read"}}),
+            )
+            .collect();
+        assert!(
+            a.feed(&json!({"choices": [{"delta": {"tool_calls": calls}}]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn origins_and_key_policy() {
+        assert_eq!(
+            url_origin("https://API.openai.com/v1").as_deref(),
+            Some("https://api.openai.com:443")
+        );
+        assert_eq!(
+            url_origin("https://api.openai.com:443/v1").as_deref(),
+            Some("https://api.openai.com:443")
+        );
+        assert_eq!(
+            url_origin("http://[::1]:8080/v1").as_deref(),
+            Some("http://::1:8080")
+        );
+        assert_ne!(
+            url_origin("https://api.openai.com.evil.example/v1"),
+            url_origin("https://api.openai.com/v1")
+        );
+        assert_eq!(url_origin("ftp://x"), None);
+        assert!(key_allowed_for("https://example.com/v1", false));
+        assert!(key_allowed_for("http://127.0.0.1:8080/v1", false));
+        assert!(!key_allowed_for("http://example.com/v1", false));
+        assert!(key_allowed_for("http://example.com/v1", true));
+        let cfg = OpenAiConfig {
+            api_key: Some(Secret::new("sk-dont-print-me-123")),
+            ..Default::default()
+        };
+        assert!(!format!("{cfg:?}").contains("dont-print"));
     }
 
     #[test]

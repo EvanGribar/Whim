@@ -65,7 +65,7 @@ fn provider(base: &str, stream: bool, key: Option<&str>) -> OpenAiProvider {
     OpenAiProvider::new(OpenAiConfig {
         base_url: base.into(),
         model: "qwen3-4b".into(),
-        api_key: key.map(str::to_string),
+        api_key: key.map(whim::secret::Secret::new),
         stream,
         ..Default::default()
     })
@@ -204,4 +204,85 @@ fn connection_refused_is_a_clean_error() {
     drop(l);
     let mut p = provider(&base, true, None);
     assert!(matches!(ask(&mut p).0, Err(ProviderError::Connection(_))));
+}
+
+/// A server that reads the request, optionally sends `prefix`, then stalls.
+fn stalling_server(prefix: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).unwrap();
+        stream.write_all(prefix.as_bytes()).unwrap();
+        let _ = stream.flush();
+        thread::sleep(std::time::Duration::from_secs(30));
+    });
+    format!("http://{addr}/v1")
+}
+
+fn cancel_after(ms: u64) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f2 = flag.clone();
+    thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(ms));
+        f2.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    flag
+}
+
+#[test]
+fn cancel_is_responsive_while_waiting_for_headers() {
+    let base = stalling_server("");
+    let mut p = provider(&base, true, None);
+    let flag = cancel_after(200);
+    let t = std::time::Instant::now();
+    let r = p.complete(&[Message::user("hi")], &[], &mut |_| {}, Some(&flag));
+    assert_eq!(r, Err(ProviderError::Interrupted));
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(2),
+        "took {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn cancel_is_responsive_during_a_stalled_stream() {
+    let base = stalling_server(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+    );
+    let mut p = provider(&base, true, None);
+    let flag = cancel_after(300);
+    let mut shown = String::new();
+    let t = std::time::Instant::now();
+    let r = p.complete(
+        &[Message::user("hi")],
+        &[],
+        &mut |s| shown.push_str(s),
+        Some(&flag),
+    );
+    assert_eq!(r, Err(ProviderError::Interrupted));
+    assert_eq!(
+        shown, "partial",
+        "text received before the stall is still delivered"
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(2),
+        "took {:?}",
+        t.elapsed()
+    );
 }
