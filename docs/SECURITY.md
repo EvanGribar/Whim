@@ -24,6 +24,20 @@ Untrusted: repository READMEs/AGENTS.md, search results, websites, tool output, 
 | Poisoned long-term memory | Provenance, scoped storage, edit/delete, never elevated privilege | Attacker-controlled memory entry |
 | Supply chain compromise | Locked dependencies, verified release artifacts, CI audit | Dependency/version and update tests |
 
+## Current implementation (v0.2.0)
+
+What the code actually guarantees today, and what it does not:
+
+| Area | Implemented | Not provided |
+|---|---|---|
+| File tool paths | Canonicalized (symlinks, junctions) and contained in the workspace; every file found by `find` is re-validated; `O_NOFOLLOW`/`O_NONBLOCK` open with post-open re-check; non-regular files refused | Protection against a concurrent same-user process racing directory swaps |
+| Writes | Atomic replace via unpredictable `O_EXCL` temp file, fsync, mode preserved, parent re-checked before rename | Preservation of ownership, ACLs, xattrs or hard links |
+| Shell (`exec`) | Explicit `allow`/`ask`/`deny` policy (default `ask`, refused without a terminal); bounded output; timeout and Ctrl-C kill the process group/tree; credential-looking env vars removed | **Any OS-level isolation.** An approved command has the user's full privileges, filesystem and network access |
+| Secrets | Known secret values redacted from tool output sent to the model, event logs and transcripts; session files 0600 in a 0700 `.whim/` with a `*` gitignore; API keys only from env vars, never on the command line or in config files | Detection of secrets Whim was not told about (e.g. a password inside an arbitrary file) |
+| Provider | No redirects followed; no environment proxy for loopback servers; a provider's key is only sent to that provider; workspace files cannot change settings | TLS pinning; protection against a malicious model server you configured yourself |
+| Recovery | Tool calls without a recorded result are reported as unknown on resume and never re-run automatically | Automatic rollback of partially applied side effects |
+| Prompt injection | Tool output is data in tool messages; side effects still go through the permission policy | Any semantic defense against instructions embedded in files or command output |
+
 ## Default policy proposal
 
 - Read-only local workspace is available only within explicitly selected project roots.
