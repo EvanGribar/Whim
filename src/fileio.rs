@@ -119,9 +119,17 @@ impl TextBody {
                 }
                 let units: Vec<u16> = rest
                     .chunks_exact(2)
-                    .map(|c| if encoding == Encoding::Utf16Le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+                    .map(|c| {
+                        if encoding == Encoding::Utf16Le {
+                            u16::from_le_bytes([c[0], c[1]])
+                        } else {
+                            u16::from_be_bytes([c[0], c[1]])
+                        }
+                    })
                     .collect();
-                String::from_utf16(&units).map_err(|_| "malformed UTF-16".to_string())?.into_bytes()
+                String::from_utf16(&units)
+                    .map_err(|_| "malformed UTF-16".to_string())?
+                    .into_bytes()
             }
         };
         Ok(TextBody { encoding, body })
@@ -132,9 +140,14 @@ impl TextBody {
         match self.encoding {
             Encoding::Utf8 | Encoding::Utf8Bom => out.extend_from_slice(&self.body),
             Encoding::Utf16Le | Encoding::Utf16Be => {
-                let text = std::str::from_utf8(&self.body).map_err(|_| "edit produced invalid UTF-8 for a UTF-16 file".to_string())?;
+                let text = std::str::from_utf8(&self.body)
+                    .map_err(|_| "edit produced invalid UTF-8 for a UTF-16 file".to_string())?;
                 for unit in text.encode_utf16() {
-                    let b = if self.encoding == Encoding::Utf16Le { unit.to_le_bytes() } else { unit.to_be_bytes() };
+                    let b = if self.encoding == Encoding::Utf16Le {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    };
                     out.extend_from_slice(&b);
                 }
             }
@@ -172,7 +185,11 @@ pub struct BoundedLines<R: BufRead> {
 
 impl<R: BufRead> BoundedLines<R> {
     pub fn new(reader: R, max_line_bytes: usize) -> Self {
-        Self { reader, max_line_bytes: max_line_bytes.max(16), done: false }
+        Self {
+            reader,
+            max_line_bytes: max_line_bytes.max(16),
+            done: false,
+        }
     }
 }
 
@@ -204,7 +221,11 @@ impl<R: BufRead> Iterator for BoundedLines<R> {
                 Some(i) => (i + 1, true),
                 None => (chunk.len(), false),
             };
-            let content = if found { &chunk[..take - 1] } else { &chunk[..take] };
+            let content = if found {
+                &chunk[..take - 1]
+            } else {
+                &chunk[..take]
+            };
             let room = self.max_line_bytes.saturating_sub(buf.len());
             if content.len() > room {
                 buf.extend_from_slice(&content[..room]);
@@ -220,7 +241,10 @@ impl<R: BufRead> Iterator for BoundedLines<R> {
         if buf.last() == Some(&b'\r') {
             buf.pop();
         }
-        Some(Ok(Line { text: String::from_utf8_lossy(&buf).into_owned(), truncated }))
+        Some(Ok(Line {
+            text: String::from_utf8_lossy(&buf).into_owned(),
+            truncated,
+        }))
     }
 }
 
@@ -249,20 +273,28 @@ fn default_file_mode() -> u32 {
 ///   files). Ownership, ACLs, xattrs and hard links are not preserved.
 /// - The parent directory's containment is re-checked right before the rename.
 pub fn atomic_write(ws: &Workspace, target: &Path, data: &[u8]) -> Result<(), PathError> {
-    let parent = target.parent().ok_or_else(|| PathError::Invalid("no parent directory".into()))?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| PathError::Invalid("no parent directory".into()))?;
     let io_err = |e: io::Error| PathError::Io(e.to_string());
     fs::create_dir_all(parent).map_err(io_err)?;
     let check_parent = || -> Result<(), PathError> {
         let real = fs::canonicalize(parent).map_err(io_err)?;
         if !ws.contains(&real) {
-            return Err(PathError::Escape(format!("{} (parent directory)", ws.rel(parent))));
+            return Err(PathError::Escape(format!(
+                "{} (parent directory)",
+                ws.rel(parent)
+            )));
         }
         Ok(())
     };
     check_parent()?;
 
     let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut tmp = tempfile::Builder::new()
         .prefix(&format!(".{name}."))
         .suffix(".whim-tmp")
@@ -276,7 +308,8 @@ pub fn atomic_write(ws: &Workspace, target: &Path, data: &[u8]) -> Result<(), Pa
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(default_file_mode())).map_err(io_err)?;
+                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(default_file_mode()))
+                    .map_err(io_err)?;
             }
         }
     }
@@ -332,8 +365,20 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text.len(), 50);
         assert!(lines[0].truncated);
-        assert_eq!(lines[1], Line { text: "short".into(), truncated: false });
-        assert_eq!(lines[2], Line { text: "last".into(), truncated: false });
+        assert_eq!(
+            lines[1],
+            Line {
+                text: "short".into(),
+                truncated: false
+            }
+        );
+        assert_eq!(
+            lines[2],
+            Line {
+                text: "last".into(),
+                truncated: false
+            }
+        );
     }
 
     #[cfg(unix)]
@@ -347,8 +392,14 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
         atomic_write(&ws, &target, b"new").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
-        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
-        let names: Vec<_> = fs::read_dir(ws.root()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let names: Vec<_> = fs::read_dir(ws.root())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(names.len(), 1, "temp file left behind: {names:?}");
     }
 }

@@ -15,20 +15,33 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SECRET_SUBSTRINGS: &[&str] = &[
-    "API_KEY", "APIKEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "ACCESS_KEY",
-    "AUTH_KEY", "SESSION_KEY", "COOKIE",
+    "API_KEY",
+    "APIKEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "ACCESS_KEY",
+    "AUTH_KEY",
+    "SESSION_KEY",
+    "COOKIE",
 ];
 const SECRET_SUFFIXES: &[&str] = &["_KEY", "_PAT", "_PWD"];
 
 /// True when an environment variable name looks like it holds a credential.
 pub fn is_secret_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    SECRET_SUBSTRINGS.iter().any(|s| upper.contains(s)) || SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
+    SECRET_SUBSTRINGS.iter().any(|s| upper.contains(s))
+        || SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
 }
 
 /// Environment for child processes: the current environment minus secret-looking names.
 pub fn filtered_env() -> Vec<(String, String)> {
-    std::env::vars().filter(|(k, _)| !is_secret_env_name(k)).collect()
+    std::env::vars()
+        .filter(|(k, _)| !is_secret_env_name(k))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +70,13 @@ struct BoundedSink {
 impl BoundedSink {
     fn new(cap: usize) -> Self {
         let cap = cap.max(64);
-        Self { head_cap: cap / 2, tail_cap: cap - cap / 2, head: Vec::new(), tail: VecDeque::new(), total: 0 }
+        Self {
+            head_cap: cap / 2,
+            tail_cap: cap - cap / 2,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+        }
     }
 
     fn feed(&mut self, mut chunk: &[u8]) {
@@ -92,13 +111,19 @@ impl BoundedSink {
     }
 }
 
-fn spawn_drain(mut stream: impl Read + Send + 'static, sink: Arc<Mutex<BoundedSink>>) -> thread::JoinHandle<()> {
+fn spawn_drain(
+    mut stream: impl Read + Send + 'static,
+    sink: Arc<Mutex<BoundedSink>>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match stream.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => sink.lock().unwrap_or_else(|e| e.into_inner()).feed(&buf[..n]),
+                Ok(n) => sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .feed(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
@@ -178,8 +203,14 @@ pub fn run_command(
     let out_sink = Arc::new(Mutex::new(BoundedSink::new(max_output_bytes)));
     let err_sink = Arc::new(Mutex::new(BoundedSink::new(max_output_bytes)));
     let readers = [
-        child.stdout.take().map(|s| spawn_drain(s, out_sink.clone())),
-        child.stderr.take().map(|s| spawn_drain(s, err_sink.clone())),
+        child
+            .stdout
+            .take()
+            .map(|s| spawn_drain(s, out_sink.clone())),
+        child
+            .stderr
+            .take()
+            .map(|s| spawn_drain(s, err_sink.clone())),
     ];
 
     let deadline = start + timeout.max(Duration::from_millis(100));
@@ -270,7 +301,14 @@ mod tests {
     #[test]
     fn exit_code_stdout_and_stderr() {
         let dir = tempfile::tempdir().unwrap();
-        let r = run_command("echo out; echo err >&2; exit 3", dir.path(), Duration::from_secs(10), 4096, None).unwrap();
+        let r = run_command(
+            "echo out; echo err >&2; exit 3",
+            dir.path(),
+            Duration::from_secs(10),
+            4096,
+            None,
+        )
+        .unwrap();
         assert_eq!(r.exit_code, 3);
         assert_eq!(r.stdout, "out\n");
         assert_eq!(r.stderr, "err\n");
@@ -281,10 +319,21 @@ mod tests {
     fn timeout_kills_process_group() {
         let dir = tempfile::tempdir().unwrap();
         let t = Instant::now();
-        let r = run_command("sleep 30 & sleep 30; wait", dir.path(), Duration::from_millis(300), 4096, None).unwrap();
+        let r = run_command(
+            "sleep 30 & sleep 30; wait",
+            dir.path(),
+            Duration::from_millis(300),
+            4096,
+            None,
+        )
+        .unwrap();
         assert!(r.timed_out);
         assert_eq!(r.exit_code, -1);
-        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            t.elapsed()
+        );
     }
 
     #[cfg(unix)]
@@ -292,8 +341,14 @@ mod tests {
     fn huge_output_is_bounded_while_running() {
         let dir = tempfile::tempdir().unwrap();
         // ~50 MB of output; memory held stays at the 8 KB cap.
-        let r = run_command("head -c 50000000 /dev/zero | tr '\\0' 'a'", dir.path(), Duration::from_secs(30), 8192, None)
-            .unwrap();
+        let r = run_command(
+            "head -c 50000000 /dev/zero | tr '\\0' 'a'",
+            dir.path(),
+            Duration::from_secs(30),
+            8192,
+            None,
+        )
+        .unwrap();
         assert_eq!(r.exit_code, 0);
         assert!(r.truncated);
         assert_eq!(r.stdout_bytes, 50_000_000);
@@ -310,7 +365,14 @@ mod tests {
             thread::sleep(Duration::from_millis(200));
             f2.store(true, Ordering::SeqCst);
         });
-        let r = run_command("sleep 30", dir.path(), Duration::from_secs(60), 4096, Some(&flag)).unwrap();
+        let r = run_command(
+            "sleep 30",
+            dir.path(),
+            Duration::from_secs(60),
+            4096,
+            Some(&flag),
+        )
+        .unwrap();
         assert!(r.cancelled);
     }
 

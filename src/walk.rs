@@ -54,7 +54,8 @@ pub fn walk_files(
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|e| {
-            !(e.file_type().is_some_and(|t| t.is_dir()) && IGNORED_DIRS.iter().any(|d| e.file_name() == *d))
+            !(e.file_type().is_some_and(|t| t.is_dir())
+                && IGNORED_DIRS.iter().any(|d| e.file_name() == *d))
         })
         .build();
 
@@ -64,7 +65,9 @@ pub fn walk_files(
             return;
         }
         let Ok(entry) = entry else { continue };
-        let Some(ft) = entry.file_type() else { continue };
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         let real = if ft.is_symlink() {
             match fs::canonicalize(path) {

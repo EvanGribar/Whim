@@ -20,14 +20,20 @@ pub struct Redactor {
 
 impl Redactor {
     pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
-        let mut v: Vec<String> = secrets.into_iter().filter(|s| s.len() >= MIN_SECRET_LEN).collect();
+        let mut v: Vec<String> = secrets
+            .into_iter()
+            .filter(|s| s.len() >= MIN_SECRET_LEN)
+            .collect();
         v.sort_by_key(|s| std::cmp::Reverse(s.len()));
         v.dedup();
         Self { secrets: v }
     }
 
     pub fn from_env(extra: impl IntoIterator<Item = String>) -> Self {
-        let mut vals: Vec<String> = std::env::vars().filter(|(k, _)| is_secret_env_name(k)).map(|(_, v)| v).collect();
+        let mut vals: Vec<String> = std::env::vars()
+            .filter(|(k, _)| is_secret_env_name(k))
+            .map(|(_, v)| v)
+            .collect();
         vals.extend(extra);
         Self::new(vals)
     }
@@ -49,7 +55,9 @@ impl Redactor {
         match value {
             Value::String(s) => Value::String(self.text(s)),
             Value::Array(a) => Value::Array(a.iter().map(|v| self.value(v)).collect()),
-            Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), self.value(v))).collect()),
+            Value::Object(m) => {
+                Value::Object(m.iter().map(|(k, v)| (k.clone(), self.value(v))).collect())
+            }
             other => other.clone(),
         }
     }

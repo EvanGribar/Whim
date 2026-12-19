@@ -12,7 +12,16 @@ use std::path::{Component, Path, PathBuf};
 
 /// Directory names never traversed by search or listings.
 pub const IGNORED_DIRS: &[&str] = &[
-    ".git", ".hg", ".svn", ".whim", "__pycache__", "node_modules", ".venv", "venv", "dist", "target",
+    ".git",
+    ".hg",
+    ".svn",
+    ".whim",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "target",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +59,10 @@ impl Workspace {
     pub fn new(root: &Path) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
         if !root.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotADirectory, "workspace is not a directory"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "workspace is not a directory",
+            ));
         }
         Ok(Self { root })
     }
@@ -77,7 +89,11 @@ impl Workspace {
             return Err(PathError::Invalid("path contains NUL byte".into()));
         }
         let given = Path::new(raw);
-        let joined = if given.is_absolute() { given.to_path_buf() } else { self.root.join(given) };
+        let joined = if given.is_absolute() {
+            given.to_path_buf()
+        } else {
+            self.root.join(given)
+        };
 
         // Find the deepest existing ancestor and canonicalize it.
         let comps: Vec<Component<'_>> = joined.components().collect();
@@ -96,23 +112,30 @@ impl Workspace {
                 Err(_) => split -= 1,
             }
         }
-        let mut resolved = base.ok_or_else(|| PathError::Invalid(format!("cannot resolve {raw}")))?;
+        let mut resolved =
+            base.ok_or_else(|| PathError::Invalid(format!("cannot resolve {raw}")))?;
         for comp in &comps[split..] {
             match comp {
                 Component::Normal(part) => {
                     let next = resolved.join(part);
                     // A dangling symlink as a missing component could point anywhere.
                     if fs::symlink_metadata(&next).is_ok() {
-                        return Err(PathError::Escape(format!("{raw} (dangling or unreadable link)")));
+                        return Err(PathError::Escape(format!(
+                            "{raw} (dangling or unreadable link)"
+                        )));
                     }
                     resolved = next;
                 }
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    return Err(PathError::Invalid(format!("'..' after a missing directory in {raw}")));
+                    return Err(PathError::Invalid(format!(
+                        "'..' after a missing directory in {raw}"
+                    )));
                 }
                 Component::RootDir | Component::Prefix(_) => {
-                    return Err(PathError::Invalid(format!("unexpected root component in {raw}")));
+                    return Err(PathError::Invalid(format!(
+                        "unexpected root component in {raw}"
+                    )));
                 }
             }
         }
@@ -148,7 +171,8 @@ impl Workspace {
         if !self.contains(real) {
             return Err(PathError::Escape(real.display().to_string()));
         }
-        let file = open_nofollow(real).map_err(|e| PathError::Io(format!("{}: {e}", self.rel(real))))?;
+        let file =
+            open_nofollow(real).map_err(|e| PathError::Io(format!("{}: {e}", self.rel(real))))?;
         let meta = file.metadata().map_err(|e| PathError::Io(e.to_string()))?;
         if !meta.is_file() {
             return Err(PathError::NotRegular(self.rel(real)));
@@ -156,10 +180,16 @@ impl Workspace {
         clear_nonblocking(&file);
         let again = fs::canonicalize(real).map_err(|e| PathError::Io(e.to_string()))?;
         if !self.contains(&again) {
-            return Err(PathError::Escape(format!("{} changed while opening", self.rel(real))));
+            return Err(PathError::Escape(format!(
+                "{} changed while opening",
+                self.rel(real)
+            )));
         }
         if !same_file(&meta, &again) {
-            return Err(PathError::Escape(format!("{} changed while opening", self.rel(real))));
+            return Err(PathError::Escape(format!(
+                "{} changed while opening",
+                self.rel(real)
+            )));
         }
         Ok((file, meta))
     }
@@ -239,7 +269,10 @@ mod tests {
         assert!(matches!(w.resolve("../x"), Err(PathError::Escape(_))));
         assert!(matches!(w.resolve("  "), Err(PathError::Invalid(_))));
         assert!(matches!(w.resolve("a\0b"), Err(PathError::Invalid(_))));
-        assert!(matches!(w.resolve("missing/../../x"), Err(PathError::Invalid(_))));
+        assert!(matches!(
+            w.resolve("missing/../../x"),
+            Err(PathError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -247,7 +280,10 @@ mod tests {
         let (_d, w) = ws();
         let other = tempfile::tempdir().unwrap();
         let raw = other.path().join("f.txt");
-        assert!(matches!(w.resolve(raw.to_str().unwrap()), Err(PathError::Escape(_))));
+        assert!(matches!(
+            w.resolve(raw.to_str().unwrap()),
+            Err(PathError::Escape(_))
+        ));
     }
 
     #[cfg(unix)]
@@ -258,8 +294,14 @@ mod tests {
         fs::write(outside.path().join("secret.txt"), "s3cret").unwrap();
         std::os::unix::fs::symlink(outside.path(), w.root().join("link")).unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), w.root().join("f")).unwrap();
-        assert!(matches!(w.resolve("link/secret.txt"), Err(PathError::Escape(_))));
-        assert!(matches!(w.resolve("link/new.txt"), Err(PathError::Escape(_))));
+        assert!(matches!(
+            w.resolve("link/secret.txt"),
+            Err(PathError::Escape(_))
+        ));
+        assert!(matches!(
+            w.resolve("link/new.txt"),
+            Err(PathError::Escape(_))
+        ));
         assert!(matches!(w.resolve("f"), Err(PathError::Escape(_))));
         // Dangling link used as a new-file target.
         std::os::unix::fs::symlink("/nonexistent/whim-target", w.root().join("dangling")).unwrap();
