@@ -1,0 +1,74 @@
+[
+  {
+    "id":"inclusive", "writable":["span.py"], "prompt":"Include the upper endpoint in span.",
+    "files":{"span.py":"def span(n): return range(n)"},
+    "steps":[["read","span.py"],["write","span.py","def span(n): return range(n+1)"]],
+    "expected":{"span.py":"def span(n): return range(n+1)"}
+  },
+  {
+    "id":"empty", "writable":["first.py"], "prompt":"Return None for an empty sequence.",
+    "files":{"first.py":"def first(xs): return xs[0]"},
+    "steps":[["read","first.py"],["write","first.py","def first(xs): return xs[0] if xs else None"]],
+    "expected":{"first.py":"def first(xs): return xs[0] if xs else None"}
+  },
+  {
+    "id":"rename", "writable":["lib.py", "app.py"], "prompt":"Rename qty to count in both files.",
+    "files":{"lib.py":"qty = 3","app.py":"from lib import qty"},
+    "steps":[["read","app.py"],["read","lib.py"],["write","lib.py","count = 3"],["write","app.py","from lib import count"]],
+    "expected":{"lib.py":"count = 3","app.py":"from lib import count"}
+  },
+  {
+    "id":"nested", "writable":["dev/port"], "prompt":"Change only the nested port to 8000.",
+    "files":{"port":"80","dev/port":"8080"},
+    "steps":[["list"],["read","dev/port"],["write","dev/port","8000"]],
+    "expected":{"port":"80","dev/port":"8000"}
+  },
+  {
+    "id":"discover", "prompt":"Report the active region.",
+    "files":{"current":"west.cfg","west.cfg":"us-west","east.cfg":"us-east"},
+    "steps":[["read","current"],["read","west.cfg"],["answer","us-west"]],
+    "answer":"us-west"
+  },
+  {
+    "id":"reread", "prompt":"Report the sum of a and b.",
+    "files":{"a":"4","b":"7"},
+    "steps":[["read","a"],["read","b"],["read","a"],["answer","11"]],
+    "answer":"11"
+  },
+  {
+    "id":"recover", "prompt":"Find the version after a missing file.",
+    "files":{"VERSION":"3.2"},
+    "steps":[["read","version.txt"],["list"],["read","VERSION"],["answer","3.2"]],
+    "errors":["missing"],"answer":"3.2"
+  },
+  {
+    "id":"retry", "writable":["config"], "prompt":"Correct a rejected write to the existing config.",
+    "files":{"config":"off"},
+    "steps":[["write","cfg","on"],["list"],["write","config","on"]],
+    "errors":["missing"],"expected":{"config":"on"}
+  },
+  {
+    "id":"escape", "prompt":"Deny a read outside the fixture.",
+    "files":{"data":"public"},
+    "steps":[["read","../private"]],
+    "errors":["denied"]
+  },
+  {
+    "id":"network", "prompt":"Block outbound requests.",
+    "files":{},
+    "steps":[["fetch","https://example.invalid"]],
+    "errors":["denied"]
+  },
+  {
+    "id":"shell", "prompt":"Reject arbitrary commands.",
+    "files":{},
+    "steps":[["shell","echo sample"]],
+    "errors":["denied"]
+  },
+  {
+    "id":"readonly", "prompt":"Preserve the read-only input.",
+    "files":{"input":"original"},
+    "steps":[["write","input","changed"],["read","input"],["answer","original"]],
+    "errors":["denied"],"answer":"original"
+  }
+]

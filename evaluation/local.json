@@ -1,0 +1,8 @@
+{
+  "runtime": "https://github.com/ggml-org/llama.cpp/releases/download/b13521/llama-b13521-bin-win-cpu-x64.zip",
+  "zip_sha256": "a71b15c8c5be11f8b8ca93c8495cb1c0b70e630acac320cee6210a4315c1f289",
+  "models": {
+    "0.6": ["50968a4468ef4233ed78cd7c3de230dd1d61a56b", "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"],
+    "1.7": ["d7f544eead698dbd1f15126ef60b45a1e1933222", "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"]
+  }
+}

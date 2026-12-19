@@ -1,0 +1,5 @@
+{
+  "pi": {"repo":"https://github.com/earendil-works/pi","commit":"b26feb748c83e678aecd1945bf9706cde0b2b278","license":"MIT"},
+  "opencode": {"repo":"https://github.com/anomalyco/opencode","commit":"6d62256fea729ba16f4ed403871fdc3ce8557eb3","license":"MIT"},
+  "loop": {"repo":"https://github.com/soketlabs/loop","commit":"08e82d6d3d379e8e57f7b923bac31c46ae8fb38f","license":"Apache-2.0"}
+}
