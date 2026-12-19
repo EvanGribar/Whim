@@ -443,16 +443,40 @@ impl Agent {
                     "tool_call_count": resp.tool_calls.len(),
                     "finish_reason": resp.finish_reason,
                     "content_preview": text::head(&resp.content, 240),
+                    "reasoning_chars": resp.reasoning.chars().count(),
                 }),
             );
 
             let content = (!resp.content.is_empty()).then(|| resp.content.clone());
             if resp.tool_calls.is_empty() {
-                self.messages.push(Message::assistant(content, vec![]));
-                r.final_answer = resp.content.trim().to_string();
+                // Thinking models sometimes put their whole final answer in the
+                // reasoning channel and leave `content` empty. Use it rather than
+                // finishing with a blank answer, and show it to the user. Reasoning
+                // cut off by max_tokens is unfinished thought, not an answer.
+                let only_reasoning =
+                    resp.content.trim().is_empty() && !resp.reasoning.trim().is_empty();
+                let answer = if only_reasoning && resp.finish_reason != "length" {
+                    let a = resp.reasoning.trim().to_string();
+                    self.events.emit(
+                        "answer_from_reasoning",
+                        json!({"turn": turn, "chars": a.chars().count()}),
+                    );
+                    self.notify(UiEvent::Text(&a));
+                    a
+                } else {
+                    resp.content.trim().to_string()
+                };
+                let stored = (!answer.is_empty()).then(|| answer.clone()).or(content);
+                self.messages.push(Message::assistant(stored, vec![]));
+                r.final_answer = answer;
                 if resp.finish_reason == "length" {
                     r.status = Status::Truncated;
-                    r.stop_reason = "model output hit max_tokens".into();
+                    r.stop_reason = if only_reasoning {
+                        "model output hit max_tokens while still reasoning (raise --max-tokens)"
+                            .into()
+                    } else {
+                        "model output hit max_tokens".into()
+                    };
                 } else {
                     r.status = Status::Completed;
                     r.stop_reason = resp.finish_reason.clone();
