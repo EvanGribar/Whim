@@ -1,0 +1,26 @@
+[package]
+name = "whim"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Compact, local-first coding agent runtime"
+publish = false
+
+[dependencies]
+ctrlc = "3.5"
+ignore = "0.4"
+memchr = "2.7"
+regex = "1.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
