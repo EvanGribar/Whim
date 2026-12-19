@@ -1,8 +1,24 @@
 # Whim
 
-**Research-stage proposal: a feature-rich, efficient, fully local-first AI agent harness.**
+**Working v0.1.0 vertical slice: a compact, local-first coding agent runtime.**
 
-> Status: **research and design only** (December 19, 2026). This repository does not yet implement an agent. Every performance figure in this repository is either a cited external result or a proposed evaluation target, never a Whim result.
+> Status: **active engineering** (December 19, 2026). The Stage 1 ([pilot](evaluation/PILOT.md)) and Stage 2 ([report](evaluation/STAGE2.md)) findings are preserved verbatim, including negative results and early-stop disclosures. Remaining benchmark runs were intentionally stopped to focus on building working software.
+
+## Quick start (zero dependencies, Python 3.10+)
+
+```powershell
+# Inspect static prompt and tool schema footprint
+python -B -m whim tools
+
+# Run a task against a local llama-server, Ollama, or BYO OpenAI-compatible API
+python -B -m whim run "Fix the bug in app.py and verify tests pass" --workspace . --base-url http://127.0.0.1:8080/v1 --model local
+
+# Inspect a recorded session event log (tokens, cache_n, guard interventions, crash state)
+python -B -m whim inspect <session_id> --workspace .
+
+# Run deterministic unit and integration tests (no model inference required)
+python -B -m unittest discover -s tests -v
+```
 
 ## Mission
 
@@ -42,6 +58,8 @@ A Whim release should be able to finish realistic, verified work with:
 **No arbitrary 100x or 50% claim.** An improvement must be demonstrated with matched workloads and statistically meaningful repeated trials. More features must not erase the advantage.
 
 ## First experiment
+
+Start with the [offline Stage 0 exercise](evaluation/README.md) to check trace recording, replay, permissions and verification without a model. These scripted fixtures are excluded from held-out comparisons.
 
 Before writing a new agent architecture: construct an instrumented same-model evaluation of Pi, OpenCode, Loop and a minimal baseline on **at least two models** and a mixture of held-out coding and tool-use tasks. Examine traces. Choose a single costly and avoidable mechanism, prototype it in the smallest possible harness or extension, and rerun the same evaluation.
 
