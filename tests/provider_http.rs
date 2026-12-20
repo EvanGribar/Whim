@@ -286,3 +286,38 @@ fn cancel_is_responsive_during_a_stalled_stream() {
         t.elapsed()
     );
 }
+
+/// Thinking models served by llama.cpp stream `reasoning_content` deltas, and some
+/// (seen with Qwen3.5 9B) put the entire final answer there with empty `content`.
+#[test]
+fn streaming_reasoning_content_is_assembled_but_not_shown() {
+    let chunks = [
+        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": null}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "All tests "}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "pass now."}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ];
+    let mut sse = String::new();
+    for c in &chunks {
+        sse.push_str(&format!("data: {c}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", &sse)]);
+    let mut p = provider(&base, true, None);
+    let (r, shown) = ask(&mut p);
+    let r = r.unwrap();
+    assert_eq!(r.content, "");
+    assert_eq!(r.reasoning, "All tests pass now.");
+    assert_eq!(shown, "", "reasoning is not streamed as answer text");
+}
+
+#[test]
+fn non_streaming_reasoning_field_variants() {
+    for field in ["reasoning_content", "reasoning"] {
+        let body = json!({"choices": [{"message": {"content": "", field: "thought"}, "finish_reason": "stop"}]});
+        let (base, _) = serve(vec![http("200 OK", "application/json", &body.to_string())]);
+        let mut p = provider(&base, false, None);
+        let r = ask(&mut p).0.unwrap();
+        assert_eq!(r.reasoning, "thought", "{field}");
+    }
+}

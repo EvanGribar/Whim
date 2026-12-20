@@ -589,3 +589,156 @@ fn conversation_continues_across_runs() {
         [Role::System, Role::User, Role::Assistant, Role::User]
     );
 }
+
+fn reasoning_only(text: &str, finish: &str) -> ModelResponse {
+    ModelResponse {
+        reasoning: text.into(),
+        finish_reason: finish.into(),
+        ..Default::default()
+    }
+}
+
+/// Regression: with Qwen3.5 9B in thinking mode, the final turn's answer arrived only
+/// as reasoning, and `whim run` finished "completed" with an empty answer and printed
+/// nothing.
+#[test]
+fn final_answer_falls_back_to_reasoning_when_content_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "read", json!({"path": "."}))]),
+        reasoning_only("  All tests pass now.\n", "stop"),
+        text_response("next"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            reasoning_answer: true,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+    );
+    let shown = Arc::new(Mutex::new(String::new()));
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (s2, n2) = (shown.clone(), notices.clone());
+    a.set_observer(Box::new(move |ev| match ev {
+        UiEvent::Text(t) => s2.lock().unwrap().push_str(t),
+        UiEvent::Notice(n) => n2.lock().unwrap().push(n.to_string()),
+        _ => {}
+    }));
+    let r = a.run("fix it");
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.final_answer, "All tests pass now.");
+    assert!(
+        r.answer_from_reasoning,
+        "the result says where the answer came from"
+    );
+    assert_eq!(*shown.lock().unwrap(), "All tests pass now.");
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("reasoning")),
+        "the user is told the answer came from reasoning"
+    );
+    let events = load_events(r.events_path.as_ref().unwrap()).unwrap();
+    assert!(events.iter().any(|e| e["type"] == "answer_from_reasoning"));
+    // The answer is kept in the history so a follow-up turn has it.
+    let r2 = a.run("and then?");
+    assert_eq!(r2.final_answer, "next");
+    let reqs = p.requests.lock().unwrap();
+    let last = &reqs.last().unwrap().0;
+    let prev = &last[last.len() - 2];
+    assert_eq!(prev.role, Role::Assistant);
+    assert_eq!(prev.content.as_deref(), Some("All tests pass now."));
+}
+
+#[test]
+fn reasoning_cut_off_by_max_tokens_is_not_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![reasoning_only("Let me think about", "length")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            reasoning_answer: true,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("x");
+    assert_eq!(r.status, Status::Truncated);
+    assert_eq!(r.final_answer, "");
+    assert!(
+        r.stop_reason.contains("still reasoning"),
+        "{}",
+        r.stop_reason
+    );
+}
+
+#[test]
+fn content_wins_over_reasoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut resp = text_response("Done.");
+    resp.reasoning = "private chain of thought".into();
+    let p = ScriptedProvider::new(vec![resp]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("x");
+    assert_eq!(r.final_answer, "Done.");
+    assert!(
+        !a.messages().iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("chain of thought"))),
+        "reasoning is not added to the history"
+    );
+}
+
+/// Review follow-up: reasoning channels are not guaranteed to be user-facing, so the
+/// fallback is opt-in at the library level (the CLI enables it for local servers).
+#[test]
+fn reasoning_only_answer_is_not_used_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![reasoning_only("internal deliberation", "stop")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let shown = Arc::new(Mutex::new(String::new()));
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (s2, n2) = (shown.clone(), notices.clone());
+    a.set_observer(Box::new(move |ev| match ev {
+        UiEvent::Text(t) => s2.lock().unwrap().push_str(t),
+        UiEvent::Notice(n) => n2.lock().unwrap().push(n.to_string()),
+        _ => {}
+    }));
+    let r = a.run("x");
+    assert_eq!(r.final_answer, "");
+    assert!(!r.answer_from_reasoning);
+    assert_eq!(*shown.lock().unwrap(), "", "reasoning is never displayed");
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("--reasoning-answer"))
+    );
+    assert!(
+        !a.messages().iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("deliberation"))),
+        "reasoning is not added to the history"
+    );
+    let events = load_events(r.events_path.as_ref().unwrap()).unwrap();
+    assert!(events.iter().any(|e| e["type"] == "reasoning_only_answer"));
+    assert!(!events.iter().any(|e| e["type"] == "answer_from_reasoning"));
+}

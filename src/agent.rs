@@ -38,6 +38,11 @@ pub struct AgentConfig {
     pub limits: Limits,
     pub persist: bool,
     pub system_prompt: String,
+    /// When a final turn has no `content` but finished reasoning text, use the
+    /// reasoning as the answer (labelled as such). Reasoning channels are not
+    /// guaranteed to hold user-facing text, so this is off unless enabled; the CLI
+    /// enables it by default only for local (loopback) model servers.
+    pub reasoning_answer: bool,
 }
 
 impl Default for AgentConfig {
@@ -49,6 +54,7 @@ impl Default for AgentConfig {
             limits: Limits::default(),
             persist: true,
             system_prompt: SYSTEM_PROMPT.to_string(),
+            reasoning_answer: false,
         }
     }
 }
@@ -83,6 +89,8 @@ pub struct AgentResult {
     pub status: Status,
     pub stop_reason: String,
     pub final_answer: String,
+    /// True when `final_answer` came from the model's reasoning channel, not its content.
+    pub answer_from_reasoning: bool,
     pub turns: u32,
     pub tool_calls: u32,
     pub prompt_tokens: u64,
@@ -361,6 +369,7 @@ impl Agent {
             status: Status::TurnLimit,
             stop_reason: "max_turns".into(),
             final_answer: String::new(),
+            answer_from_reasoning: false,
             turns: 0,
             tool_calls: 0,
             prompt_tokens: 0,
@@ -443,16 +452,54 @@ impl Agent {
                     "tool_call_count": resp.tool_calls.len(),
                     "finish_reason": resp.finish_reason,
                     "content_preview": text::head(&resp.content, 240),
+                    "reasoning_chars": resp.reasoning.chars().count(),
                 }),
             );
 
             let content = (!resp.content.is_empty()).then(|| resp.content.clone());
             if resp.tool_calls.is_empty() {
-                self.messages.push(Message::assistant(content, vec![]));
-                r.final_answer = resp.content.trim().to_string();
+                // Thinking models sometimes put their whole final answer in the
+                // reasoning channel and leave `content` empty. Reasoning cut off by
+                // max_tokens is unfinished thought, never an answer; finished reasoning
+                // is used only when enabled, and is labelled.
+                let only_reasoning =
+                    resp.content.trim().is_empty() && !resp.reasoning.trim().is_empty();
+                let usable = only_reasoning && resp.finish_reason != "length";
+                let answer = if usable && self.config.reasoning_answer {
+                    let a = resp.reasoning.trim().to_string();
+                    self.events.emit(
+                        "answer_from_reasoning",
+                        json!({"turn": turn, "chars": a.chars().count()}),
+                    );
+                    r.answer_from_reasoning = true;
+                    self.notify(UiEvent::Notice(
+                        "answer taken from the model's reasoning output (it returned no answer text)",
+                    ));
+                    self.notify(UiEvent::Text(&a));
+                    a
+                } else {
+                    if usable {
+                        self.events.emit(
+                            "reasoning_only_answer",
+                            json!({"turn": turn, "chars": resp.reasoning.chars().count(), "used": false}),
+                        );
+                        self.notify(UiEvent::Notice(
+                            "the model answered only in its reasoning output, which is not shown (enable --reasoning-answer on to use it)",
+                        ));
+                    }
+                    resp.content.trim().to_string()
+                };
+                let stored = (!answer.is_empty()).then(|| answer.clone()).or(content);
+                self.messages.push(Message::assistant(stored, vec![]));
+                r.final_answer = answer;
                 if resp.finish_reason == "length" {
                     r.status = Status::Truncated;
-                    r.stop_reason = "model output hit max_tokens".into();
+                    r.stop_reason = if only_reasoning {
+                        "model output hit max_tokens while still reasoning (raise --max-tokens)"
+                            .into()
+                    } else {
+                        "model output hit max_tokens".into()
+                    };
                 } else {
                     r.status = Status::Completed;
                     r.stop_reason = resp.finish_reason.clone();

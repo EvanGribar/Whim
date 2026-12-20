@@ -26,6 +26,9 @@ pub struct Usage {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelResponse {
     pub content: String,
+    /// Separate reasoning text (`reasoning_content` from llama.cpp/DeepSeek-style
+    /// servers, `reasoning` from vLLM/Ollama/OpenRouter). Not sent back to the model.
+    pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub finish_reason: String,
@@ -108,6 +111,16 @@ fn content_text(v: Option<&Value>) -> String {
     }
 }
 
+/// Reasoning text from a message or delta, under either common field name.
+fn reasoning_text(v: &Value) -> String {
+    let r = content_text(v.get("reasoning_content"));
+    if r.is_empty() {
+        content_text(v.get("reasoning"))
+    } else {
+        r
+    }
+}
+
 fn arguments_text(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
@@ -164,6 +177,10 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
         .and_then(Value::as_object)
         .unwrap_or(&empty);
     let content = content_text(message.get("content"));
+    let reasoning = choice
+        .get("message")
+        .map(reasoning_text)
+        .unwrap_or_default();
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         if calls.len() > MAX_TOOL_CALLS {
@@ -201,6 +218,7 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
     unique_ids(&mut tool_calls);
     Ok(ModelResponse {
         content,
+        reasoning,
         tool_calls,
         usage: parse_usage(body),
         finish_reason: choice
@@ -220,6 +238,7 @@ pub const MAX_NAME_BYTES: usize = 128;
 #[derive(Debug, Default)]
 pub struct StreamAssembler {
     content: String,
+    reasoning: String,
     calls: BTreeMap<u64, (String, String, String)>, // index -> (id, name, arguments)
     finish_reason: Option<String>,
     usage: Usage,
@@ -271,6 +290,9 @@ impl StreamAssembler {
         };
         let text = content_text(delta.get("content"));
         self.bytes += text.len();
+        let reasoning = reasoning_text(delta);
+        self.bytes += reasoning.len();
+        self.reasoning.push_str(&reasoning);
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for (pos, tc) in calls.iter().enumerate() {
                 let idx = tc
@@ -336,6 +358,7 @@ impl StreamAssembler {
         unique_ids(&mut tool_calls);
         ModelResponse {
             content: self.content,
+            reasoning: self.reasoning,
             tool_calls,
             usage: self.usage,
             finish_reason: self.finish_reason.unwrap_or_else(|| "stop".into()),
@@ -738,19 +761,17 @@ impl Provider for ScriptedProvider {
 /// Convenience constructor for scripted tool-call responses.
 pub fn tool_response(calls: Vec<ToolCall>) -> ModelResponse {
     ModelResponse {
-        content: String::new(),
         tool_calls: calls,
-        usage: Usage::default(),
         finish_reason: "tool_calls".into(),
+        ..Default::default()
     }
 }
 
 pub fn text_response(text: &str) -> ModelResponse {
     ModelResponse {
         content: text.into(),
-        tool_calls: vec![],
-        usage: Usage::default(),
         finish_reason: "stop".into(),
+        ..Default::default()
     }
 }
 

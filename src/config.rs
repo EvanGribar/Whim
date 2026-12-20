@@ -77,6 +77,8 @@ pub struct FileConfig {
     pub context_budget: Option<usize>,
     /// Allow sending an API key over plain HTTP to a non-loopback host.
     pub allow_insecure_http: Option<bool>,
+    /// Use a thinking model's reasoning as the answer when it returns no answer text.
+    pub reasoning_answer: Option<bool>,
 }
 
 /// Resolved settings. `Debug` is safe to print: `api_key` is a redacted [`Secret`].
@@ -98,6 +100,8 @@ pub struct Settings {
     pub max_turns: u32,
     pub context_budget: usize,
     pub allow_insecure_http: bool,
+    /// Default: on for loopback (local) servers, off otherwise.
+    pub reasoning_answer: bool,
     pub config_path: Option<PathBuf>,
 }
 
@@ -119,6 +123,7 @@ impl Default for Settings {
             max_turns: 16,
             context_budget: 12_288,
             allow_insecure_http: false,
+            reasoning_answer: true,
             config_path: None,
         }
     }
@@ -141,6 +146,7 @@ pub struct Overrides {
     pub max_turns: Option<u32>,
     pub context_budget: Option<usize>,
     pub allow_insecure_http: bool,
+    pub reasoning_answer: Option<bool>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -290,6 +296,10 @@ pub fn resolve(
         (None, Some(m)) => m.parse()?,
         _ => s.exec,
     };
+    s.reasoning_answer = o
+        .reasoning_answer
+        .or(f.reasoning_answer)
+        .unwrap_or_else(|| is_loopback_url(&s.base_url));
     s.write = match (o.write, &f.write) {
         (Some(m), _) => m,
         (None, Some(m)) => m.parse()?,
@@ -326,6 +336,32 @@ mod tests {
             "an OpenAI key must not be sent to a local server"
         );
         assert_eq!(s.exec, Mode::Ask);
+    }
+
+    #[test]
+    fn reasoning_answer_defaults_on_only_for_local_servers() {
+        let none = env_of(&[]);
+        let s = resolve(None, None, &none, &Overrides::default()).unwrap();
+        assert!(s.reasoning_answer, "local llama.cpp default");
+        let remote = Overrides {
+            provider: Some("custom".into()),
+            base_url: Some("https://models.example/v1".into()),
+            ..Default::default()
+        };
+        let s = resolve(None, None, &none, &remote).unwrap();
+        assert!(!s.reasoning_answer, "hosted endpoints default off");
+        let f = FileConfig {
+            reasoning_answer: Some(true),
+            ..Default::default()
+        };
+        let s = resolve(Some(f.clone()), None, &none, &remote).unwrap();
+        assert!(s.reasoning_answer, "config file can enable it");
+        let off = Overrides {
+            reasoning_answer: Some(false),
+            ..Default::default()
+        };
+        let s = resolve(Some(f), None, &none, &off).unwrap();
+        assert!(!s.reasoning_answer, "flag wins over file");
     }
 
     #[test]
