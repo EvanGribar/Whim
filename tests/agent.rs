@@ -14,6 +14,7 @@ use whim::provider::{
     ModelResponse, ProviderError, ScriptedProvider, Usage, text_response, tool_response,
 };
 use whim::redact::Redactor;
+use whim::verify::VerificationStatus;
 
 fn call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
     ToolCall::new(id, name, args)
@@ -154,6 +155,73 @@ fn vertical_slice_bugfix_with_edit_recovery() {
     assert_eq!(s.final_status, "completed");
     assert_eq!(s.guard_interventions, 1);
     assert!(s.in_flight_tools.is_empty());
+    assert_eq!(r.verification.status, VerificationStatus::Verified, "{r:?}");
+    assert_eq!(r.verification.test_command.as_deref(), Some("sh test.sh"));
+    assert_eq!(s.verification.as_deref(), Some("verified"));
+}
+
+#[test]
+fn success_claim_without_tests_is_reported_unverified() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call(
+            "e1",
+            "edit",
+            json!({"path": "a.txt", "old": "old", "new": "new"}),
+        )]),
+        text_response("Done. All tests pass."),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("change old to new");
+    // The model's claim is kept as its answer; Whim's own observation differs.
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.final_answer, "Done. All tests pass.");
+    assert_eq!(r.verification.status, VerificationStatus::Unverified);
+    assert_eq!((r.verification.changes, r.verification.test_runs), (1, 0));
+
+    // A read-only follow-up task starts fresh: nothing changed, nothing to verify.
+    let p2 = ScriptedProvider::new(vec![text_response("It says new.")]);
+    let mut a = agent(
+        dir.path(),
+        &p2,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("what does a.txt say?");
+    assert_eq!(r.verification.status, VerificationStatus::NoChanges);
+}
+
+#[cfg(unix)]
+#[test]
+fn failing_test_after_last_edit_is_reported_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    fs::write(dir.path().join("test.sh"), "grep -q fixed a.txt\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call(
+            "e1",
+            "edit",
+            json!({"path": "a.txt", "old": "old", "new": "new"}),
+        )]),
+        tool_response(vec![call("t1", "exec", json!({"cmd": "sh test.sh"}))]),
+        text_response("Fixed."),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("fix it");
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.verification.status, VerificationStatus::Failed, "{r:?}");
+    assert_eq!(r.verification.exit_code, Some(1));
 }
 
 #[test]

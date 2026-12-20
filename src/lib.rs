@@ -15,5 +15,6 @@ pub mod redact;
 pub mod secret;
 pub mod text;
 pub mod tools;
+pub mod verify;
 pub mod walk;
 pub mod workspace;
