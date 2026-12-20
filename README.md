@@ -98,6 +98,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Environment variables whose names look like credentials are removed from child processes.
 
 **Runtime**
+- Reasoning from thinking models (`reasoning_content` or `reasoning`) is collected separately, never displayed and never sent back to the model. If a model finishes with no answer text and only reasoning, Whim can use that reasoning as the answer, labelled as such (`answer_from_reasoning` in `--json` output). Reasoning channels are not guaranteed to be user-facing, so this is on by default only for local (loopback) servers; set it with `--reasoning-answer on|off` or `"reasoning_answer": true|false` in the config file. Reasoning cut off by `max_tokens` is never used.
 - Streaming responses with incremental assembly of interleaved tool calls; defensive parsing of malformed responses; invalid tool-argument JSON is returned to the model as an error instead of being executed with empty arguments.
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
 - Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable. Context compaction rewrites old tool results to short stubs in infrequent batches and keeps the full text retrievable with `read_obs`.
@@ -134,11 +135,14 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
+- Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
 - No MCP, plugins, subagents, or parallel tool execution yet.
 
 ## Measurements so far
 
 Only one thing has been measured, on the Linux cloud development container, comparing the release binary with the Python v0.1.0 runtime it replaced: `whim tools` (startup, no model call) took a median of **1.4 ms vs 89 ms** over 20 runs, with peak RSS of about **13 MB vs 22 MB**. This says nothing about agent task completion, token use or end-to-end latency, which have **not** been measured for v0.2.0.
+
+A first end-to-end smoke test on three real coding tasks (a Python bug fix, a multi-file Python feature, a Rust bug fix) is recorded in [evaluation/real-tasks](evaluation/real-tasks/README.md): with Qwen3.5 9B on CPU, Whim completed and verified all three; with Qwen3 4B, one. One run per task, so this is not a success rate.
 
 ## Unverified hypotheses
 
