@@ -18,6 +18,7 @@ use crate::provider::{OpenAiConfig, OpenAiProvider};
 use crate::redact::Redactor;
 use crate::text;
 use crate::tools::{ToolOutput, default_registry};
+use crate::verify::{Verification, VerificationStatus};
 
 const USAGE: &str = "\
 whim - compact, local-first coding agent
@@ -42,6 +43,8 @@ OPTIONS:
       --max-turns <N>       Model turns per task (default: 16)
       --max-tokens <N>      Max completion tokens per turn (default: 1024)
       --context-budget <N>  Prompt token budget before compaction (default: 12288)
+      --test-cmd <PREFIX>   Also count commands starting with PREFIX as test runs
+                            when reporting verification (repeatable)
       --temperature <F>     Sampling temperature (default: 0)
       --seed <N>            Sampling seed (default: 0)
       --no-stream           Disable streaming responses
@@ -117,6 +120,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--context-budget" => cli.overrides.context_budget = Some(parse_num(&flag, &value(&flag)?)?),
             "--temperature" => cli.overrides.temperature = Some(parse_num(&flag, &value(&flag)?)?),
             "--seed" => cli.overrides.seed = Some(parse_num(&flag, &value(&flag)?)?),
+            "--test-cmd" => cli.overrides.test_commands.push(value(&flag)?),
             "--no-stream" => cli.overrides.no_stream = true,
             "--allow-insecure-http" => cli.overrides.allow_insecure_http = true,
             "--no-cache" => cli.overrides.no_cache = true,
@@ -180,6 +184,25 @@ impl Style {
     fn bold(&self, s: &str) -> String {
         self.paint("1", s)
     }
+    fn green(&self, s: &str) -> String {
+        self.paint("32", s)
+    }
+}
+
+/// One line on what Whim observed about testing, kept apart from the model's answer.
+fn verification_line(style: &Style, v: &Verification) -> Option<String> {
+    if v.status == VerificationStatus::NoChanges {
+        return None;
+    }
+    let mut line = format!("verification: {} ({})", v.status.as_str(), v.reason);
+    if let Some(cmd) = &v.test_command {
+        line.push_str(&format!(" [{}]", text::clip(cmd, 80)));
+    }
+    Some(match v.status {
+        VerificationStatus::Verified => style.green(&line),
+        VerificationStatus::Failed => style.red(&line),
+        _ => style.yellow(&line),
+    })
 }
 
 fn tool_summary(name: &str, args: &Value) -> String {
@@ -333,6 +356,7 @@ fn build_agent(
             ..Default::default()
         },
         persist: !cli.no_persist,
+        test_commands: s.test_commands.clone(),
         reasoning_answer: s.reasoning_answer,
         ..Default::default()
     };
@@ -391,8 +415,9 @@ fn run_with_interrupt(agent: &mut Agent, task: &str) -> AgentResult {
 
 fn status_line(r: &AgentResult) -> String {
     format!(
-        "[{} | {} turns | {} tools | {}+{} tok | cache_n={} | guard={} | {}ms | session={}]",
+        "[{} | verify={} | {} turns | {} tools | {}+{} tok | cache_n={} | guard={} | {}ms | session={}]",
         r.status.as_str(),
+        r.verification.status.as_str(),
         r.turns,
         r.tool_calls,
         r.prompt_tokens,
@@ -441,7 +466,11 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
             Status::ProviderError => eprintln!("{}", r.final_answer),
             _ => eprintln!("stopped: {}", r.stop_reason),
         }
-        eprintln!("{}", Style::new().dim(&status_line(&r)));
+        let style = Style::new();
+        if let Some(line) = verification_line(&style, &r.verification) {
+            eprintln!("{line}");
+        }
+        eprintln!("{}", style.dim(&status_line(&r)));
     }
     Ok(exit_code(r.status))
 }
@@ -553,6 +582,9 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
         if r.status != Status::Completed {
             eprintln!("{}", style.yellow(&format!("stopped: {}", r.stop_reason)));
         }
+        if let Some(line) = verification_line(&style, &r.verification) {
+            eprintln!("{line}");
+        }
         eprintln!("{}", style.dim(&status_line(&r)));
     }
 }
@@ -631,6 +663,9 @@ fn cmd_inspect(cli: &Cli) -> Result<i32, String> {
     println!("  cache_n / prompt_n  : {} / {}", s.cache_n, s.prompt_n);
     println!("  guard interventions : {}", s.guard_interventions);
     println!("  compactions         : {}", s.compactions);
+    if let Some(v) = &s.verification {
+        println!("  verification        : {v}");
+    }
     if !s.in_flight_tools.is_empty() {
         println!(
             "  UNKNOWN in-flight   : {} (started, no recorded result)",
@@ -695,6 +730,9 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     println!("stream        : {}", s.stream);
     println!("max_turns     : {}", s.max_turns);
     println!("context_budget: {}", s.context_budget);
+    if !s.test_commands.is_empty() {
+        println!("test_commands : {}", s.test_commands.join(" | "));
+    }
     println!(
         "reasoning_answer: {}",
         if s.reasoning_answer { "on" } else { "off" }
@@ -776,6 +814,9 @@ mod tests {
             "--exec=allow",
             "--max-turns",
             "5",
+            "--test-cmd",
+            "just test",
+            "--test-cmd=make ci",
             "fix",
             "the",
             "bug",
@@ -786,6 +827,7 @@ mod tests {
         assert_eq!(c.workspace, Some(PathBuf::from("/tmp/x")));
         assert_eq!(c.overrides.exec, Some(Mode::Allow));
         assert_eq!(c.overrides.max_turns, Some(5));
+        assert_eq!(c.overrides.test_commands, ["just test", "make ci"]);
     }
 
     #[test]

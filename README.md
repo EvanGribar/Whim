@@ -106,6 +106,24 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Resume: tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
 - No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
 
+**Verification report**
+
+Every task ends with a verification status that is separate from the model's own answer. It records what Whim observed, not what the model claims:
+
+| Status | Meaning |
+|---|---|
+| `verified` | A recognised test command ran after the last file change and passed. |
+| `failed` | The last test run after the last change failed or timed out. |
+| `unverified` | Files changed, but no test ran after the last change, the test command ran no tests, or its result could not be read. |
+| `no_changes` | No files changed and no tests ran. |
+
+It is shown after the answer (`verification: unverified (files changed but no test command ran ...)`), in the status line, in `--json` output (`verification`), in the event log, and in `whim inspect`. How it works:
+- Whim never runs a command to verify anything itself; it only reads the tool calls the model made.
+- Successful `edit` and `write` calls are changes. Shell commands are split into segments: known read-only commands (`cat`, `ls`, `grep`, `git diff`, ...) are ignored, and recognised test runners (pytest, unittest, `cargo test`, `go test`, `npm test`, jest, vitest, `make test`, `dotnet test`, rspec, `sh test.sh` and others) are test runs. Any other command is fingerprinted: Whim compares the path, size and modification time of every non-ignored file before and after it, and counts it as a change only if something differs (or if the tree is too large to fingerprint quickly).
+- A test's exit status is used only when nothing after it in the same command can hide it. For `pytest | tail` or `cargo test || true`, Whim reads the runner's summary line instead, and reports `unverified` if there is none. A run that collected no tests is not `verified`.
+- Add project-specific test commands with `--test-cmd "just test"` (repeatable) or `"test_commands": ["just test"]` in the user config.
+- `verified` means the tests the model chose to run passed. It does not mean the change is correct or that the tests are adequate.
+
 ## Limitations
 
 - **`exec` is not sandboxed.** An approved command runs with your full user privileges, filesystem and network access. Workspace path checks apply only to Whim's own file tools. Use `exec=ask` (the default) and read each command, or `exec=deny`.

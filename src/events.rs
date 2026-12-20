@@ -158,6 +158,8 @@ pub struct SessionSummary {
     pub compactions: u64,
     pub in_flight_tools: Vec<String>,
     pub final_status: String,
+    /// Verification status of the last task (`verified`, `unverified`, ...), if recorded.
+    pub verification: Option<String>,
 }
 
 fn num(v: &Value, k: &str) -> u64 {
@@ -182,6 +184,7 @@ pub fn summarize(events: &[Value]) -> SessionSummary {
         compactions: 0,
         in_flight_tools: vec![],
         final_status: "incomplete".into(),
+        verification: None,
     };
     let mut started: Vec<(String, String)> = Vec::new();
     for ev in events {
@@ -208,6 +211,7 @@ pub fn summarize(events: &[Value]) -> SessionSummary {
             }
             "loop_guard" => s.guard_interventions += 1,
             "compaction" => s.compactions += num(ev, "count"),
+            "verification" => s.verification = ev["status"].as_str().map(str::to_string),
             "session_end" => {
                 s.final_status = ev["status"].as_str().unwrap_or("unknown").to_string();
                 started.clear();

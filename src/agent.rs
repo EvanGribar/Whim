@@ -21,6 +21,7 @@ use crate::provider::{Provider, ProviderError};
 use crate::redact::Redactor;
 use crate::text;
 use crate::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
+use crate::verify::{self, Verification, VerificationTracker};
 use crate::workspace::Workspace;
 
 pub const SYSTEM_PROMPT: &str = "You are Whim, a local coding agent. \
@@ -38,6 +39,9 @@ pub struct AgentConfig {
     pub limits: Limits,
     pub persist: bool,
     pub system_prompt: String,
+    /// Extra command prefixes (e.g. `just test`) that count as test runs for
+    /// verification, in addition to the built-in list.
+    pub test_commands: Vec<String>,
     /// When a final turn has no `content` but finished reasoning text, use the
     /// reasoning as the answer (labelled as such). Reasoning channels are not
     /// guaranteed to hold user-facing text, so this is off unless enabled; the CLI
@@ -54,6 +58,7 @@ impl Default for AgentConfig {
             limits: Limits::default(),
             persist: true,
             system_prompt: SYSTEM_PROMPT.to_string(),
+            test_commands: Vec::new(),
             reasoning_answer: false,
         }
     }
@@ -102,6 +107,9 @@ pub struct AgentResult {
     pub wall_ms: u64,
     pub session_id: String,
     pub events_path: Option<PathBuf>,
+    /// What Whim observed about testing after the last change, independent of
+    /// what the model claims in `final_answer`.
+    pub verification: Verification,
 }
 
 /// Progress notifications for interactive front ends.
@@ -145,6 +153,7 @@ pub struct Agent {
     pub permissions: PermissionPolicy,
     obs: ObservationStore,
     guard: LoopGuard,
+    verify: VerificationTracker,
     events: EventLog,
     messages: Vec<Message>,
     session_dir: Option<PathBuf>,
@@ -252,6 +261,7 @@ impl Agent {
             permissions,
             obs,
             guard: LoopGuard::default(),
+            verify: VerificationTracker::new(config.test_commands.clone()),
             events,
             messages: vec![Message::system(config.system_prompt.clone())],
             session_dir,
@@ -359,6 +369,7 @@ impl Agent {
     pub fn run(&mut self, task: &str) -> AgentResult {
         let t0 = Instant::now();
         self.cancel.store(false, Ordering::SeqCst);
+        self.verify.reset();
         self.messages.push(Message::user(task));
         self.events.emit(
             "task",
@@ -381,6 +392,7 @@ impl Agent {
             wall_ms: 0,
             session_id: self.events.session_id.clone(),
             events_path: self.events.path().map(Path::to_path_buf),
+            verification: self.verify.report(),
         };
         let guard_start = self.guard.interventions;
 
@@ -553,7 +565,19 @@ impl Agent {
 
         r.guard_interventions = self.guard.interventions - guard_start;
         r.wall_ms = t0.elapsed().as_millis() as u64;
+        r.verification = self.verify.report();
         self.persist_transcript();
+        self.events.emit(
+            "verification",
+            json!({
+                "status": r.verification.status.as_str(),
+                "reason": r.verification.reason,
+                "test_command": r.verification.test_command,
+                "exit_code": r.verification.exit_code,
+                "changes": r.verification.changes,
+                "test_runs": r.verification.test_runs,
+            }),
+        );
         self.events.emit(
             "session_end",
             json!({
@@ -615,10 +639,25 @@ impl Agent {
             obs: &self.obs,
             cancel: Some(&self.cancel),
         };
+        // Fingerprint the workspace around commands that might change files, so
+        // verification can tell a real change from a read-only script run.
+        let fp_before = match (
+            tc.name.as_str(),
+            tc.arguments.get("cmd").and_then(Value::as_str),
+        ) {
+            ("exec", Some(cmd)) if self.verify.exec_may_change(cmd) => {
+                verify::workspace_fingerprint(&self.ws)
+            }
+            _ => None,
+        };
         let mut out = self
             .registry
             .execute(&env, &mut self.permissions, &tc.name, &tc.arguments);
+        let fs_changed =
+            fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
         out.text = self.redactor.text(&out.text);
+        self.verify
+            .record(&tc.name, &tc.arguments, &out, fs_changed);
         self.notify(UiEvent::ToolEnd {
             name: &tc.name,
             output: &out,

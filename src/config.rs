@@ -77,6 +77,8 @@ pub struct FileConfig {
     pub context_budget: Option<usize>,
     /// Allow sending an API key over plain HTTP to a non-loopback host.
     pub allow_insecure_http: Option<bool>,
+    /// Extra command prefixes that count as test runs for verification.
+    pub test_commands: Option<Vec<String>>,
     /// Use a thinking model's reasoning as the answer when it returns no answer text.
     pub reasoning_answer: Option<bool>,
 }
@@ -100,6 +102,7 @@ pub struct Settings {
     pub max_turns: u32,
     pub context_budget: usize,
     pub allow_insecure_http: bool,
+    pub test_commands: Vec<String>,
     /// Default: on for loopback (local) servers, off otherwise.
     pub reasoning_answer: bool,
     pub config_path: Option<PathBuf>,
@@ -122,6 +125,7 @@ impl Default for Settings {
             write: Mode::Allow,
             max_turns: 16,
             context_budget: 12_288,
+            test_commands: Vec::new(),
             allow_insecure_http: false,
             reasoning_answer: true,
             config_path: None,
@@ -146,6 +150,7 @@ pub struct Overrides {
     pub max_turns: Option<u32>,
     pub context_budget: Option<usize>,
     pub allow_insecure_http: bool,
+    pub test_commands: Vec<String>,
     pub reasoning_answer: Option<bool>,
 }
 
@@ -291,6 +296,8 @@ pub fn resolve(
         .context_budget
         .or(f.context_budget)
         .unwrap_or(s.context_budget);
+    s.test_commands = f.test_commands.clone().unwrap_or_default();
+    s.test_commands.extend(o.test_commands.iter().cloned());
     s.exec = match (o.exec, &f.exec) {
         (Some(m), _) => m,
         (None, Some(m)) => m.parse()?,
@@ -319,6 +326,17 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn test_commands_merge_file_then_flags() {
+        let f: FileConfig = serde_json::from_str(r#"{"test_commands": ["just test"]}"#).unwrap();
+        let o = Overrides {
+            test_commands: vec!["make ci".into()],
+            ..Default::default()
+        };
+        let s = resolve(Some(f), None, &|_| None, &o).unwrap();
+        assert_eq!(s.test_commands, ["just test", "make ci"]);
     }
 
     #[test]
