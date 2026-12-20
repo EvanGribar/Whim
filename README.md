@@ -80,7 +80,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Environment variables whose names look like credentials are removed from child processes.
 
 **Runtime**
-- Reasoning from thinking models (`reasoning_content` or `reasoning`) is collected separately and never sent back to the model; if a model puts its final answer only there, Whim uses it as the answer.
+- Reasoning from thinking models (`reasoning_content` or `reasoning`) is collected separately, never displayed and never sent back to the model. If a model finishes with no answer text and only reasoning, Whim can use that reasoning as the answer, labelled as such (`answer_from_reasoning` in `--json` output). Reasoning channels are not guaranteed to be user-facing, so this is on by default only for local (loopback) servers; set it with `--reasoning-answer on|off` or `"reasoning_answer": true|false` in the config file. Reasoning cut off by `max_tokens` is never used.
 - Streaming responses with incremental assembly of interleaved tool calls; defensive parsing of malformed responses; invalid tool-argument JSON is returned to the model as an error instead of being executed with empty arguments.
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
 - Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable. Context compaction rewrites old tool results to short stubs in infrequent batches and keeps the full text retrievable with `read_obs`.

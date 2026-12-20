@@ -47,6 +47,9 @@ OPTIONS:
       --no-stream           Disable streaming responses
       --no-cache            Do not send llama.cpp cache_prompt
       --allow-insecure-http Allow sending an API key over http:// to a non-local host
+      --reasoning-answer <on|off>
+                            Use a thinking model's reasoning as the answer when it
+                            returns no answer text (default: on for local servers)
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
   -h, --help                Show this help
@@ -117,6 +120,13 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--no-stream" => cli.overrides.no_stream = true,
             "--allow-insecure-http" => cli.overrides.allow_insecure_http = true,
             "--no-cache" => cli.overrides.no_cache = true,
+            "--reasoning-answer" => {
+                cli.overrides.reasoning_answer = Some(match value(&flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--reasoning-answer expects on or off (got {v:?})")),
+                })
+            }
             "--no-persist" => cli.no_persist = true,
             "--json" => cli.json = true,
             "--" => rest_is_task = true,
@@ -323,6 +333,7 @@ fn build_agent(
             ..Default::default()
         },
         persist: !cli.no_persist,
+        reasoning_answer: s.reasoning_answer,
         ..Default::default()
     };
     let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
@@ -685,6 +696,10 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     println!("max_turns     : {}", s.max_turns);
     println!("context_budget: {}", s.context_budget);
     println!(
+        "reasoning_answer: {}",
+        if s.reasoning_answer { "on" } else { "off" }
+    );
+    println!(
         "presets       : {}",
         PRESETS
             .iter()
@@ -776,6 +791,11 @@ mod tests {
     #[test]
     fn rejects_unknown_and_api_key_flag() {
         assert!(parse_args(&args(&["run", "--bogus", "x"])).is_err());
+        assert!(parse_args(&args(&["run", "--reasoning-answer", "maybe", "x"])).is_err());
+        let c = parse_args(&args(&["run", "--reasoning-answer", "off", "x"])).unwrap();
+        assert_eq!(c.overrides.reasoning_answer, Some(false));
+        let c = parse_args(&args(&["run", "--reasoning-answer=on", "x"])).unwrap();
+        assert_eq!(c.overrides.reasoning_answer, Some(true));
         assert!(parse_args(&args(&["run", "--api-key", "sk-123", "x"])).is_err());
         assert!(parse_args(&args(&["--exec", "maybe"])).is_err());
         assert!(parse_args(&args(&["frobnicate"])).is_err());

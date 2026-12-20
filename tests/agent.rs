@@ -612,20 +612,36 @@ fn final_answer_falls_back_to_reasoning_when_content_is_empty() {
     let mut a = agent(
         dir.path(),
         &p,
-        AgentConfig::default(),
+        AgentConfig {
+            reasoning_answer: true,
+            ..Default::default()
+        },
         PermissionPolicy::allow_all(),
     );
     let shown = Arc::new(Mutex::new(String::new()));
-    let s2 = shown.clone();
-    a.set_observer(Box::new(move |ev| {
-        if let UiEvent::Text(t) = ev {
-            s2.lock().unwrap().push_str(t);
-        }
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (s2, n2) = (shown.clone(), notices.clone());
+    a.set_observer(Box::new(move |ev| match ev {
+        UiEvent::Text(t) => s2.lock().unwrap().push_str(t),
+        UiEvent::Notice(n) => n2.lock().unwrap().push(n.to_string()),
+        _ => {}
     }));
     let r = a.run("fix it");
     assert_eq!(r.status, Status::Completed);
     assert_eq!(r.final_answer, "All tests pass now.");
+    assert!(
+        r.answer_from_reasoning,
+        "the result says where the answer came from"
+    );
     assert_eq!(*shown.lock().unwrap(), "All tests pass now.");
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("reasoning")),
+        "the user is told the answer came from reasoning"
+    );
     let events = load_events(r.events_path.as_ref().unwrap()).unwrap();
     assert!(events.iter().any(|e| e["type"] == "answer_from_reasoning"));
     // The answer is kept in the history so a follow-up turn has it.
@@ -645,7 +661,10 @@ fn reasoning_cut_off_by_max_tokens_is_not_an_answer() {
     let mut a = agent(
         dir.path(),
         &p,
-        AgentConfig::default(),
+        AgentConfig {
+            reasoning_answer: true,
+            ..Default::default()
+        },
         PermissionPolicy::allow_all(),
     );
     let r = a.run("x");
@@ -679,4 +698,47 @@ fn content_wins_over_reasoning() {
             .is_some_and(|c| c.contains("chain of thought"))),
         "reasoning is not added to the history"
     );
+}
+
+/// Review follow-up: reasoning channels are not guaranteed to be user-facing, so the
+/// fallback is opt-in at the library level (the CLI enables it for local servers).
+#[test]
+fn reasoning_only_answer_is_not_used_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![reasoning_only("internal deliberation", "stop")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let shown = Arc::new(Mutex::new(String::new()));
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (s2, n2) = (shown.clone(), notices.clone());
+    a.set_observer(Box::new(move |ev| match ev {
+        UiEvent::Text(t) => s2.lock().unwrap().push_str(t),
+        UiEvent::Notice(n) => n2.lock().unwrap().push(n.to_string()),
+        _ => {}
+    }));
+    let r = a.run("x");
+    assert_eq!(r.final_answer, "");
+    assert!(!r.answer_from_reasoning);
+    assert_eq!(*shown.lock().unwrap(), "", "reasoning is never displayed");
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("--reasoning-answer"))
+    );
+    assert!(
+        !a.messages().iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("deliberation"))),
+        "reasoning is not added to the history"
+    );
+    let events = load_events(r.events_path.as_ref().unwrap()).unwrap();
+    assert!(events.iter().any(|e| e["type"] == "reasoning_only_answer"));
+    assert!(!events.iter().any(|e| e["type"] == "answer_from_reasoning"));
 }
