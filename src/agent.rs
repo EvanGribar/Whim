@@ -17,8 +17,9 @@ use crate::fileio;
 use crate::loop_guard::{Action, LoopGuard};
 use crate::message::{Message, Role, ToolCall};
 use crate::permissions::PermissionPolicy;
-use crate::provider::{Provider, ProviderError};
+use crate::provider::{FINISH_REPETITION, Provider, ProviderError};
 use crate::redact::Redactor;
+use crate::repetition::{self, find_loop};
 use crate::text;
 use crate::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
 use crate::verify::{self, Verification, VerificationTracker};
@@ -72,6 +73,8 @@ pub enum Status {
     Truncated,
     TurnLimit,
     LoopDetected,
+    /// The model's output degenerated into a repeated block; generation was stopped.
+    Repetition,
     ProviderError,
     Interrupted,
 }
@@ -83,6 +86,7 @@ impl Status {
             Status::Truncated => "truncated",
             Status::TurnLimit => "turn_limit",
             Status::LoopDetected => "loop_detected",
+            Status::Repetition => "repetition",
             Status::ProviderError => "provider_error",
             Status::Interrupted => "interrupted",
         }
@@ -467,6 +471,34 @@ impl Agent {
                     "reasoning_chars": resp.reasoning.chars().count(),
                 }),
             );
+
+            if resp.finish_reason == FINISH_REPETITION {
+                // Keep one copy of the looping text. Tool calls from a looping
+                // response are incomplete or degenerate and are never executed.
+                let kept = repetition::collapse(&resp.content);
+                let detail = if let Some(l) = find_loop(resp.content.as_bytes()) {
+                    l.describe()
+                } else if let Some(l) = find_loop(resp.reasoning.as_bytes()) {
+                    format!("{} in its reasoning", l.describe())
+                } else {
+                    "model tool-call arguments repeated the same block".into()
+                };
+                self.events.emit(
+                    "repetition",
+                    json!({"turn": turn, "detail": detail, "dropped_tool_calls": resp.tool_calls.len()}),
+                );
+                let notice = format!("[whim] stopped: {detail}");
+                self.notify(UiEvent::Notice(&notice));
+                let kept = kept.trim().to_string();
+                self.messages.push(Message::assistant(
+                    (!kept.is_empty()).then(|| kept.clone()),
+                    vec![],
+                ));
+                r.final_answer = kept;
+                r.status = Status::Repetition;
+                r.stop_reason = format!("{detail}; generation stopped early");
+                break;
+            }
 
             let content = (!resp.content.is_empty()).then(|| resp.content.clone());
             if resp.tool_calls.is_empty() {

@@ -12,6 +12,7 @@ pub mod permissions;
 pub mod process;
 pub mod provider;
 pub mod redact;
+pub mod repetition;
 pub mod secret;
 pub mod text;
 pub mod tools;

@@ -810,3 +810,39 @@ fn reasoning_only_answer_is_not_used_when_disabled() {
     assert!(events.iter().any(|e| e["type"] == "reasoning_only_answer"));
     assert!(!events.iter().any(|e| e["type"] == "answer_from_reasoning"));
 }
+
+#[test]
+fn repetition_stops_the_run_without_executing_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let looping = format!(
+        "I will fix it.\n{}",
+        "Let me think again about the bug.\n".repeat(80)
+    );
+    let mut resp = tool_response(vec![call(
+        "w1",
+        "write",
+        json!({"path": "x.txt", "content": "y"}),
+    )]);
+    resp.content = looping;
+    resp.finish_reason = whim::provider::FINISH_REPETITION.into();
+    let p = ScriptedProvider::new(vec![resp]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("fix the bug");
+    assert_eq!(r.status, Status::Repetition);
+    assert_eq!(r.tool_calls, 0);
+    assert!(!dir.path().join("x.txt").exists());
+    assert_eq!(
+        r.final_answer,
+        "I will fix it.\nLet me think again about the bug."
+    );
+    assert!(r.stop_reason.contains("repeated"), "{}", r.stop_reason);
+    // The transcript stays valid: no assistant tool calls without results.
+    let last = a.messages().last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert!(last.tool_calls.is_empty());
+}
