@@ -236,8 +236,10 @@ impl VerificationTracker {
             self.change(format!("exec {}", text::clip(cmd, 80)));
         }
         // Exit status belongs to the tests only if the command ends with a test
-        // segment and every test segment is followed only by `&&`.
+        // segment, is not short-circuited by a preceding `||`, and every test
+        // segment is followed only by `&&`.
         let exit_is_tests = last_test_idx == segs.len() - 1
+            && (last_test_idx == 0 || segs[last_test_idx - 1].1 != Sep::Or)
             && segs
                 .iter()
                 .zip(&kinds)
@@ -400,7 +402,7 @@ static TEST_CMD: LazyLock<Regex> = LazyLock::new(|| {
         r"(?x)^(?:
             py\.?test\b
           | python[0-9.]*\s+(?:-\S+\s+)*-m\s+(?:pytest|unittest)\b
-          | python[0-9.]*\s+\S*test\S*\.py\b
+          | python[0-9.]*\s+(?:-(?:[^cm\s-]\S*|-\S+)\s+)*\S*test\S*\.py\b
           | cargo\s+(?:\+\S+\s+)?(?:test|nextest)\b
           | go\s+test\b
           | (?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b
@@ -408,12 +410,12 @@ static TEST_CMD: LazyLock<Regex> = LazyLock::new(|| {
           | make\s+(?:\S+\s+)*(?:test|check)\b
           | ctest\b
           | mvn\s+(?:\S+\s+)*(?:test|verify)\b
-          | (?:\./)?gradlew?(?:\.bat)?\s+(?:\S+\s+)*(?:test|check)\b
+          | (?:\.[/\\])?gradlew?(?:\.bat)?\s+(?:\S+\s+)*(?:test|check)\b
           | dotnet\s+test\b
           | rspec\b | rake\s+test\b | phpunit\b | tox\b | nox\b
           | deno\s+test\b | mix\s+test\b | swift\s+test\b | zig\s+build\s+test\b
           | (?:sh|bash|zsh)\s+\S*test\S*
-          | \.{1,2}/\S*test\S*
+          | \.{1,2}[/\\]\S*test\S*
         )",
     )
     .expect("valid regex")
@@ -498,29 +500,192 @@ const GIT_READ_ONLY: &[&str] = &[
     "cat-file",
 ];
 
-/// Strip `VAR=value` assignments and wrappers like `time`, `timeout 60`, `uv run`.
+/// Quote-aware shell word splitter preserving raw token slices.
+/// Handles single quotes, double quotes, and backslash escapes.
+fn split_shell_words(seg: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = seg.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' {
+                let _ = chars.next();
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                quote = Some(c);
+            }
+            '\\' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                let _ = chars.next();
+            }
+            c if c.is_whitespace() => {
+                if let Some(s) = start.take() {
+                    out.push(&seg[s..idx]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        out.push(&seg[s..]);
+    }
+    out
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Consume wrapper flags starting at `idx`, stopping at `--` (consumed) or the
+/// first non-flag token. `value_flags` are options that take a separate next token
+/// when not passed as `--flag=value`.
+fn skip_wrapper_opts(toks: &[&str], mut idx: usize, value_flags: &[&str]) -> usize {
+    while let Some(&tok) = toks.get(idx) {
+        if tok == "--" {
+            return idx + 1;
+        }
+        if !tok.starts_with('-') || tok == "-" {
+            break;
+        }
+        idx += 1;
+        if !tok.contains('=') && value_flags.contains(&tok) && idx < toks.len() {
+            idx += 1;
+        }
+    }
+    idx
+}
+
+/// Strip `VAR=value` assignments and wrappers like `time`, `timeout 60`, `uv run --dev`, `npx --yes`.
 fn strip_wrappers(seg: &str) -> String {
-    let mut toks: Vec<&str> = seg.split_whitespace().collect();
-    while let Some(first) = toks.first().copied() {
-        let n = if first.contains('=') && !first.starts_with('-') && !first.starts_with('=') {
+    let mut toks = split_shell_words(seg);
+    while let Some(&first) = toks.first() {
+        let n = if is_env_assignment(first) {
             1
         } else {
             match first {
-                "time" | "nice" | "exec" | "command" | "npx" | "bunx" => 1,
-                "env" if toks.len() > 1 => 1,
-                "timeout" => 2,
+                "env" if toks.len() > 1 => skip_wrapper_opts(
+                    &toks,
+                    1,
+                    &[
+                        "-u",
+                        "--unset",
+                        "-C",
+                        "--chdir",
+                        "-S",
+                        "--split-string",
+                        "--default-signal",
+                        "--ignore-signal",
+                        "--block-signal",
+                    ],
+                ),
+                "time" => skip_wrapper_opts(&toks, 1, &["-f", "--format", "-o", "--output"]),
+                "nice" => skip_wrapper_opts(&toks, 1, &["-n", "--adjustment"]),
+                "exec" => skip_wrapper_opts(&toks, 1, &["-a"]),
+                "command" => skip_wrapper_opts(&toks, 1, &[]),
+                "timeout" => {
+                    let after_opts =
+                        skip_wrapper_opts(&toks, 1, &["-k", "--kill-after", "-s", "--signal"]);
+                    // Consume the duration argument if present.
+                    if after_opts < toks.len() {
+                        after_opts + 1
+                    } else {
+                        after_opts
+                    }
+                }
+                "npx" | "bunx" => skip_wrapper_opts(
+                    &toks,
+                    1,
+                    &[
+                        "-p",
+                        "--package",
+                        "-c",
+                        "--call",
+                        "--cache",
+                        "--userconfig",
+                        "--prefix",
+                    ],
+                ),
+                "bundle" if toks.get(1) == Some(&"exec") => {
+                    skip_wrapper_opts(&toks, 2, &["--gemfile"])
+                }
                 "uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "rye"
                     if toks.get(1) == Some(&"run") =>
                 {
-                    2
+                    skip_wrapper_opts(
+                        &toks,
+                        2,
+                        &[
+                            "-p",
+                            "--python",
+                            "--with",
+                            "--with-editable",
+                            "--with-requirements",
+                            "-m",
+                            "--module",
+                            "--group",
+                            "--only-group",
+                            "--extra",
+                            "--directory",
+                            "-C",
+                            "--project",
+                            "--env-file",
+                            "-e",
+                            "--env",
+                        ],
+                    )
                 }
-                "bundle" if toks.get(1) == Some(&"exec") => 2,
                 _ => break,
             }
         };
+        if n == 0 {
+            break;
+        }
         toks.drain(..n.min(toks.len()));
     }
     toks.join(" ")
+}
+
+/// Build a normalized command view for `TEST_CMD` matching by stripping quotes,
+/// leading directory paths (`/` or `\`), and Windows executable suffixes
+/// (`.exe`, `.cmd`, `.bat`) from the first token in lowercase.
+fn normalize_runner_cmd(s: &str) -> String {
+    let words = split_shell_words(s);
+    let Some(&first) = words.first() else {
+        return String::new();
+    };
+    let rest = &s[first.len()..];
+    let unquoted = first.trim_matches(|c| c == '"' || c == '\'');
+    let base = unquoted
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(unquoted)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+    format!("{stem}{rest}")
 }
 
 fn classify(seg: &str, extra: &[String]) -> Kind {
@@ -536,8 +701,9 @@ fn classify(seg: &str, extra: &[String]) -> Kind {
         )
     });
 
+    let norm = normalize_runner_cmd(&s);
     let is_test = extra.iter().any(|p| s.starts_with(p.as_str()))
-        || (TEST_CMD.is_match(&s) && !NO_RUN_FLAG.is_match(&s));
+        || ((TEST_CMD.is_match(&s) || TEST_CMD.is_match(&norm)) && !NO_RUN_FLAG.is_match(&s));
     if is_test {
         // `pytest > log.txt` is still a test run; the log file is not source.
         return Kind::Test;
@@ -579,7 +745,7 @@ static FAIL_MARK: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static PASS_COUNT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)(?:\b(\d+) passed\b|^Ran (\d+) tests?\b|^ok\s+\S+\s+[\d.]+s)")
+    Regex::new(r"(?m)(?:\b(\d+) passed\b|^Ran (\d+) tests?\b|^ok\s+\S+\s+(?:[\d.]+s|\(cached\)))")
         .expect("valid regex")
 });
 
@@ -909,5 +1075,105 @@ mod tests {
             ToolOutput::err(ErrorClass::EditMiss, "no match"),
         )]);
         assert_eq!(v.status, VerificationStatus::NoChanges);
+    }
+
+    #[test]
+    fn classifies_wrapped_path_qualified_windows_and_python_flag_runners() {
+        let k = |c: &str| classify(c, &[]);
+        for c in [
+            r#"RUSTFLAGS="-D warnings" cargo test"#,
+            r#"FOO='a b' BAR=1 pytest -q"#,
+            "env -i FOO=1 pytest",
+            "timeout -k 5 60 cargo test",
+            "uv run --dev pytest",
+            "uv run --python 3.12 --with pytest pytest -q",
+            "npx --yes vitest",
+            "bunx --bun vitest run",
+            "bundle exec --gemfile Gemfile.test rspec",
+            ".venv/bin/pytest",
+            "./node_modules/.bin/jest",
+            r#"".venv/bin/pytest" -q"#,
+            "python.exe -m pytest",
+            r".\node_modules\.bin\jest.cmd",
+            r".\run_tests.bat",
+            "python3 -B test_app.py",
+            "python3 -u -B tests/test_app.py",
+            "python.exe -B test_app.py",
+        ] {
+            assert_eq!(k(c), Kind::Test, "expected Test for: {c}");
+        }
+        // Exclusions: -c and -m (non-test module) must not match Python test script rule,
+        // and path-qualified binaries must not become ReadOnly.
+        for c in [
+            r#"python3 -c "import test_app.py""#,
+            "python3 -m app test_data.py",
+            "python3 -B -m app test_data.py",
+            "/tmp/cat a.py",
+        ] {
+            assert_eq!(k(c), Kind::Other, "expected Other for: {c}");
+        }
+    }
+
+    #[test]
+    fn cached_go_test_output_is_recognized_and_fail_takes_precedence() {
+        // Multi-package Go test with [no test files] and (cached)
+        let v = run(&[
+            ("edit", json!({"path": "pkg/a.go"}), edit_ok()),
+            (
+                "exec",
+                exec("go test ./..."),
+                exec_out(
+                    0,
+                    "?   \texample.com/cmd\t[no test files]\nok  \texample.com/pkg\t(cached)",
+                ),
+            ),
+        ]);
+        assert_eq!(v.status, VerificationStatus::Verified);
+
+        // Piped cached Go test
+        let v = run(&[
+            ("edit", json!({"path": "pkg/a.go"}), edit_ok()),
+            (
+                "exec",
+                exec("go test ./... | tail -5"),
+                exec_out(0, "ok  \texample.com/pkg\t(cached)"),
+            ),
+        ]);
+        assert_eq!(v.status, VerificationStatus::Verified);
+
+        // Mixed cached pass + FAIL must still report Failed (even when piped)
+        let v = run(&[
+            ("edit", json!({"path": "pkg/a.go"}), edit_ok()),
+            (
+                "exec",
+                exec("go test ./... | tail -5"),
+                exec_out(
+                    0,
+                    "ok  \texample.com/pkg1\t(cached)\nFAIL\texample.com/pkg2\t0.012s",
+                ),
+            ),
+        ]);
+        assert_eq!(v.status, VerificationStatus::Failed);
+    }
+
+    #[test]
+    fn short_circuited_or_fallback_is_not_verified_without_output() {
+        // `true || pytest` skips pytest; exit 0 must not mark Verified without runner output.
+        let v = run(&[
+            ("edit", json!({"path": "a.py"}), edit_ok()),
+            ("exec", exec("true || pytest"), exec_out(0, "(no output)")),
+        ]);
+        assert_eq!(v.status, VerificationStatus::Unverified);
+
+        // `false || pytest` actually executes pytest; passing runner output marks Verified.
+        let v = run(&[
+            ("edit", json!({"path": "a.py"}), edit_ok()),
+            (
+                "exec",
+                exec("false || pytest"),
+                exec_out(0, "3 passed in 0.1s"),
+            ),
+        ]);
+        assert_eq!(v.status, VerificationStatus::Verified);
     }
 }

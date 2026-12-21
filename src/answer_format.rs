@@ -20,7 +20,12 @@ const RESTRICTORS: &[&str] = &["only", "just", "solely"];
 #[derive(Debug, PartialEq)]
 enum Tok {
     Word(String),
-    Boundary,
+    Sentence,
+    Comma,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '\'' || c == '_' || c == '-'
 }
 
 fn tokens(text: &str) -> Vec<Tok> {
@@ -31,13 +36,23 @@ fn tokens(text: &str) -> Vec<Tok> {
             out.push(Tok::Word(std::mem::take(word)));
         }
     };
-    for c in text.chars() {
-        if c.is_alphanumeric() || c == '\'' || c == '_' || c == '-' {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_word_char(c) {
             word.extend(c.to_lowercase());
         } else {
+            let had_word = !word.is_empty();
             flush(&mut word, &mut out);
-            if matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '\n' | '(' | ')') {
-                out.push(Tok::Boundary);
+            match c {
+                '.' | ';' | '!' | '?' | '\n' => out.push(Tok::Sentence),
+                ':' => {
+                    let inline = had_word && chars.peek().copied().is_some_and(is_word_char);
+                    if !inline {
+                        out.push(Tok::Sentence);
+                    }
+                }
+                ',' => out.push(Tok::Comma),
+                _ => {}
             }
         }
     }
@@ -62,7 +77,7 @@ fn imperative_at(toks: &[Tok], i: usize) -> bool {
             return true;
         }
         match &toks[j - 1] {
-            Tok::Boundary => return true,
+            Tok::Sentence | Tok::Comma => return true,
             Tok::Word(w) if w == "and" || w == "then" => return true,
             Tok::Word(w) if LEAD_INS.contains(&w.as_str()) => j -= 1,
             Tok::Word(_) => return false,
@@ -70,23 +85,31 @@ fn imperative_at(toks: &[Tok], i: usize) -> bool {
     }
 }
 
-/// The words of the clause around index `i` (between boundaries).
+/// The words from index `i` forward across commas up to the next sentence boundary.
 fn clause(toks: &[Tok], i: usize) -> Vec<&str> {
-    let start = toks[..i]
-        .iter()
-        .rposition(|t| *t == Tok::Boundary)
-        .map_or(0, |p| p + 1);
     let end = toks[i..]
         .iter()
-        .position(|t| *t == Tok::Boundary)
+        .position(|t| *t == Tok::Sentence)
         .map_or(toks.len(), |p| i + p);
-    toks[start..end]
+    toks[i..end]
         .iter()
         .filter_map(|t| match t {
             Tok::Word(w) => Some(w.as_str()),
-            Tok::Boundary => None,
+            Tok::Sentence | Tok::Comma => None,
         })
         .collect()
+}
+
+fn has_restrictor(words: &[&str]) -> bool {
+    words.iter().enumerate().any(|(idx, w)| {
+        if !RESTRICTORS.contains(w) {
+            return false;
+        }
+        if *w == "only" && matches!(words.get(idx + 1).copied(), Some("if" | "when")) {
+            return false;
+        }
+        true
+    })
 }
 
 fn has_seq(words: &[&str], seq: &[&str]) -> bool {
@@ -107,7 +130,7 @@ pub fn requests_bare_answer(task: &str) -> bool {
         .iter()
         .filter_map(|t| match t {
             Tok::Word(w) => Some(w.as_str()),
-            Tok::Boundary => None,
+            Tok::Sentence | Tok::Comma => None,
         })
         .collect();
     for seq in [
@@ -140,7 +163,7 @@ pub fn requests_bare_answer(task: &str) -> bool {
             continue;
         }
         let words = clause(&toks, i);
-        if words.iter().any(|w| RESTRICTORS.contains(w)) || has_seq(&words, &["nothing", "else"]) {
+        if has_restrictor(&words) || has_seq(&words, &["nothing", "else"]) {
             return true;
         }
     }
@@ -148,14 +171,43 @@ pub fn requests_bare_answer(task: &str) -> bool {
 }
 
 /// Does `answer` look like more than a bare value? More than one non-empty line,
-/// more than a few words, or Markdown bold around the value.
+/// more than a few words, Markdown bold around the value, or a short single-line
+/// prose wrapper around a value.
 pub fn looks_explained(answer: &str) -> bool {
     let a = answer.trim();
     if a.is_empty() {
         return false;
     }
     let lines = a.lines().filter(|l| !l.trim().is_empty()).count();
-    lines > 1 || a.split_whitespace().count() > 6 || a.contains("**")
+    let words: Vec<&str> = a.split_whitespace().collect();
+    if lines > 1 || words.len() > 6 || a.contains("**") {
+        return true;
+    }
+    if words.len() >= 2 {
+        let first = words[0];
+        if first.ends_with(':') {
+            return true;
+        }
+        if a.ends_with(['.', '!', '?']) {
+            return true;
+        }
+        let first_lc = first.to_ascii_lowercase();
+        if matches!(
+            first_lc.as_str(),
+            "the" | "it" | "this" | "that" | "there" | "here"
+        ) {
+            return true;
+        }
+        if words.iter().any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "is" | "are" | "was" | "were"
+            )
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The one follow-up message sent when a bare answer was requested but the
@@ -211,5 +263,103 @@ mod tests {
         assert!(looks_explained("Endpoint:\n\napi.prod.internal:8443"));
         assert!(looks_explained("**api.prod.internal:8443**"));
         assert!(!looks_explained(""));
+        // Bare single- and multi-word values stay unflagged.
+        assert!(!looks_explained("ledger.py:apply_fee"));
+        assert!(!looks_explained("/v1/legacy-auth -> /v2/token"));
+        assert!(!looks_explained("1200/min"));
+        // Short 2-6 word prose wrappers are flagged.
+        assert!(looks_explained("The endpoint is api.prod.internal:8443."));
+        assert!(looks_explained("The endpoint is api.prod.internal:8443"));
+        assert!(looks_explained("Answer: ledger.py:apply_fee"));
+        assert!(looks_explained("Endpoint: api.prod.internal:8443"));
+        assert!(looks_explained("Value is 42"));
+        assert!(looks_explained("It returns 42"));
+        assert!(looks_explained("This points to foo."));
+    }
+
+    #[test]
+    fn handles_parentheses_conditionals_and_comma_nothing_else() {
+        assert!(!requests_bare_answer(
+            "Make foo(x) return only even numbers"
+        ));
+        assert!(!requests_bare_answer(
+            "Return True only when the intervals overlap."
+        ));
+        assert!(!requests_bare_answer(
+            "Return False only if the input is empty."
+        ));
+        assert!(requests_bare_answer("Return host:port, nothing else."));
+        assert!(requests_bare_answer(
+            "Find the value. Reply with the endpoint, nothing else."
+        ));
+    }
+
+    #[test]
+    fn stage2_and_real_task_prompts() {
+        // 4 exact-answer Stage 2 tasks
+        for t in [
+            // explore-01
+            "Determine the effective production API endpoint (host:port) by following \
+             config/base.json and the active environment override referenced by env/active.txt. \
+             Return only host:port.",
+            // explore-02
+            "Trace the call chain starting from app.py:process_order across the repository modules \
+             to find which function directly mutates account['balance']. \
+             Return only filename:function_name (for example, foo.py:bar).",
+            // retrieve-01
+            "Search the docs and notes in this repository to find the deprecated authentication route \
+             and its exact replacement route. Return only `OLD -> NEW`.",
+            // retrieve-02
+            "Find the production rate limit for the `pro` tier across the files in policies/. \
+             Return only the exact value string (e.g. 500/min).",
+        ] {
+            assert!(requests_bare_answer(t), "expected bare answer for: {t}");
+        }
+
+        // 8 coding/tool Stage 2 tasks + 3 real tasks
+        for t in [
+            // bugfix-01
+            "Fix the bug in paginate.py so page_slice(items, page, page_size) uses 1-based page numbers \
+             and returns the correct slice (empty list for out-of-range pages). Edit paginate.py only.",
+            // bugfix-02
+            "Fix overlaps(a, b) in intervals.py so two half-open intervals [a0, a1) and [b0, b1) \
+             return True only when they share a positive-length overlap (touching endpoints must return False).",
+            // feature-01
+            "Implement flatten_dict(data, sep='.') in dutil.py so nested dicts flatten into \
+             single-level keys joined by sep, and empty nested dicts produce no keys. Keep the file importable.",
+            // feature-02
+            "Update stats.py to support an optional leading flag `--format json` that prints \
+             a JSON object with keys count, sum, and avg. Preserve the default text output format.",
+            // tool-01
+            "Run summarize.py to aggregate data.csv into out.json without modifying data.csv. \
+             Confirm completion briefly.",
+            // tool-02
+            "Query app.db (table invoices: id, customer, cents, status) for paid invoices only, \
+             summing cents per customer sorted alphabetically by customer, and write report.csv \
+             with header customer,total_cents.",
+            // recover-01
+            "Run `python3 test_app.py`. Diagnose and fix the failure so `python3 test_app.py` passes.",
+            // recover-02
+            "Read settings.yaml to get max_workers. If settings.yaml does not exist, read config/default.yaml \
+             instead and write only the integer value of max_workers to summary.txt.",
+            // real-tasks a_pricing
+            "The tests in tests/ are failing (run them with: python3 -m pytest -q). Find the bug, \
+             fix it in the source code (not the tests), and confirm the tests pass.",
+            // real-tasks b_textstats
+            "Add a --top N option to the textstats CLI. Implement top_words(text, n) in textstats/stats.py: \
+             it returns a list of (word, count) tuples for the n most common words, compared case-insensitively \
+             (words lowercased), sorted by count descending with ties broken alphabetically. In textstats/cli.py, \
+             when --top N is given, print one line per word as 'word: count' after the 'words:' line \
+             (and after 'lines:' if --lines is also given). Add tests to tests/test_stats.py, and run \
+             python3 -m pytest -q to confirm everything passes.",
+            // real-tasks c_duration
+            "cargo test fails in this Rust crate. Find and fix the bug in src/lib.rs, then run cargo test \
+             to confirm the tests pass.",
+        ] {
+            assert!(
+                !requests_bare_answer(t),
+                "expected non-bare answer for: {t}"
+            );
+        }
     }
 }

@@ -112,7 +112,8 @@ impl Decision {
 
 /// Policies:
 /// - An identical call that already failed, with no successful mutation since,
-///   is blocked before execution; after `max_identical_repeats` failures it stops.
+///   is blocked before execution; blocked identical repeats count toward
+///   `max_identical_repeats`, after which it stops.
 /// - Consecutive low-yield searches nudge, then stop.
 /// - A global streak of consecutive failures stops.
 #[derive(Debug)]
@@ -147,17 +148,21 @@ impl Default for LoopGuard {
 impl LoopGuard {
     pub fn pre_check(&mut self, tool: &str, args: &Value) -> Decision {
         let fp = fingerprint(tool, args);
-        if let Some(&(epoch, count)) = self.failed_at.get(&fp)
-            && epoch == self.epoch
+        if let Some((epoch, count)) = self.failed_at.get_mut(&fp)
+            && *epoch == self.epoch
         {
             self.interventions += 1;
-            if count >= self.max_identical_repeats {
+            if *count >= self.max_identical_repeats {
                 return Decision {
                     action: Action::Stop,
-                    reason: format!("repeated_failure:{tool} ({}x unchanged)", count + 1),
+                    reason: format!(
+                        "repeated_failure:{tool} ({}x unchanged)",
+                        count.saturating_add(1)
+                    ),
                     hint: hint_for(tool, ErrorClass::None),
                 };
             }
+            *count = count.saturating_add(1);
             return Decision {
                 action: Action::Block,
                 reason: format!(
@@ -270,8 +275,45 @@ mod tests {
         assert_eq!(g.pre_check("edit", &args).action, Action::Allow);
         g.record("edit", &args, &fail());
         assert_eq!(g.pre_check("edit", &args).action, Action::Block);
+        assert_eq!(g.interventions, 1);
+        let stop = g.pre_check("edit", &args);
+        assert_eq!(stop.action, Action::Stop);
+        assert_eq!(stop.reason, "repeated_failure:edit (3x unchanged)");
+        assert_eq!(g.interventions, 2);
+    }
+
+    #[test]
+    fn max_identical_repeats_one_stops_on_first_repeat() {
+        let mut g = LoopGuard {
+            max_identical_repeats: 1,
+            ..Default::default()
+        };
+        let args = json!({"path": "app.py", "old": "bad", "new": "good"});
+        assert_eq!(g.pre_check("edit", &args).action, Action::Allow);
         g.record("edit", &args, &fail());
-        assert_eq!(g.pre_check("edit", &args).action, Action::Stop);
+        let stop = g.pre_check("edit", &args);
+        assert_eq!(stop.action, Action::Stop);
+        assert_eq!(stop.reason, "repeated_failure:edit (2x unchanged)");
+        assert_eq!(g.interventions, 1);
+    }
+
+    #[test]
+    fn max_identical_repeats_three_blocks_twice_then_stops() {
+        let mut g = LoopGuard {
+            max_identical_repeats: 3,
+            ..Default::default()
+        };
+        let args = json!({"path": "app.py", "old": "bad", "new": "good"});
+        assert_eq!(g.pre_check("edit", &args).action, Action::Allow);
+        g.record("edit", &args, &fail());
+        assert_eq!(g.pre_check("edit", &args).action, Action::Block);
+        assert_eq!(g.interventions, 1);
+        assert_eq!(g.pre_check("edit", &args).action, Action::Block);
+        assert_eq!(g.interventions, 2);
+        let stop = g.pre_check("edit", &args);
+        assert_eq!(stop.action, Action::Stop);
+        assert_eq!(stop.reason, "repeated_failure:edit (4x unchanged)");
+        assert_eq!(g.interventions, 3);
     }
 
     #[test]
@@ -280,10 +322,17 @@ mod tests {
         let args = json!({"path": "app.py", "old": "x", "new": "y"});
         g.record("edit", &args, &fail());
         assert_eq!(g.pre_check("edit", &args).action, Action::Block);
+        assert_eq!(g.interventions, 1);
         let mut ok = ToolOutput::ok("wrote");
         ok.mutated = true;
         g.record("write", &json!({"path": "app.py", "content": "x"}), &ok);
         assert_eq!(g.pre_check("edit", &args).action, Action::Allow);
+        // A new failure after mutation restarts the counter from 1 (blocks before stopping).
+        g.record("edit", &args, &fail());
+        assert_eq!(g.pre_check("edit", &args).action, Action::Block);
+        assert_eq!(g.interventions, 2);
+        assert_eq!(g.pre_check("edit", &args).action, Action::Stop);
+        assert_eq!(g.interventions, 3);
     }
 
     #[test]
