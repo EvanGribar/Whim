@@ -92,6 +92,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Reads and searches are incremental with per-line, per-file, hit-count and time limits, and honor `.gitignore`, `.ignore` and `.git/info/exclude`.
 
 **Execution**
+- Parallel read-only tools: when one model response asks for several `read`, `find` or `read_obs` calls in a row, they run at the same time (up to 8 at once). Edits, writes, shell commands and `load_tools` always run alone, in the order the model gave, after everything before them has finished. Results go back to the model, the event log and the terminal in call order, and the loop guard sees them in that order too; a repeated identical call waits for the first one's result. New tools run one at a time until they are added to an explicit allow-list.
 - Explicit permission policy per capability: `exec` (shell) and `write` (file changes), each `allow`, `ask`, or `deny`. Defaults: `exec=ask`, `write=allow`. With no terminal to ask, `ask` means refuse.
 - stdout and stderr are drained while the command runs into bounded head+tail buffers, so memory stays bounded however much a command prints.
 - Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call). Unix uses `poll(2)` with no helper threads.
@@ -99,6 +100,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 
 **Runtime**
 - Reasoning from thinking models (`reasoning_content` or `reasoning`) is collected separately, never displayed and never sent back to the model. If a model finishes with no answer text and only reasoning, Whim can use that reasoning as the answer, labelled as such (`answer_from_reasoning` in `--json` output). Reasoning channels are not guaranteed to be user-facing, so this is on by default only for local (loopback) servers; set it with `--reasoning-answer on|off` or `"reasoning_answer": true|false` in the config file. Reasoning cut off by `max_tokens` is never used.
+- When a task explicitly asks for only a value ("return only the endpoint", "reply with just the number", "no explanation") and the model's final reply looks explained (more than one line, more than six words, or Markdown bold), Whim asks the model once to restate its answer with nothing else. The restatement is the model's own text; Whim never trims or extracts the answer itself. It is used only if it is a finished, non-empty reply without tool calls; otherwise the original answer stands. It costs at most one extra turn, is recorded as `answer_format_retry` events, sets `answer_reformatted: true` in `--json` output, and can be turned off with `--answer-format-retry off` or `"answer_format_retry": false`. The system prompt also asks for exactly the requested format. Whether this improves results has not been measured yet.
 - Streaming responses with incremental assembly of interleaved tool calls; defensive parsing of malformed responses; invalid tool-argument JSON is returned to the model as an error instead of being executed with empty arguments.
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
 - Repetition stop: if the newest streamed output (answer text, reasoning, or tool-call arguments) is one block repeated back to back at least 4 times and at least 1,536 bytes in total, Whim closes the stream, keeps one copy of the text, runs none of that response's tool calls, and ends with status `repetition`. The check is exact (KMP over the last 4 KB, every 128 bytes), so near-repeats such as an incrementing counter are not caught, and a file the model writes that legitimately ends in many identical lines would be stopped too. Non-streamed responses are checked after they arrive.
@@ -137,7 +139,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
-- No MCP, plugins, subagents, or parallel tool execution yet.
+- No MCP, plugins or subagents yet.
 
 ## Measurements so far
 
