@@ -88,6 +88,12 @@ pub trait Provider: Send {
         on_text: TextSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelResponse, ProviderError>;
+
+    /// Allow longer replies after one was cut off. Returns the new limit, or
+    /// `None` when the limit was set by the user or was already raised.
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 // ---------- robust response parsing ----------
@@ -426,6 +432,8 @@ pub struct OpenAiConfig {
     pub allow_insecure_http: bool,
     pub temperature: f64,
     pub max_tokens: u32,
+    /// What `max_tokens` becomes after a reply is cut off. `None` keeps it fixed.
+    pub raised_max_tokens: Option<u32>,
     pub seed: Option<i64>,
     /// llama.cpp prefix-cache hint; only sent to loopback servers.
     pub cache_prompt: bool,
@@ -445,6 +453,7 @@ impl Default for OpenAiConfig {
             allow_insecure_http: false,
             temperature: 0.0,
             max_tokens: 1024,
+            raised_max_tokens: None,
             seed: Some(0),
             cache_prompt: true,
             stream: true,
@@ -732,6 +741,12 @@ pub fn mark_repetition(mut r: ModelResponse) -> ModelResponse {
 }
 
 impl Provider for OpenAiProvider {
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        let limit = self.cfg.raised_max_tokens.take()?;
+        self.cfg.max_tokens = limit;
+        Some(limit)
+    }
+
     /// The HTTP exchange runs on a worker thread so that cancellation is
     /// observed within ~50 ms even while connecting or while a stream is
     /// stalled. On cancel the worker is told to stop and abandoned; a worker
@@ -797,6 +812,7 @@ pub type RecordedRequest = (Vec<Message>, Vec<Value>);
 pub struct ScriptedProvider {
     responses: Arc<Mutex<VecDeque<Result<ModelResponse, ProviderError>>>>,
     pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    pub raised_max_tokens: Option<u32>,
 }
 
 impl ScriptedProvider {
@@ -808,6 +824,7 @@ impl ScriptedProvider {
         Self {
             responses: Arc::new(Mutex::new(results.into())),
             requests: Default::default(),
+            raised_max_tokens: None,
         }
     }
 
@@ -821,6 +838,10 @@ impl ScriptedProvider {
 }
 
 impl Provider for ScriptedProvider {
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        self.raised_max_tokens.take()
+    }
+
     fn complete(
         &mut self,
         messages: &[Message],

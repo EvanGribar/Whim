@@ -416,7 +416,8 @@ fn provider_errors_and_truncation_are_distinct_statuses() {
 
     let mut cut = text_response("The answer is");
     cut.finish_reason = "length".into();
-    let p = ScriptedProvider::new(vec![cut]);
+    // The model is asked to continue a cut-off reply up to three times.
+    let p = ScriptedProvider::new(vec![cut; 4]);
     let mut a = agent(
         dir.path(),
         &p,
@@ -725,7 +726,11 @@ fn final_answer_falls_back_to_reasoning_when_content_is_empty() {
 #[test]
 fn reasoning_cut_off_by_max_tokens_is_not_an_answer() {
     let dir = tempfile::tempdir().unwrap();
-    let p = ScriptedProvider::new(vec![reasoning_only("Let me think about", "length")]);
+    let p = ScriptedProvider::new(
+        (0..4)
+            .map(|_| reasoning_only("Let me think about", "length"))
+            .collect(),
+    );
     let mut a = agent(
         dir.path(),
         &p,
@@ -1579,4 +1584,81 @@ fn tool_call_cut_off_by_max_tokens_is_not_replayed_as_invalid_json() {
     let text = result.content.as_deref().unwrap();
     assert!(text.contains("not valid JSON"), "{text}");
     assert!(text.contains("output token limit"), "{text}");
+}
+
+#[test]
+fn text_reply_cut_off_by_max_tokens_is_continued_not_final() {
+    // Real-model runs ended tasks on a reply like "Found the bugs! Bug 1: ..."
+    // cut off by the output limit before the model made any change.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cut = text_response("Found the bug: the loop skips");
+    cut.finish_reason = "length".into();
+    let p = ScriptedProvider::new(vec![cut, text_response("Fixed it.")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("fix the bug");
+    assert_eq!(r.status, Status::Completed, "{r:?}");
+    assert_eq!(r.final_answer, "Fixed it.");
+    let reqs = p.requests.lock().unwrap();
+    let second = &reqs[1].0;
+    let n = second.len();
+    assert_eq!(second[n - 2].role, Role::Assistant);
+    assert_eq!(
+        second[n - 2].content.as_deref(),
+        Some("Found the bug: the loop skips")
+    );
+    assert_eq!(second[n - 1].role, Role::User);
+    assert!(
+        second[n - 1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("cut off by the output token limit"),
+    );
+}
+
+#[test]
+fn cut_off_reply_is_retried_once_with_a_raised_default_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cut = tool_response(vec![ToolCall::from_raw(
+        "w1",
+        "write",
+        r#"{"path": "a.txt", "content": "par"#,
+    )]);
+    cut.finish_reason = "length".into();
+    let mut p = ScriptedProvider::new(vec![
+        cut.clone(),
+        tool_response(vec![call(
+            "w2",
+            "write",
+            json!({"path": "a.txt", "content": "whole"}),
+        )]),
+        cut,
+        text_response("done"),
+    ]);
+    p.raised_max_tokens = Some(4096);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("write a.txt");
+    assert_eq!(r.status, Status::Completed, "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "whole"
+    );
+    let reqs = p.requests.lock().unwrap();
+    // The first cut-off reply is dropped and the identical prompt sent again.
+    assert_eq!(reqs[0].0, reqs[1].0);
+    // The limit is raised only once; the next cut-off is explained to the model.
+    assert_eq!(
+        reqs[3].0.last().unwrap().tool_call_id.as_deref(),
+        Some("w1")
+    );
 }

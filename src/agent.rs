@@ -41,6 +41,28 @@ If the task asks for only a value or a specific format, your final reply must be
 /// Retries per task after the server rejects a malformed tool call.
 const MAX_MALFORMED_RETRIES: u32 = 2;
 
+/// Times per task the model is asked to continue a text reply that the output
+/// token limit cut off. Real-model runs ended tasks on such replies while the
+/// model was still explaining what it was about to do.
+const MAX_LENGTH_CONTINUATIONS: u32 = 3;
+
+fn length_continuation_note(completion_tokens: u64, only_reasoning: bool) -> String {
+    let after = if completion_tokens > 0 {
+        format!(" after {completion_tokens} tokens")
+    } else {
+        String::new()
+    };
+    if only_reasoning {
+        format!(
+            "[whim] Your reply was cut off by the output token limit{after} while you were still reasoning, before any answer or tool call. Think more briefly, then answer or call a tool."
+        )
+    } else {
+        format!(
+            "[whim] Your reply was cut off by the output token limit{after}. Continue from where it stopped without repeating it. Keep each reply short, and call a tool when you are ready to act."
+        )
+    }
+}
+
 const MALFORMED_TOOL_CALL_NOTE: &str = "[whim] Your last tool call was rejected before it ran: \
 its arguments were not valid JSON (they may have been cut off by the output token limit). \
 Nothing was executed. Send the tool call again with complete, valid JSON arguments; \
@@ -702,6 +724,7 @@ impl Agent {
         };
         let guard_start = self.guard.interventions;
         let mut malformed_retries = 0u32;
+        let mut length_continuations = 0u32;
 
         'turns: for turn in 1..=self.config.max_turns {
             r.turns = turn;
@@ -864,6 +887,23 @@ impl Agent {
                 break;
             }
 
+            // A reply cut off by a limit the user did not choose is retried once
+            // with more room. The same prompt is sent, so its prefix stays cached.
+            if resp.finish_reason == "length"
+                && (resp.tool_calls.is_empty()
+                    || resp.tool_calls.iter().any(|tc| tc.parse_error.is_some()))
+                && turn < self.config.max_turns
+                && let Some(limit) = self.provider.raise_output_limit()
+            {
+                self.events.emit(
+                    "output_limit_raised",
+                    json!({"turn": turn, "max_tokens": limit}),
+                );
+                let notice = format!("the reply hit the output token limit; retrying with {limit}");
+                self.notify(UiEvent::Notice(&notice));
+                continue 'turns;
+            }
+
             let content = (!resp.content.is_empty()).then(|| resp.content.clone());
             if resp.tool_calls.is_empty() {
                 // Thinking models sometimes put their whole final answer in the
@@ -898,6 +938,31 @@ impl Agent {
                     resp.content.trim().to_string()
                 };
                 let stored = (!answer.is_empty()).then(|| answer.clone()).or(content);
+                if resp.finish_reason == "length"
+                    && length_continuations < MAX_LENGTH_CONTINUATIONS
+                    && turn < self.config.max_turns
+                {
+                    // An unfinished reply is not an answer: keep what was
+                    // written and let the model carry on.
+                    length_continuations += 1;
+                    self.events.emit(
+                        "length_continue",
+                        json!({"turn": turn, "continuation": length_continuations, "only_reasoning": only_reasoning}),
+                    );
+                    self.notify(UiEvent::Notice(
+                        "the reply hit the output token limit; asking the model to continue",
+                    ));
+                    // Always an assistant turn, so roles keep alternating for
+                    // chat templates that require it.
+                    let kept = stored.unwrap_or_else(|| "[cut off]".to_string());
+                    self.messages.push(Message::assistant(Some(kept), vec![]));
+                    self.messages.push(Message::user(length_continuation_note(
+                        resp.usage.completion_tokens,
+                        only_reasoning,
+                    )));
+                    self.persist_transcript();
+                    continue 'turns;
+                }
                 self.messages.push(Message::assistant(stored, vec![]));
                 r.final_answer = answer;
                 if resp.finish_reason == "length" {

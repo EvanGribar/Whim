@@ -105,6 +105,8 @@ pub struct Settings {
     pub api_key: Option<Secret>,
     pub temperature: f64,
     pub max_tokens: u32,
+    /// Limit for retrying a cut-off reply. `None` when the user set `max_tokens`.
+    pub raised_max_tokens: Option<u32>,
     pub seed: Option<i64>,
     pub cache_prompt: bool,
     pub stream: bool,
@@ -138,6 +140,7 @@ impl Default for Settings {
             api_key: None,
             temperature: 0.0,
             max_tokens: 1024,
+            raised_max_tokens: Some(4096),
             seed: Some(0),
             cache_prompt: true,
             stream: true,
@@ -317,7 +320,10 @@ pub fn resolve(
     }
 
     s.temperature = o.temperature.or(f.temperature).unwrap_or(s.temperature);
-    s.max_tokens = o.max_tokens.or(f.max_tokens).unwrap_or(s.max_tokens);
+    if let Some(n) = o.max_tokens.or(f.max_tokens) {
+        s.max_tokens = n;
+        s.raised_max_tokens = None;
+    }
     s.seed = o.seed.or(f.seed).or(s.seed);
     s.cache_prompt = !o.no_cache && f.cache_prompt.unwrap_or(true);
     s.stream = !o.no_stream && f.stream.unwrap_or(true);
@@ -383,6 +389,23 @@ mod tests {
         };
         let s = resolve(Some(f), None, &|_| None, &o).unwrap();
         assert_eq!(s.test_commands, ["just test", "make ci"]);
+    }
+
+    #[test]
+    fn only_a_default_output_limit_may_be_raised() {
+        let get = |f: Option<&str>, o: Overrides| {
+            let f = f.map(|f| serde_json::from_str(f).unwrap());
+            let s = resolve(f, None, &|_| None, &o).unwrap();
+            (s.max_tokens, s.raised_max_tokens)
+        };
+        assert_eq!(get(None, Overrides::default()), (1024, Some(4096)));
+        let flag = Overrides {
+            max_tokens: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(get(None, flag), (1024, None));
+        let file = Some(r#"{"max_tokens": 2000}"#);
+        assert_eq!(get(file, Overrides::default()), (2000, None));
     }
 
     #[test]

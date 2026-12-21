@@ -441,6 +441,7 @@ fn build_agent(
         allow_insecure_http: s.allow_insecure_http,
         temperature: s.temperature,
         max_tokens: s.max_tokens,
+        raised_max_tokens: s.raised_max_tokens,
         seed: s.seed,
         cache_prompt: s.cache_prompt,
         stream: s.stream,
