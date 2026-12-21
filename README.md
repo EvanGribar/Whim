@@ -101,7 +101,22 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Reasoning from thinking models (`reasoning_content` or `reasoning`) is collected separately, never displayed and never sent back to the model. If a model finishes with no answer text and only reasoning, Whim can use that reasoning as the answer, labelled as such (`answer_from_reasoning` in `--json` output). Reasoning channels are not guaranteed to be user-facing, so this is on by default only for local (loopback) servers; set it with `--reasoning-answer on|off` or `"reasoning_answer": true|false` in the config file. Reasoning cut off by `max_tokens` is never used.
 - Streaming responses with incremental assembly of interleaved tool calls; defensive parsing of malformed responses; invalid tool-argument JSON is returned to the model as an error instead of being executed with empty arguments.
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
-- Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable. Context compaction rewrites old tool results to short stubs in infrequent batches and keeps the full text retrievable with `read_obs`.
+- Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable.
+
+**Context management**
+
+Long sessions are kept inside the model's context window without an extra model call. Before each request Whim estimates the prompt size; above 85% of `context_budget` it compacts older history down to 60%, in stages that stop as soon as the prompt fits:
+
+1. Old tool results become one-line stubs.
+2. Long string arguments of old tool calls (whole-file `write` contents, large `edit` snippets) become stubs; the arguments stay valid JSON.
+3. Whole old steps (a tool-call message and its results) are removed and replaced by one note listing each call and its outcome.
+
+Everything removed is saved first and its stub or note names a `read_obs` id, so the model can read the exact text back (the full text stays on disk under the session directory). The system prompt and every user message are never removed. The last 6 messages are left alone unless the prompt would still exceed the budget, in which case only the latest step is protected. Role order stays valid for strict chat templates (no orphan tool results, no two assistant messages in a row).
+
+- **Calibrated estimates.** The ~4 bytes/token estimate is corrected with the `prompt_tokens` the server reports for each request, so code-heavy prompts that tokenize densely are not underestimated.
+- **Overflow recovery.** If the server still rejects a prompt as too long (OpenAI `context_length_exceeded`, llama.cpp "exceeds the available context size", "prompt is too long", and similar), Whim compacts harder, lowers the session's budget to below what failed, and retries, at most twice per turn.
+- **`/compact [focus]`** in an interactive session asks the model for a summary of the conversation (goals, decisions, files changed, errors, next steps), replaces the history with it, and keeps the full earlier transcript retrievable with `read_obs`. If the summary request fails, it falls back to the deterministic compaction above. **`/context`** shows the estimated prompt size against the budget.
+- Every compaction is logged as a `compaction` event (stage counts, tokens before and after) and counted in `whim inspect`.
 - Append-only JSONL event log and an atomically written transcript per session under `.whim/sessions/` (directory mode 0700, files 0600, `.whim/.gitignore` keeps them out of git). Known secret values are redacted from the event log, transcript, and tool output sent to the model.
 - Resume: tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
 - No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
@@ -130,7 +145,8 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - Path checks cannot defeat a concurrent process running as you that swaps directories between check and use; they prevent accidents and model mistakes, not a local attacker.
 - Secret redaction only covers values Whim knows about (credential-looking environment variables and the configured API key).
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.
-- Token counts in the CLI are estimates (~4 bytes/token) unless the server reports usage.
+- Token counts in the CLI are estimates (~4 bytes/token, calibrated against server-reported usage once a request has been answered). Compaction keeps the estimate under the budget; it cannot know a server's window in advance, so set `--context-budget` to your model's window minus room for `--max-tokens`, or rely on overflow recovery.
+- Automatic compaction is deterministic and drops detail: the stub or note is all the model sees of an old step unless it calls `read_obs`. Model-written summaries only happen on `/compact`. Whether either helps task completion has not been measured.
 - Automated tests use a scripted provider and in-process HTTP servers. No specific provider, hosted or local, has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
