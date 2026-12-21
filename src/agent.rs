@@ -11,6 +11,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::answer_format;
 use crate::context::{ContextBudget, ObservationStore};
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
@@ -26,7 +27,8 @@ use crate::workspace::Workspace;
 
 pub const SYSTEM_PROMPT: &str = "You are Whim, a local coding agent. \
 Use tools to inspect, edit, and verify in the workspace before answering. \
-Prefer exact minimal edits and check results. Be concise.";
+Prefer exact minimal edits and check results. Be concise. \
+If the task asks for only a value or a specific format, your final reply must be exactly that, with no explanation.";
 
 const UNKNOWN_RESULT: &str = "[whim] result unknown: the session ended before this tool call finished. \
 Verify the workspace state before retrying it.";
@@ -47,6 +49,10 @@ pub struct AgentConfig {
     /// guaranteed to hold user-facing text, so this is off unless enabled; the CLI
     /// enables it by default only for local (loopback) model servers.
     pub reasoning_answer: bool,
+    /// When the task asks for only a value ("return only the endpoint") and the
+    /// final reply looks like an explanation, ask the model once to restate its
+    /// answer in the requested form. Costs at most one extra short turn.
+    pub answer_format_retry: bool,
 }
 
 impl Default for AgentConfig {
@@ -60,6 +66,7 @@ impl Default for AgentConfig {
             system_prompt: SYSTEM_PROMPT.to_string(),
             test_commands: Vec::new(),
             reasoning_answer: false,
+            answer_format_retry: true,
         }
     }
 }
@@ -96,6 +103,9 @@ pub struct AgentResult {
     pub final_answer: String,
     /// True when `final_answer` came from the model's reasoning channel, not its content.
     pub answer_from_reasoning: bool,
+    /// True when `final_answer` is the model's restatement after Whim asked it
+    /// for only the requested value (see [`AgentConfig::answer_format_retry`]).
+    pub answer_reformatted: bool,
     pub turns: u32,
     pub tool_calls: u32,
     pub prompt_tokens: u64,
@@ -381,6 +391,7 @@ impl Agent {
             stop_reason: "max_turns".into(),
             final_answer: String::new(),
             answer_from_reasoning: false,
+            answer_reformatted: false,
             turns: 0,
             tool_calls: 0,
             prompt_tokens: 0,
@@ -515,6 +526,9 @@ impl Agent {
                 } else {
                     r.status = Status::Completed;
                     r.stop_reason = resp.finish_reason.clone();
+                    if turn < self.config.max_turns {
+                        self.retry_answer_format(turn, task, &mut r);
+                    }
                 }
                 break;
             }
@@ -595,6 +609,82 @@ impl Agent {
             }),
         );
         r
+    }
+
+    /// If the task asked for only a value and the final answer looks explained,
+    /// ask the model once to restate it. The restatement replaces the answer only
+    /// when it is a finished, non-empty text reply; otherwise the original stands
+    /// and the follow-up is removed from the conversation.
+    fn retry_answer_format(&mut self, turn: u32, task: &str, r: &mut AgentResult) {
+        if !self.config.answer_format_retry
+            || !answer_format::requests_bare_answer(task)
+            || !answer_format::looks_explained(&r.final_answer)
+        {
+            return;
+        }
+        let turn = turn + 1;
+        r.turns = turn;
+        self.events
+            .emit("answer_format_retry", json!({"turn": turn, "phase": "ask"}));
+        self.notify(UiEvent::Notice(
+            "the task asked for only the result; asking the model to restate its answer",
+        ));
+        self.messages
+            .push(Message::user(answer_format::REFORMAT_PROMPT));
+        // Same tool schemas as before, so a prompt cache on the server stays valid.
+        let schemas = self.registry.active_schemas();
+        let observer = &mut self.observer;
+        let mut on_text = |t: &str| {
+            if let Some(o) = observer.as_mut() {
+                o(UiEvent::Text(t));
+            }
+        };
+        let outcome =
+            self.provider
+                .complete(&self.messages, &schemas, &mut on_text, Some(&self.cancel));
+        let restated = match &outcome {
+            Ok(resp) => {
+                r.prompt_tokens += resp.usage.prompt_tokens;
+                r.completion_tokens += resp.usage.completion_tokens;
+                r.cache_n += resp.usage.cache_n;
+                r.prompt_n += resp.usage.prompt_n;
+                let text = resp.content.trim();
+                (resp.tool_calls.is_empty() && resp.finish_reason != "length" && !text.is_empty())
+                    .then(|| text.to_string())
+            }
+            Err(_) => None,
+        };
+        match restated {
+            Some(text) => {
+                self.events.emit(
+                    "answer_format_retry",
+                    json!({
+                        "turn": turn,
+                        "phase": "result",
+                        "used": true,
+                        "original": text::head(&r.final_answer, 400),
+                        "answer": text::head(&text, 400),
+                    }),
+                );
+                self.messages
+                    .push(Message::assistant(Some(text.clone()), vec![]));
+                r.final_answer = text;
+                r.answer_reformatted = true;
+            }
+            None => {
+                self.messages.pop();
+                let why = match &outcome {
+                    Ok(resp) if !resp.tool_calls.is_empty() => "tool_calls".to_string(),
+                    Ok(resp) if resp.finish_reason == "length" => "max_tokens".to_string(),
+                    Ok(_) => "empty".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                self.events.emit(
+                    "answer_format_retry",
+                    json!({"turn": turn, "phase": "result", "used": false, "reason": why}),
+                );
+            }
+        }
     }
 
     /// Execute one tool call and return the text that goes back to the model.
