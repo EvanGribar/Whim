@@ -81,6 +81,8 @@ pub struct FileConfig {
     pub test_commands: Option<Vec<String>>,
     /// Use a thinking model's reasoning as the answer when it returns no answer text.
     pub reasoning_answer: Option<bool>,
+    /// Load AGENTS.md / CLAUDE.md instruction files into the system prompt (default: true).
+    pub instructions: Option<bool>,
     /// Ask once for a bare restatement when a "return only X" task gets an explained answer.
     pub answer_format_retry: Option<bool>,
 }
@@ -107,6 +109,8 @@ pub struct Settings {
     pub test_commands: Vec<String>,
     /// Default: on for loopback (local) servers, off otherwise.
     pub reasoning_answer: bool,
+    /// Load AGENTS.md / CLAUDE.md instruction files into the system prompt.
+    pub instructions: bool,
     /// Default: on.
     pub answer_format_retry: bool,
     pub config_path: Option<PathBuf>,
@@ -132,6 +136,7 @@ impl Default for Settings {
             test_commands: Vec::new(),
             allow_insecure_http: false,
             reasoning_answer: true,
+            instructions: true,
             answer_format_retry: true,
             config_path: None,
         }
@@ -157,6 +162,7 @@ pub struct Overrides {
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
     pub reasoning_answer: Option<bool>,
+    pub no_instructions: bool,
     pub answer_format_retry: Option<bool>,
 }
 
@@ -313,6 +319,7 @@ pub fn resolve(
         .reasoning_answer
         .or(f.reasoning_answer)
         .unwrap_or_else(|| is_loopback_url(&s.base_url));
+    s.instructions = !o.no_instructions && f.instructions.unwrap_or(true);
     s.answer_format_retry = o
         .answer_format_retry
         .or(f.answer_format_retry)
