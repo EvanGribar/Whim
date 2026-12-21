@@ -92,6 +92,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Reads and searches are incremental with per-line, per-file, hit-count and time limits, and honor `.gitignore`, `.ignore` and `.git/info/exclude`.
 
 **Execution**
+- Parallel read-only tools: when one model response asks for several `read`, `find` or `read_obs` calls in a row, they run at the same time (up to 8 at once). Edits, writes, shell commands and `load_tools` always run alone, in the order the model gave, after everything before them has finished. Results go back to the model, the event log and the terminal in call order, and the loop guard sees them in that order too; a repeated identical call waits for the first one's result. New tools run one at a time until they are added to an explicit allow-list.
 - Explicit permission policy per capability: `exec` (shell) and `write` (file changes), each `allow`, `ask`, or `deny`. Defaults: `exec=ask`, `write=allow`. With no terminal to ask, `ask` means refuse.
 - stdout and stderr are drained while the command runs into bounded head+tail buffers, so memory stays bounded however much a command prints.
 - Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call). Unix uses `poll(2)` with no helper threads.
@@ -152,7 +153,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
-- No MCP, plugins, subagents, or parallel tool execution yet.
+- No MCP, plugins or subagents yet.
 
 ## Measurements so far
 
