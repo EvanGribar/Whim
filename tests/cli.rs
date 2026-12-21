@@ -349,3 +349,282 @@ fn undo_reverts_the_last_task_and_tells_the_model() {
     );
     assert!(last.ends_with("what now?"));
 }
+
+fn whim_with_config(
+    dir: &std::path::Path,
+    config_path: &std::path::Path,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_whim"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env("WHIM_CONFIG", config_path)
+        .env_remove("WHIM_PROVIDER")
+        .env_remove("WHIM_BASE_URL")
+        .env_remove("WHIM_MODEL")
+        .env_remove("WHIM_API_KEY")
+        .stdin(Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn version_and_help_standalone_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected = format!("whim {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let out = whim(dir.path(), &[flag]);
+        assert!(
+            out.status.success(),
+            "{flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected stderr for {flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for flag in ["--help", "-h"] {
+        let out = whim(dir.path(), &[flag]);
+        assert!(
+            out.status.success(),
+            "{flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("USAGE:"), "{stdout}");
+        assert!(stdout.contains("whim continue"), "{stdout}");
+        assert!(stdout.contains("whim undo"), "{stdout}");
+        assert!(stdout.contains("whim inspect"), "{stdout}");
+        assert!(stdout.contains("whim config"), "{stdout}");
+    }
+}
+
+#[test]
+fn continue_error_ux() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // No saved sessions without a task argument.
+    let empty = whim(dir.path(), &["continue"]);
+    assert_eq!(empty.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&empty.stderr);
+    assert!(err.contains("no saved sessions"), "{err}");
+
+    // Nonexistent workspace flag.
+    let missing_ws = dir.path().join("does-not-exist");
+    let ws_err = whim(
+        dir.path(),
+        &["continue", "-w", missing_ws.to_str().unwrap(), "hi"],
+    );
+    assert_eq!(ws_err.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&ws_err.stderr);
+    assert!(err.contains("no saved sessions"), "{err}");
+
+    // Malformed numeric flag and unknown option.
+    let bad_num = whim(dir.path(), &["continue", "--max-turns", "notanumber", "hi"]);
+    assert_eq!(bad_num.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_num.stderr);
+    assert!(err.contains("invalid value for --max-turns"), "{err}");
+    assert!(err.contains("whim --help"), "{err}");
+
+    let bad_flag = whim(dir.path(), &["continue", "--unknown-flag", "hi"]);
+    assert_eq!(bad_flag.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_flag.stderr);
+    assert!(err.contains("unknown option --unknown-flag"), "{err}");
+    assert!(err.contains("whim --help"), "{err}");
+
+    // Corrupted transcript.json in an otherwise valid session directory.
+    let sid = "20260101-000000-abcdef";
+    let session_dir = dir.path().join(".whim").join("sessions").join(sid);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(session_dir.join("transcript.json"), "{not valid json").unwrap();
+    let corrupt = whim(dir.path(), &["continue", "follow up"]);
+    assert_eq!(corrupt.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&corrupt.stderr);
+    assert!(err.contains("cannot start session"), "{err}");
+}
+
+#[test]
+fn undo_error_ux() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // No saved sessions in workspace.
+    let empty = whim(dir.path(), &["undo"]);
+    assert_eq!(empty.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&empty.stderr);
+    assert!(err.contains("no saved sessions"), "{err}");
+
+    // Invalid session ID (path traversal).
+    let traversal = whim(dir.path(), &["undo", "../escape"]);
+    assert_eq!(traversal.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&traversal.stderr);
+    assert!(err.contains("invalid session id"), "{err}");
+
+    // Valid-format but nonexistent session ID.
+    let missing = whim(dir.path(), &["undo", "20260101-000000-abcdef"]);
+    assert_eq!(missing.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&missing.stderr);
+    assert!(err.contains("cannot start session"), "{err}");
+
+    // Unknown flag.
+    let bad_flag = whim(dir.path(), &["undo", "--bogus"]);
+    assert_eq!(bad_flag.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_flag.stderr);
+    assert!(err.contains("unknown option --bogus"), "{err}");
+    assert!(err.contains("whim --help"), "{err}");
+}
+
+#[test]
+fn inspect_error_ux_and_direct_file_inspection() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Missing required session ID or path.
+    let missing_arg = whim(dir.path(), &["inspect"]);
+    assert_eq!(missing_arg.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&missing_arg.stderr);
+    assert!(
+        err.contains("inspect requires a session id or events.jsonl path"),
+        "{err}"
+    );
+
+    // Invalid session ID (path traversal).
+    let invalid_id = whim(dir.path(), &["inspect", "../escape"]);
+    assert_eq!(invalid_id.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&invalid_id.stderr);
+    assert!(err.contains("invalid session id"), "{err}");
+
+    // Valid-format but nonexistent session ID.
+    let missing_session = whim(dir.path(), &["inspect", "20260101-000000-abcdef"]);
+    assert_eq!(missing_session.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&missing_session.stderr);
+    assert!(err.contains("events.jsonl"), "{err}");
+
+    // Direct events.jsonl file inspection tolerates a torn trailing line and prints summary.
+    let events_file = dir.path().join("events.jsonl");
+    std::fs::write(
+        &events_file,
+        concat!(
+            "{\"seq\":1,\"ts\":1.0,\"session\":\"20260101-000000-abcdef\",\"type\":\"turn_start\"}\n",
+            "{\"seq\":2,\"ts\":1.5,\"session\":\"20260101-000000-abcdef\",\"type\":\"session_end\",\"status\":\"completed\"}\n",
+            "{\"seq\":3,\"torn\":\n"
+        ),
+    )
+    .unwrap();
+    let direct = whim(dir.path(), &["inspect", events_file.to_str().unwrap()]);
+    assert!(
+        direct.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&direct.stdout);
+    assert!(
+        stdout.contains("Session: 20260101-000000-abcdef (completed)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("events              : 2"), "{stdout}");
+    assert!(stdout.contains("turns / tool calls  : 1 / 0"), "{stdout}");
+}
+
+#[test]
+fn config_error_ux() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Malformed JSON in config file.
+    let bad_json = dir.path().join("bad-config.json");
+    std::fs::write(&bad_json, "{not valid json").unwrap();
+    let out = whim_with_config(dir.path(), &bad_json, &[], &["config"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("bad-config.json"), "{err}");
+
+    // Unknown field (such as storing api_key directly in config) is rejected.
+    let unknown_field = dir.path().join("unknown-field.json");
+    std::fs::write(&unknown_field, r#"{"api_key": "sk-secret"}"#).unwrap();
+    let out = whim_with_config(dir.path(), &unknown_field, &[], &["config"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown-field.json"), "{err}");
+    assert!(err.contains("api_key"), "{err}");
+
+    // Invalid permission mode in config file and via flag.
+    let bad_mode = dir.path().join("bad-mode.json");
+    std::fs::write(&bad_mode, r#"{"exec": "always"}"#).unwrap();
+    let out = whim_with_config(dir.path(), &bad_mode, &[], &["config"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("always"), "{err}");
+
+    let bad_flag_mode = whim(dir.path(), &["config", "--exec", "maybe"]);
+    assert_eq!(bad_flag_mode.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_flag_mode.stderr);
+    assert!(err.contains("maybe"), "{err}");
+    assert!(err.contains("whim --help"), "{err}");
+
+    // Unknown provider lists valid options.
+    let bad_provider = whim(dir.path(), &["config", "--provider", "bogus"]);
+    assert_eq!(bad_provider.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_provider.stderr);
+    assert!(err.contains("unknown provider"), "{err}");
+    assert!(err.contains("llamacpp"), "{err}");
+
+    // Custom provider without --base-url.
+    let custom_no_url = whim(dir.path(), &["config", "--provider", "custom"]);
+    assert_eq!(custom_no_url.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&custom_no_url.stderr);
+    assert!(
+        err.contains("provider 'custom' requires --base-url"),
+        "{err}"
+    );
+
+    // Invalid URL scheme.
+    let bad_url = whim(dir.path(), &["config", "--base-url", "ftp://example.com"]);
+    assert_eq!(bad_url.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_url.stderr);
+    assert!(
+        err.contains("base URL must start with http:// or https://"),
+        "{err}"
+    );
+
+    // Missing named API key env var.
+    let missing_key = whim(
+        dir.path(),
+        &["config", "--api-key-env", "WHIM_DEFINITELY_UNSET_KEY"],
+    );
+    assert_eq!(missing_key.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&missing_key.stderr);
+    assert!(
+        err.contains("WHIM_DEFINITELY_UNSET_KEY is not set"),
+        "{err}"
+    );
+
+    // Refusing API key over non-loopback plain HTTP.
+    let absent_cfg = dir.path().join("no-such-config.json");
+    let insecure = whim_with_config(
+        dir.path(),
+        &absent_cfg,
+        &[("WHIM_TEST_SECRET_KEY", "sk-test-1234567890")],
+        &[
+            "config",
+            "--base-url",
+            "http://10.0.0.5:8080/v1",
+            "--api-key-env",
+            "WHIM_TEST_SECRET_KEY",
+        ],
+    );
+    assert_eq!(insecure.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&insecure.stderr);
+    assert!(err.contains("unencrypted HTTP"), "{err}");
+    assert!(err.contains("--allow-insecure-http"), "{err}");
+
+    // Missing value for a flag.
+    let missing_val = whim(dir.path(), &["config", "--provider"]);
+    assert_eq!(missing_val.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&missing_val.stderr);
+    assert!(err.contains("--provider requires a value"), "{err}");
+    assert!(err.contains("whim --help"), "{err}");
+}
