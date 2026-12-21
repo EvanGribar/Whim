@@ -17,16 +17,31 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::fileio;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, open_regular_nofollow};
 
 /// Largest original saved for undo. Matches the edit/write size limit, which
 /// means anything Whim can change can also be restored.
 pub const MAX_ORIGINAL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Largest checkpoint manifest loaded from disk.
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// True when `name` is a single safe filename with no separators or traversal.
+fn is_safe_blob_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    )
+}
 
 /// FNV-1a: a stable content hash (unlike `DefaultHasher`, it does not change
 /// between Rust versions, so hashes survive an upgrade between save and undo).
@@ -41,12 +56,8 @@ fn content_hash(data: &[u8]) -> u64 {
 
 /// Current state of a file: `None` if it does not exist (or is not a regular file).
 fn current_hash(path: &Path) -> Option<u64> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
     let mut data = Vec::new();
-    fs::File::open(path)
+    open_regular_nofollow(path)
         .ok()?
         .take(MAX_ORIGINAL_BYTES + 1)
         .read_to_end(&mut data)
@@ -119,12 +130,25 @@ impl Checkpoints {
             && let Ok(rd) = fs::read_dir(d)
         {
             for e in rd.flatten() {
-                let Ok(raw) = fs::read(e.path().join("manifest.json")) else {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                let Ok(mut file) = open_regular_nofollow(&e.path().join("manifest.json")) else {
+                    continue;
+                };
+                let Ok(raw) = fileio::read_limited(&mut file, MAX_MANIFEST_BYTES) else {
                     continue;
                 };
                 if let Ok(cp) = serde_json::from_slice::<Checkpoint>(&raw)
                     && e.file_name().to_string_lossy() == cp.id.to_string()
                     && !cp.files.is_empty()
+                    && cp
+                        .files
+                        .iter()
+                        .all(|f| f.blob.as_deref().is_none_or(is_safe_blob_name))
                 {
                     cps.done.push(cp);
                 }
@@ -173,7 +197,7 @@ impl Checkpoints {
             return;
         };
         if let Ok(data) = serde_json::to_vec_pretty(cp) {
-            let _ = fileio::atomic_write(ws, &dir.join("manifest.json"), &data);
+            let _ = fileio::atomic_write_private(ws, &dir.join("manifest.json"), &data);
         }
     }
 
@@ -193,7 +217,10 @@ impl Checkpoints {
                 if m.len() > MAX_ORIGINAL_BYTES {
                     return Err(format!("{rel} is too large to checkpoint for undo"));
                 }
-                let data = fs::read(real).map_err(|e| format!("cannot checkpoint {rel}: {e}"))?;
+                let mut file = open_regular_nofollow(real)
+                    .map_err(|e| format!("cannot checkpoint {rel}: {e}"))?;
+                let data = fileio::read_limited(&mut file, MAX_ORIGINAL_BYTES)
+                    .map_err(|e| format!("cannot checkpoint {rel}: {e}"))?;
                 (true, Some(data))
             }
             // Directories and other non-files are refused by the tools themselves.
@@ -212,7 +239,7 @@ impl Checkpoints {
         match (original, cp_dir) {
             (Some(data), Some(dir)) => {
                 let name = format!("{index}-{}.orig", fastrand::u32(..));
-                fileio::atomic_write(ws, &dir.join(&name), &data)
+                fileio::atomic_write_private(ws, &dir.join(&name), &data)
                     .map_err(|e| format!("cannot checkpoint {}: {e}", entry.path))?;
                 entry.blob = Some(name);
             }
@@ -252,7 +279,9 @@ impl Checkpoints {
             .position(|f| f.path == rel && f.written_hash.is_none())
         {
             let f = cp.files.remove(i);
-            if let (Some(name), Some(dir)) = (f.blob, dir) {
+            if let (Some(name), Some(dir)) = (f.blob, dir)
+                && is_safe_blob_name(&name)
+            {
                 let _ = fs::remove_file(dir.join(name));
             }
         }
@@ -303,15 +332,32 @@ impl Checkpoints {
             removed: Vec::new(),
             commands: cp.commands,
         };
+        let mut planned = Vec::with_capacity(cp.files.len());
         // Newest first, so a file written more than once ends at its first original.
+        // Validate and read all blobs before modifying any workspace files.
         for (f, real) in cp.files.iter().zip(&targets).rev() {
             if f.existed {
                 let data = match (&f.original, &f.blob, &dir) {
                     (Some(d), _, _) => d.clone(),
-                    (None, Some(name), Some(dir)) => fs::read(dir.join(name))
-                        .map_err(|e| format!("cannot read saved original of {}: {e}", f.path))?,
+                    (None, Some(name), Some(dir)) => {
+                        if !is_safe_blob_name(name) {
+                            return Err(format!("invalid saved original name for {}", f.path));
+                        }
+                        let mut file = open_regular_nofollow(&dir.join(name)).map_err(|e| {
+                            format!("cannot read saved original of {}: {e}", f.path)
+                        })?;
+                        fileio::read_limited(&mut file, MAX_ORIGINAL_BYTES)
+                            .map_err(|e| format!("cannot read saved original of {}: {e}", f.path))?
+                    }
                     _ => return Err(format!("saved original of {} is missing", f.path)),
                 };
+                planned.push((f, real, Some(data)));
+            } else {
+                planned.push((f, real, None));
+            }
+        }
+        for (f, real, data) in planned {
+            if let Some(data) = data {
                 fileio::atomic_write(ws, real, &data)
                     .map_err(|e| format!("cannot restore {}: {e}", f.path))?;
                 report.restored.push(f.path.clone());
@@ -441,5 +487,187 @@ mod tests {
         cps.begin("again");
         assert!(cps.list().is_empty());
         assert!(!ws.root().join(".whim/cp").exists());
+    }
+
+    #[test]
+    fn safe_blob_name_rejects_traversal_separators_and_nul() {
+        assert!(is_safe_blob_name("0-12345.orig"));
+        assert!(!is_safe_blob_name(""));
+        assert!(!is_safe_blob_name("."));
+        assert!(!is_safe_blob_name(".."));
+        assert!(!is_safe_blob_name("../secret.txt"));
+        assert!(!is_safe_blob_name("..\\secret.txt"));
+        assert!(!is_safe_blob_name("sub/0.orig"));
+        assert!(!is_safe_blob_name("sub\\0.orig"));
+        assert!(!is_safe_blob_name("/etc/passwd"));
+        assert!(!is_safe_blob_name("C:\\Windows\\win.ini"));
+        assert!(!is_safe_blob_name("0\0.orig"));
+    }
+
+    #[test]
+    fn open_rejects_crafted_manifests_with_traversal_or_absolute_blobs() {
+        let (_d, ws, _) = setup(true);
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+        fs::write(ws.root().join("a.txt"), "current").unwrap();
+
+        let store = ws.root().join(".whim/cp");
+        for (id, bad_blob) in [
+            (1u32, "../../../etc/passwd".to_string()),
+            (2u32, secret.to_string_lossy().into_owned()),
+            (3u32, "..\\secret.txt".to_string()),
+        ] {
+            let cp_dir = store.join(id.to_string());
+            fs::create_dir_all(&cp_dir).unwrap();
+            let cp = Checkpoint {
+                id,
+                task: "crafted".into(),
+                files: vec![FileEntry {
+                    path: "a.txt".into(),
+                    existed: true,
+                    blob: Some(bad_blob),
+                    written_hash: None,
+                    original: None,
+                }],
+                commands: 0,
+            };
+            fs::write(
+                cp_dir.join("manifest.json"),
+                serde_json::to_vec(&cp).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let loaded = Checkpoints::open(Some(store));
+        assert!(
+            loaded.list().is_empty(),
+            "crafted manifests with invalid blob names must be dropped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_skips_symlinked_checkpoint_dir_and_manifest() {
+        let (_d, ws, _) = setup(true);
+        let outside = tempfile::tempdir().unwrap();
+        let store = ws.root().join(".whim/cp");
+        fs::create_dir_all(&store).unwrap();
+
+        // Symlinked checkpoint directory
+        let ext_cp = outside.path().join("1");
+        fs::create_dir_all(&ext_cp).unwrap();
+        let cp1 = Checkpoint {
+            id: 1,
+            task: "ext".into(),
+            files: vec![FileEntry {
+                path: "a.txt".into(),
+                existed: true,
+                blob: Some("0.orig".into()),
+                written_hash: None,
+                original: None,
+            }],
+            commands: 0,
+        };
+        fs::write(
+            ext_cp.join("manifest.json"),
+            serde_json::to_vec(&cp1).unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&ext_cp, store.join("1")).unwrap();
+
+        // Real checkpoint directory with symlinked manifest.json
+        let cp2_dir = store.join("2");
+        fs::create_dir_all(&cp2_dir).unwrap();
+        let ext_manifest = outside.path().join("m2.json");
+        let cp2 = Checkpoint { id: 2, ..cp1 };
+        fs::write(&ext_manifest, serde_json::to_vec(&cp2).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&ext_manifest, cp2_dir.join("manifest.json")).unwrap();
+
+        let loaded = Checkpoints::open(Some(store));
+        assert!(loaded.list().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_refuses_symlinked_blob_without_modifying_workspace() {
+        let (_d, ws, mut cps) = setup(true);
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+
+        fs::write(ws.root().join("a.txt"), "v0").unwrap();
+        cps.begin("t");
+        write(&mut cps, &ws, "a.txt", "v1");
+        let blob_name = cps.list()[0].files[0].blob.clone().unwrap();
+        let blob_path = ws.root().join(".whim/cp/1").join(&blob_name);
+        fs::remove_file(&blob_path).unwrap();
+        std::os::unix::fs::symlink(&secret, &blob_path).unwrap();
+
+        let err = cps.undo(&ws, false).unwrap_err();
+        assert!(err.contains("cannot read saved original"), "{err}");
+        assert_eq!(read(&ws, "a.txt").as_deref(), Some("v1"));
+    }
+
+    #[test]
+    fn undo_refuses_oversized_blob_without_modifying_workspace() {
+        let (_d, ws, mut cps) = setup(true);
+        fs::write(ws.root().join("a.txt"), "v0").unwrap();
+        cps.begin("t");
+        write(&mut cps, &ws, "a.txt", "v1");
+        let blob_name = cps.list()[0].files[0].blob.clone().unwrap();
+        let blob_path = ws.root().join(".whim/cp/1").join(&blob_name);
+        let oversized = vec![b'x'; (MAX_ORIGINAL_BYTES + 1) as usize];
+        fs::write(&blob_path, oversized).unwrap();
+
+        let err = cps.undo(&ws, false).unwrap_err();
+        assert!(err.contains("cannot read saved original"), "{err}");
+        assert_eq!(read(&ws, "a.txt").as_deref(), Some("v1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_files_have_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, ws, mut cps) = setup(true);
+        fs::write(ws.root().join("a.txt"), "v0").unwrap();
+        cps.begin("t");
+        write(&mut cps, &ws, "a.txt", "v1");
+
+        let cp_dir = ws.root().join(".whim/cp/1");
+        let manifest_mode = fs::symlink_metadata(cp_dir.join("manifest.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(manifest_mode, 0o600);
+
+        let blob_name = cps.list()[0].files[0].blob.clone().unwrap();
+        let blob_mode = fs::symlink_metadata(cp_dir.join(blob_name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(blob_mode, 0o600);
+    }
+
+    #[test]
+    fn cancel_write_ignores_invalid_blob_names() {
+        let (_d, ws, mut cps) = setup(true);
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+
+        fs::write(ws.root().join("a.txt"), "v0").unwrap();
+        cps.begin("t");
+        let real = ws.resolve("a.txt").unwrap();
+        cps.before_write(&ws, &real).unwrap();
+        // Tamper the in-memory blob name to an absolute outside path.
+        cps.current.as_mut().unwrap().files[0].blob = Some(victim.to_string_lossy().into_owned());
+        cps.cancel_write(&real, &ws);
+        assert!(
+            victim.exists(),
+            "cancel_write must never delete paths outside the checkpoint directory"
+        );
     }
 }
