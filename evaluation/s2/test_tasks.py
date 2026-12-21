@@ -3,7 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tasks import TASKS, materialize
+try:
+    from .tasks import TASKS, materialize
+except ImportError:
+    from tasks import TASKS, materialize
 
 
 class Stage2TaskTests(unittest.TestCase):

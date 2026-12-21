@@ -10,8 +10,7 @@ get llama.tgz https://github.com/ggml-org/llama.cpp/releases/download/b13521/lla
 tar xf llama.tgz
 get loop.tgz https://github.com/soketlabs/loop/releases/download/v0.7.2/loop-x86_64-unknown-linux-gnu.tar.gz cec3c020f139f88403d14770d1ff9b5b1846fb007c249b012118b6f1899c33d4
 tar xf loop.tgz
-curl -fsSL https://nodejs.org/dist/v24.13.0/node-v24.13.0-linux-x64.tar.xz -o node.tar.xz
-sha256sum node.tar.xz
+get node.tar.xz https://nodejs.org/dist/v24.13.0/node-v24.13.0-linux-x64.tar.xz e798599612f4bb71333a3397ab0d095fd62214e115aea45aa858a145fc72d67e
 tar xf node.tar.xz
 export PATH="$PWD/node-v24.13.0-linux-x64/bin:/usr/bin:/bin"
 npm install --ignore-scripts --no-audit --no-fund --save-exact @opencode/cli-linux-x64@2.6.4 @earendil-works/pi-coding-agent@1.10.0

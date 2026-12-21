@@ -12,7 +12,6 @@ import json
 import os
 import random
 import re
-import resource
 import shutil
 import socket
 import subprocess
@@ -23,9 +22,15 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from proxy import RecordingProxy
-from tasks import TASKS, materialize
+try:
+    from .proxy import RecordingProxy
+    from .tasks import TASKS, materialize
+except ImportError:
+    from proxy import RecordingProxy
+    from tasks import TASKS, materialize
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PILOT_DIR = REPO_ROOT / ".pilot"
 HOME = Path.home()
 CACHE = HOME / ".cache" / "whim2"
 LLAMA_BIN = CACHE / "llama-b13521" / "llama-server"
@@ -38,17 +43,17 @@ LOOP_BIN = CACHE / "loop-x86_64-unknown-linux-gnu" / "loop"
 MODELS = {
     "0.6b": {
         "id": "Qwen3-0.6B-Q4_K_M",
-        "path": Path("/mnt/c/Users/evang/Whim/.pilot/0.6.gguf"),
+        "filename": "0.6.gguf",
         "sha256": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
     },
     "1.7b": {
         "id": "Qwen3-1.7B-Q4_K_M",
-        "path": Path("/mnt/c/Users/evang/Whim/.pilot/1.7.gguf"),
+        "filename": "1.7.gguf",
         "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
     },
     "4b": {
         "id": "Qwen3-4B-Instruct-2507-Q4_K_M",
-        "path": CACHE / "models" / "qwen3-4b-instruct-2507.gguf",
+        "filename": "qwen3-4b-instruct-2507.gguf",
         "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
     },
 }
@@ -484,10 +489,82 @@ def _classify_failure(passed: bool, run_status: str, turn_limit_hit: bool, turns
     return "wrong_answer"
 
 
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def resolve_model_path(model_key: str, models_dir: Path | str | None = None) -> Path:
+    if model_key not in MODELS:
+        raise ValueError(f"Unknown model key: {model_key}")
+    filename = MODELS[model_key]["filename"]
+    if models_dir is not None:
+        return Path(models_dir) / filename
+    env_dir = os.environ.get("WHIM_MODELS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / filename
+    candidates = [CACHE / "models" / filename, PILOT_DIR / filename]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+def verify_model_file(
+    model_key: str,
+    path: Path | None = None,
+    models_dir: Path | str | None = None,
+) -> Path:
+    if model_key not in MODELS:
+        raise ValueError(f"Unknown model key: {model_key}")
+    resolved = path if path is not None else resolve_model_path(model_key, models_dir=models_dir)
+    if not resolved.is_file():
+        raise FileNotFoundError(
+            f"Model file for '{model_key}' not found at {resolved} "
+            "(set --models-dir or WHIM_MODELS_DIR, or place weights in ~/.cache/whim2/models or .pilot/)"
+        )
+    expected = MODELS[model_key]["sha256"]
+    actual = _sha256_file(resolved)
+    if actual != expected:
+        raise ValueError(
+            f"SHA-256 mismatch for model '{model_key}' at {resolved}: "
+            f"expected {expected}, got {actual}"
+        )
+    return resolved
+
+
+def shuffle_seed(rep: int, model_key: str) -> int:
+    digest = hashlib.sha256(f"{rep}:{model_key}".encode("utf8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def shuffle_pairs(
+    task_ids: list[str],
+    harnesses: list[str],
+    rep: int,
+    model_key: str,
+) -> list[tuple[str, str]]:
+    pairs = [(t, h) for t in task_ids for h in harnesses]
+    random.Random(shuffle_seed(rep, model_key)).shuffle(pairs)
+    return pairs
+
+
 def run_benchmark(args: argparse.Namespace) -> None:
     model_keys = args.models.split(",")
     harnesses = args.harnesses.split(",")
     task_ids = list(TASKS) if args.tasks == "all" else args.tasks.split(",")
+    models_dir = getattr(args, "models_dir", None)
+
+    resolved_models: dict[str, Path] = {
+        mk: verify_model_file(mk, models_dir=models_dir)
+        for mk in model_keys
+    }
+
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -496,10 +573,11 @@ def run_benchmark(args: argparse.Namespace) -> None:
     with out_path.open("a" if args.resume else "w", encoding="utf8") as out_f:
         for mk in model_keys:
             mspec = MODELS[mk]
+            model_path = resolved_models[mk]
             upstream_port = _free_port()
             llama_env = os.environ.copy()
             llama_env["LD_LIBRARY_PATH"] = f"{LIBGOMP_DIR}:{CACHE / 'llama-b13521'}"
-            cmd = [str(LLAMA_BIN), "-m", str(mspec["path"]), "--alias", mspec["id"], "--host", "127.0.0.1", "--port", str(upstream_port), *LLAMA_FLAGS]
+            cmd = [str(LLAMA_BIN), "-m", str(model_path), "--alias", mspec["id"], "--host", "127.0.0.1", "--port", str(upstream_port), *LLAMA_FLAGS]
             server = subprocess.Popen(cmd, env=llama_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             proxy = RecordingProxy(upstream_port, max_turns=args.max_turns, max_tokens=args.max_tokens, seed=0, cache_prompt=args.cache_prompt)
             proxy.start()
@@ -509,8 +587,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 print(f"[model={mk}] ready, server_rss_kb={server_rss_idle}", flush=True)
 
                 for rep in range(args.repeats):
-                    pairs = [(t, h) for t in task_ids for h in harnesses]
-                    random.Random(rep * 100 + hash(mk) % 97).shuffle(pairs)
+                    pairs = shuffle_pairs(task_ids, harnesses, rep, mk)
                     for task_id, harness in pairs:
                         spec = TASKS[task_id]
                         proxy.state.reset(args.max_turns, args.max_tokens, rep)
@@ -612,6 +689,7 @@ def main() -> None:
     p.add_argument("--max-turns", type=int, default=8)
     p.add_argument("--max-tokens", type=int, default=512)
     p.add_argument("--timeout", type=int, default=120)
+    p.add_argument("--models-dir", type=Path, default=None, help="Directory containing GGUF model files (overrides WHIM_MODELS_DIR, ~/.cache/whim2/models, and .pilot/)")
     p.add_argument("--output", required=True)
     p.add_argument("--cache-prompt", action="store_true")
     p.add_argument("--resume", action="store_true")

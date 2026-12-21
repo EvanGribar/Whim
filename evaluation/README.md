@@ -13,6 +13,11 @@ python -B evaluation/stage0.py run stage0.jsonl
 python -B evaluation/stage0.py replay stage0.jsonl
 ```
 
+Top-level discovery (`unittest discover -s evaluation -v`) runs all Stage 0,
+Stage 1 pilot, and Stage 2 tests (including the 12 Stage 2 task oracles, runner,
+and analyzer tests). Stage 2 tests can also be run directly with
+`python -B -m unittest discover -s evaluation/s2 -v`.
+
 The expected summary has 12 passes across 31 actions, including four denials,
 two missing-file errors and one repeated read. A task can pass with errors
 only when its ordered error list matches. Failures count toward attempts.
