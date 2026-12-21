@@ -1048,3 +1048,153 @@ fn loop_guard_stop_inside_a_batch_still_answers_every_call() {
     // results are returned, without further loop-guard notices.
     assert!(!texts[5].1.contains("[whim:"), "{}", texts[5].1);
 }
+
+const EXPLAINED: &str = "The active environment is `prod`, so env/prod.json overrides the base.\n\n**api.prod.internal:8443**";
+
+/// Round 1 of the head-to-head evaluation: on "return only X" tasks the model gave a
+/// correct explanation around the value instead of the bare value.
+#[test]
+fn bare_answer_request_gets_one_restatement() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "read", json!({"path": "a.txt"}))]),
+        text_response(EXPLAINED),
+        text_response("  api.prod.internal:8443\n"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n2 = notices.clone();
+    a.set_observer(Box::new(move |ev| {
+        if let UiEvent::Notice(n) = ev {
+            n2.lock().unwrap().push(n.to_string());
+        }
+    }));
+    let r = a.run("Which endpoint does the app use in prod? Return only the host:port.");
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.final_answer, "api.prod.internal:8443");
+    assert!(r.answer_reformatted);
+    assert_eq!(r.turns, 3);
+    let reqs = p.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "exactly one extra model call");
+    assert_eq!(
+        reqs[2].1, reqs[1].1,
+        "same tool schemas, so a server prompt cache stays valid"
+    );
+    let last_user = reqs[2].0.last().unwrap();
+    assert_eq!(last_user.role, Role::User);
+    assert_eq!(
+        last_user.content.as_deref(),
+        Some(whim::answer_format::REFORMAT_PROMPT)
+    );
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("restate"))
+    );
+    let events = load_events(r.events_path.as_ref().unwrap()).unwrap();
+    assert!(events.iter().any(|e| {
+        e["type"] == "answer_format_retry"
+            && e["used"] == true
+            && e["original"]
+                .as_str()
+                .unwrap()
+                .contains("active environment")
+    }));
+    // The history ends with the restated answer, ready for a follow-up task.
+    let last = a.messages().last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert_eq!(last.content.as_deref(), Some("api.prod.internal:8443"));
+}
+
+#[test]
+fn restatement_that_calls_tools_keeps_the_original_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        text_response(EXPLAINED),
+        tool_response(vec![call("c1", "read", json!({"path": "a.txt"}))]),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("Return only the endpoint.");
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.final_answer, EXPLAINED);
+    assert!(!r.answer_reformatted);
+    let msgs = a.messages();
+    let last = msgs.last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert_eq!(last.content.as_deref(), Some(EXPLAINED));
+    assert!(
+        !msgs.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c == whim::answer_format::REFORMAT_PROMPT)),
+        "an unused follow-up is removed from the history"
+    );
+    assert_tool_calls_answered(msgs);
+}
+
+#[test]
+fn no_restatement_when_not_needed_or_disabled() {
+    // Bare answer already: one call.
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![text_response("api.prod.internal:8443")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    assert!(!a.run("Return only the endpoint.").answer_reformatted);
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+
+    // Ordinary coding task with a multi-line summary: one call.
+    let p = ScriptedProvider::new(vec![text_response(EXPLAINED)]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    a.run("Make the function return only even numbers.");
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+
+    // Disabled: one call.
+    let p = ScriptedProvider::new(vec![text_response(EXPLAINED)]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            answer_format_retry: false,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+    );
+    assert_eq!(a.run("Return only the endpoint.").final_answer, EXPLAINED);
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+
+    // No turns left: one call.
+    let p = ScriptedProvider::new(vec![text_response(EXPLAINED)]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            max_turns: 1,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+    );
+    a.run("Return only the endpoint.");
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+}
