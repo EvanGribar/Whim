@@ -4,10 +4,12 @@
 //! is untrusted input and must not be able to redirect prompts to another
 //! endpoint or grant itself shell execution.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::mcp::config::{McpServerConfig, McpServerFile, resolve_servers};
 use crate::permissions::Mode;
 use crate::provider::{is_loopback_url, url_origin};
 use crate::secret::Secret;
@@ -81,6 +83,11 @@ pub struct FileConfig {
     pub test_commands: Option<Vec<String>>,
     /// Use a thinking model's reasoning as the answer when it returns no answer text.
     pub reasoning_answer: Option<bool>,
+    /// Default permission for MCP tools: allow | ask | deny (default ask).
+    pub mcp: Option<String>,
+    /// MCP servers by name. `mcpServers` is accepted for pasted configs.
+    #[serde(alias = "mcpServers")]
+    pub mcp_servers: Option<BTreeMap<String, McpServerFile>>,
     /// Load AGENTS.md / CLAUDE.md instruction files into the system prompt (default: true).
     pub instructions: Option<bool>,
     /// Ask once for a bare restatement when a "return only X" task gets an explained answer.
@@ -109,6 +116,11 @@ pub struct Settings {
     pub test_commands: Vec<String>,
     /// Default: on for loopback (local) servers, off otherwise.
     pub reasoning_answer: bool,
+    /// Default permission for MCP tools (servers may override it).
+    pub mcp: Mode,
+    /// True when `--mcp` was given: it then overrides per-server modes.
+    pub mcp_forced: bool,
+    pub mcp_servers: Vec<McpServerConfig>,
     /// Load AGENTS.md / CLAUDE.md instruction files into the system prompt.
     pub instructions: bool,
     /// Default: on.
@@ -136,6 +148,9 @@ impl Default for Settings {
             test_commands: Vec::new(),
             allow_insecure_http: false,
             reasoning_answer: true,
+            mcp: Mode::Ask,
+            mcp_forced: false,
+            mcp_servers: Vec::new(),
             instructions: true,
             answer_format_retry: true,
             config_path: None,
@@ -162,6 +177,9 @@ pub struct Overrides {
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
     pub reasoning_answer: Option<bool>,
+    pub mcp: Option<Mode>,
+    /// Do not start any MCP server.
+    pub no_mcp: bool,
     pub no_instructions: bool,
     pub answer_format_retry: Option<bool>,
 }
@@ -329,6 +347,17 @@ pub fn resolve(
         (None, Some(m)) => m.parse()?,
         _ => s.write,
     };
+    s.mcp_forced = o.mcp.is_some();
+    s.mcp = match (o.mcp, &f.mcp) {
+        (Some(m), _) => m,
+        (None, Some(m)) => m.parse()?,
+        _ => s.mcp,
+    };
+    if !o.no_mcp
+        && let Some(servers) = &f.mcp_servers
+    {
+        s.mcp_servers = resolve_servers(servers, env, s.allow_insecure_http)?;
+    }
     Ok(s)
 }
 

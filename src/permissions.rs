@@ -3,13 +3,16 @@
 //! Capabilities:
 //! - `write`: `write` / `edit` (workspace-contained file changes)
 //! - `exec`:  `exec` (arbitrary shell commands with the user's privileges)
+//! - `mcp`:   tools provided by MCP servers (`mcp__<server>__<tool>`). Their
+//!   effects are whatever the server does, so they default to `ask`; the mode
+//!   can be set per server. Remembered approvals are per tool.
 //!
 //! Modes: `allow` runs without asking, `ask` calls the interactive approver,
 //! `deny` refuses. `ask` without an approver behaves like `deny`. The default
 //! policy allows workspace writes and denies shell execution, because nothing
 //! in Whim isolates a shell command from the rest of the machine.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -19,6 +22,7 @@ use serde_json::Value;
 pub enum Capability {
     Write,
     Exec,
+    Mcp,
 }
 
 impl fmt::Display for Capability {
@@ -26,6 +30,7 @@ impl fmt::Display for Capability {
         f.write_str(match self {
             Capability::Write => "write",
             Capability::Exec => "exec",
+            Capability::Mcp => "mcp",
         })
     }
 }
@@ -75,6 +80,10 @@ pub type Approver = Box<dyn FnMut(Capability, &str, &Value) -> Approval + Send>;
 pub struct PermissionPolicy {
     pub exec: Mode,
     pub write: Mode,
+    /// Mode for MCP tools whose server has no entry in `mcp_servers`.
+    pub mcp: Mode,
+    /// Per-server MCP modes, keyed by configured server name.
+    pub mcp_servers: HashMap<String, Mode>,
     pub approver: Option<Approver>,
     remembered: HashSet<(Capability, String)>,
 }
@@ -90,6 +99,8 @@ impl fmt::Debug for PermissionPolicy {
         f.debug_struct("PermissionPolicy")
             .field("exec", &self.exec)
             .field("write", &self.write)
+            .field("mcp", &self.mcp)
+            .field("mcp_servers", &self.mcp_servers)
             .finish()
     }
 }
@@ -99,13 +110,18 @@ impl PermissionPolicy {
         Self {
             exec,
             write,
+            mcp: Mode::Ask,
+            mcp_servers: HashMap::new(),
             approver: None,
             remembered: HashSet::new(),
         }
     }
 
     pub fn allow_all() -> Self {
-        Self::new(Mode::Allow, Mode::Allow)
+        Self {
+            mcp: Mode::Allow,
+            ..Self::new(Mode::Allow, Mode::Allow)
+        }
     }
 
     pub fn with_approver(mut self, approver: Approver) -> Self {
@@ -113,15 +129,19 @@ impl PermissionPolicy {
         self
     }
 
-    fn mode(&self, cap: Capability) -> Mode {
+    fn mode(&self, cap: Capability, tool: &str) -> Mode {
         match cap {
             Capability::Exec => self.exec,
             Capability::Write => self.write,
+            Capability::Mcp => mcp_server_of(tool)
+                .and_then(|s| self.mcp_servers.get(s).copied())
+                .unwrap_or(self.mcp),
         }
     }
 
-    fn key(cap: Capability, args: &Value) -> (Capability, String) {
+    fn key(cap: Capability, tool: &str, args: &Value) -> (Capability, String) {
         match cap {
+            Capability::Mcp => (cap, tool.to_string()),
             Capability::Exec => (
                 cap,
                 args.get("cmd")
@@ -135,11 +155,11 @@ impl PermissionPolicy {
 
     /// Ok(()) when allowed, Err(reason) otherwise.
     pub fn check(&mut self, cap: Capability, tool: &str, args: &Value) -> Result<(), String> {
-        match self.mode(cap) {
+        match self.mode(cap, tool) {
             Mode::Allow => Ok(()),
             Mode::Deny => Err(format!("{cap} is disabled by policy ({cap}=deny)")),
             Mode::Ask => {
-                let key = Self::key(cap, args);
+                let key = Self::key(cap, tool, args);
                 if self.remembered.contains(&key) {
                     return Ok(());
                 }
@@ -159,6 +179,13 @@ impl PermissionPolicy {
             }
         }
     }
+}
+
+/// The server part of an MCP tool name (`mcp__<server>__<tool>`).
+pub fn mcp_server_of(tool: &str) -> Option<&str> {
+    tool.strip_prefix("mcp__")?
+        .split_once("__")
+        .map(|(server, _)| server)
 }
 
 #[cfg(test)]
@@ -218,5 +245,36 @@ mod tests {
             2,
             "a different command must be asked again"
         );
+    }
+
+    #[test]
+    fn mcp_modes_are_per_server_and_approvals_per_tool() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c2 = calls.clone();
+        let mut p = PermissionPolicy::default().with_approver(Box::new(move |cap, tool, _| {
+            c2.lock().unwrap().push((cap, tool.to_string()));
+            Approval::Always
+        }));
+        p.mcp_servers.insert("docs".into(), Mode::Allow);
+        p.mcp_servers.insert("prod".into(), Mode::Deny);
+        let a = json!({});
+        assert!(p.check(Capability::Mcp, "mcp__docs__search", &a).is_ok());
+        assert!(p.check(Capability::Mcp, "mcp__prod__drop", &a).is_err());
+        // Unlisted server: default `ask`, remembered per tool.
+        assert!(p.check(Capability::Mcp, "mcp__gh__list", &a).is_ok());
+        assert!(
+            p.check(Capability::Mcp, "mcp__gh__list", &json!({"x": 1}))
+                .is_ok()
+        );
+        assert!(p.check(Capability::Mcp, "mcp__gh__delete", &a).is_ok());
+        let seen: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert_eq!(seen, vec!["mcp__gh__list", "mcp__gh__delete"]);
+        assert_eq!(mcp_server_of("mcp__a_b__c__d"), Some("a_b"));
+        assert_eq!(mcp_server_of("read"), None);
     }
 }

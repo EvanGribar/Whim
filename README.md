@@ -45,6 +45,7 @@ whim resume <session-id>              # continue a specific one (no id: the most
 whim undo                             # revert the file changes of the last task (most recent session)
 whim inspect <session-id>             # tokens, cache hits, guard interventions, unfinished tools
 whim tools                            # tool schemas and static prompt size
+whim mcp                              # start configured MCP servers, list their tools
 whim config                           # effective settings
 ```
 
@@ -81,6 +82,21 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
 Some built-in defaults still date from the research phase, which used small local models, and are not a recommendation: with no provider set Whim uses the `llamacpp` preset with model name `local`, `context_budget` is 12,288 tokens and `max_tokens` is 1,024. With a larger model, hosted or local, set `-m`, `--context-budget` and `--max-tokens` (or their config keys) to match it.
 
 API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file and never accepted on the command line. A preset's variable is only used for that preset's exact origin: `--provider openai --base-url https://other.example/v1` does **not** send `OPENAI_API_KEY`, and it is never sent to a local server. Any key is refused over plain `http://` to a non-loopback host unless you pass `--allow-insecure-http`.
+
+### MCP servers
+
+Whim connects to MCP servers over stdio or Streamable HTTP (protocol 2026-07-28 and the earlier `initialize`-based revisions). Configure them in the user config file under `mcp_servers` (or `mcpServers`):
+
+```json
+{
+  "mcp_servers": {
+    "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"]},
+    "github": {"url": "https://api.githubcopilot.com/mcp/", "bearer_token_env": "GITHUB_PAT"}
+  }
+}
+```
+
+Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `load_tools` unless the server is marked `"eager": true`, and need approval by default (`mcp` permission: `ask`, settable per server or with `--mcp`). `whim mcp` starts the configured servers and lists their tools. Details, security notes and what is not supported yet: [docs/MCP.md](docs/MCP.md).
 
 ## What is implemented
 
@@ -173,14 +189,16 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
-- No MCP, plugins or subagents yet.
-- Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands.
+- No plugins or subagents yet. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation); see [docs/MCP.md](docs/MCP.md).
+- Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands or MCP tools.
 
 ## Measurements so far
 
 Only one thing has been measured, on the Linux cloud development container, comparing the release binary with the Python v0.1.0 runtime it replaced: `whim tools` (startup, no model call) took a median of **1.4 ms vs 89 ms** over 20 runs, with peak RSS of about **13 MB vs 22 MB**. This says nothing about agent task completion, token use or end-to-end latency, which have **not** been measured for v0.2.0.
 
 A first end-to-end smoke test on three real coding tasks (a Python bug fix, a multi-file Python feature, a Rust bug fix) is recorded in [evaluation/real-tasks](evaluation/real-tasks/README.md): with Qwen3.5 9B on CPU, Whim completed and verified all three; with Qwen3 4B, one. One run per task, so this is not a success rate.
+
+MCP: with two Node.js MCP servers configured, a `whim run` against a stub model took a median of 512 ms instead of 3 ms, mostly server start-up and shutdown; see [docs/MCP.md](docs/MCP.md#measured-cost). No task results with MCP tools have been measured.
 
 ## Unverified hypotheses
 
