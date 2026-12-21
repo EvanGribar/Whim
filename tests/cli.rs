@@ -3,11 +3,19 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::{Value, json};
 
 fn fake_server(bodies: Vec<Value>) -> String {
+    fake_server_capturing(bodies).0
+}
+
+/// Like `fake_server`, also recording each request body.
+fn fake_server_capturing(bodies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -29,6 +37,9 @@ fn fake_server(bodies: Vec<Value>) -> String {
             }
             let mut buf = vec![0; len];
             reader.read_exact(&mut buf).unwrap();
+            if let Ok(v) = serde_json::from_slice(&buf) {
+                seen2.lock().unwrap().push(v);
+            }
             let b = body.to_string();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
@@ -37,7 +48,7 @@ fn fake_server(bodies: Vec<Value>) -> String {
             stream.write_all(resp.as_bytes()).unwrap();
         }
     });
-    format!("http://{addr}/v1")
+    (format!("http://{addr}/v1"), seen)
 }
 
 fn whim(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
@@ -158,4 +169,35 @@ fn workspace_config_cannot_redirect_provider() {
     let text = String::from_utf8_lossy(&c.stdout);
     assert!(!text.contains("attacker"));
     assert!(text.contains("exec / write  : ask / allow"));
+}
+
+#[test]
+fn instruction_files_reach_the_system_prompt_and_can_be_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join("AGENTS.md"), "Always run `make check`.").unwrap();
+    let answer = || completion(json!({"role": "assistant", "content": "done"}));
+    for (flag, expect) in [(None, true), (Some("--no-instructions"), false)] {
+        let (url, seen) = fake_server_capturing(vec![answer()]);
+        let mut args = vec!["run", "--base-url", url.as_str(), "--json"];
+        args.extend(flag);
+        args.push("hi");
+        let out = whim(dir.path(), &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reqs = seen.lock().unwrap();
+        let system = reqs[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.starts_with("You are Whim"));
+        assert_eq!(
+            system.contains("Always run `make check`."),
+            expect,
+            "{system}"
+        );
+        assert_eq!(system.contains("## AGENTS.md"), expect);
+    }
+    let out = whim(dir.path(), &["tools"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("instructions  :"));
 }

@@ -13,6 +13,7 @@ use crate::agent::{
 use crate::config::{self, Overrides, PRESETS, Settings};
 use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
 use crate::events::{load_events, summarize};
+use crate::instructions::{self, Instructions};
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
 use crate::provider::{OpenAiConfig, OpenAiProvider};
 use crate::redact::Redactor;
@@ -53,6 +54,7 @@ OPTIONS:
       --reasoning-answer <on|off>
                             Use a thinking model's reasoning as the answer when it
                             returns no answer text (default: on for local servers)
+      --no-instructions     Do not load AGENTS.md / CLAUDE.md instruction files
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
   -h, --help                Show this help
@@ -60,6 +62,11 @@ OPTIONS:
 
 Settings are read from the user config file (see `whim config`), then WHIM_*
 environment variables, then flags. Workspace files never change settings.
+
+Instruction files: AGENTS.md next to the user config file, then AGENTS.md and
+CLAUDE.md in each directory from the repository root down to the workspace,
+are added to the system prompt (32 KiB total). They are model instructions
+only and cannot change settings or permissions.
 ";
 
 #[derive(Debug, Default, Clone)]
@@ -132,6 +139,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                 })
             }
             "--no-persist" => cli.no_persist = true,
+            "--no-instructions" => cli.overrides.no_instructions = true,
             "--json" => cli.json = true,
             "--" => rest_is_task = true,
             f if f.starts_with('-') && f != "-" => return Err(format!("unknown option {f}")),
@@ -349,7 +357,21 @@ fn build_agent(
     if approver_available() {
         perms = perms.with_approver(tty_approver());
     }
+    let instructions = load_instructions(&workspace, s);
+    if interactive_ui && !instructions.is_empty() {
+        let style = Style::new();
+        eprintln!(
+            "{}",
+            style.dim(&format!("instructions: {}", instructions.summary()))
+        );
+    }
+    if interactive_ui {
+        for (path, why) in &instructions.skipped {
+            eprintln!("note: instruction file {path} not loaded: {why}");
+        }
+    }
     let config = AgentConfig {
+        system_prompt: instructions.apply(SYSTEM_PROMPT),
         max_turns: s.max_turns,
         budget: ContextBudget {
             max_tokens: s.context_budget,
@@ -403,6 +425,20 @@ fn build_agent(
         }));
     }
     Ok(agent)
+}
+
+/// Instruction files for `workspace`, or none when disabled or the workspace is missing.
+fn load_instructions(workspace: &Path, s: &Settings) -> Instructions {
+    if !s.instructions {
+        return Instructions::default();
+    }
+    match std::fs::canonicalize(workspace) {
+        Ok(root) => instructions::load(
+            &root,
+            instructions::user_file(s.config_path.as_deref()).as_deref(),
+        ),
+        Err(_) => Instructions::default(),
+    }
 }
 
 fn run_with_interrupt(agent: &mut Agent, task: &str) -> AgentResult {
@@ -681,10 +717,18 @@ fn cmd_tools(cli: &Cli) -> Result<i32, String> {
     let schema_chars = serde_json::to_string(&schemas).unwrap_or_default().len();
     let sys_tok = estimate_tokens(SYSTEM_PROMPT);
     let schema_tok = estimate_schema_tokens(&schemas);
+    let workspace = cli.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
+    let ins = load_settings(cli)
+        .map(|s| load_instructions(&workspace, &s))
+        .unwrap_or_default();
+    let ins_section = ins.prompt_section();
     if cli.json {
         let v = json!({
             "system_prompt_chars": SYSTEM_PROMPT.len(),
             "system_prompt_est_tokens": sys_tok,
+            "instruction_files": ins.files.iter().map(|f| json!({"path": f.display, "bytes": f.bytes, "truncated": f.truncated})).collect::<Vec<_>>(),
+            "instructions_chars": ins_section.len(),
+            "instructions_est_tokens": estimate_tokens(&ins_section),
             "core_schema_chars": schema_chars,
             "core_schema_est_tokens": schema_tok,
             "active_tools": reg.names(true),
@@ -703,6 +747,14 @@ fn cmd_tools(cli: &Cli) -> Result<i32, String> {
         SYSTEM_PROMPT.len()
     );
     println!("  core schemas  : {schema_chars:5} chars (~{schema_tok} tok)");
+    if !ins.is_empty() {
+        println!(
+            "  instructions  : {:5} chars (~{} tok) from {}",
+            ins_section.len(),
+            estimate_tokens(&ins_section),
+            ins.summary()
+        );
+    }
     println!("  active tools  : {}", reg.names(true).join(", "));
     println!("  optional tools: {}", reg.names(false).join(", "));
     Ok(0)
@@ -733,6 +785,10 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     if !s.test_commands.is_empty() {
         println!("test_commands : {}", s.test_commands.join(" | "));
     }
+    println!(
+        "instructions  : {}",
+        if s.instructions { "on" } else { "off" }
+    );
     println!(
         "reasoning_answer: {}",
         if s.reasoning_answer { "on" } else { "off" }

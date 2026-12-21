@@ -6,6 +6,7 @@ pub mod config;
 pub mod context;
 pub mod events;
 pub mod fileio;
+pub mod instructions;
 pub mod loop_guard;
 pub mod message;
 pub mod permissions;

@@ -106,6 +106,14 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Resume: tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
 - No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
 
+**Instruction files**
+
+Whim adds project instruction files to the system prompt, the same files other coding agents read:
+- `AGENTS.md` next to the user config file (your own preferences for every project), then
+- `AGENTS.md` and `CLAUDE.md` in each directory from the repository root (the nearest parent with `.git`) down to the workspace. Outside a repository only the workspace root is searched.
+
+Files are added in that order, so the most specific comes last. Duplicates (for example `CLAUDE.md` symlinked to `AGENTS.md`) are loaded once, and the total is capped at 32 KiB with a visible truncation marker. The loaded files are listed when a session starts and in `whim tools`, with their prompt size. They are model instructions only: they cannot change settings or permissions, and a repository file that resolves outside the repository (a symlink to a file elsewhere) is not loaded, so it cannot be sent to the model provider. Turn them off with `--no-instructions` or `"instructions": false`.
+
 **Verification report**
 
 Every task ends with a verification status that is separate from the model's own answer. It records what Whim observed, not what the model claims:
