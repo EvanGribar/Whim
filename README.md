@@ -2,7 +2,7 @@
 
 **A compact coding agent runtime, written in Rust, that runs on your machine and works with the model provider you choose, hosted or local.**
 
-> Status: **v0.2.0, active engineering** (December 2026). Whim works with any OpenAI-compatible chat-completions endpoint, but it is young: expect rough edges, and read [Limitations](#limitations) before giving it shell access. The Stage 1 ([pilot](evaluation/PILOT.md)) and Stage 2 ([report](evaluation/STAGE2.md)) research findings are preserved verbatim, including negative results. Benchmarking is paused while the runtime is built.
+> Status: **v0.2.0, active engineering** (December 2026). Whim works with any OpenAI-compatible chat-completions endpoint, but it is young: expect rough edges, and read [Limitations](#limitations) before giving it shell access. The Stage 1 ([pilot](evaluation/PILOT.md)), Stage 2 ([report](evaluation/STAGE2.md)), and Stage 3 ([Whim vs. OpenCode](evaluation/s3/README.md)) evaluation reports are preserved verbatim, including negative results.
 
 Whim runs on your machine and edits code in one workspace directory. The model can be anywhere: a hosted API such as OpenAI or OpenRouter, a local server such as llama.cpp, Ollama, LM Studio or vLLM, or any other OpenAI-compatible endpoint. Whim treats hosted and local providers as equals and does not steer you toward either; pick whichever model does the job. There is no Whim server, account, or telemetry: your prompts go only to the provider you configure.
 
@@ -187,13 +187,13 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - Automated tests use a scripted provider and in-process HTTP servers. No specific provider, hosted or local, has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
-- Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
+- Raw reasoning text from thinking models is never displayed. Interactive terminals show a self-erasing progress line (phase, estimated token count, and elapsed time) while waiting or thinking; non-interactive stderr, `--json` mode, and `TERM=dumb` omit it.
 - No plugins or subagents yet. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation); see [docs/MCP.md](docs/MCP.md).
 - Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands or MCP tools.
 
 ## Measurements so far
 
-Only one thing has been measured, on the Linux cloud development container, comparing the release binary with the Python v0.1.0 runtime it replaced: `whim tools` (startup, no model call) took a median of **1.4 ms vs 89 ms** over 20 runs, with peak RSS of about **13 MB vs 22 MB**. This says nothing about agent task completion, token use or end-to-end latency, which have **not** been measured for v0.2.0.
+On the Linux cloud development container, comparing the release binary with the Python v0.1.0 runtime it replaced: `whim tools` (startup, no model call) took a median of **1.4 ms vs 89 ms** over 20 runs, with peak RSS of about **13 MB vs 22 MB**. Startup and RSS say nothing about agent task completion. An initial Stage 3 local-model comparison against OpenCode 2.6.4 (15 tasks, Qwen3.5 9B on CPU, single machine) is recorded in [evaluation/s3](evaluation/s3/README.md); hosted models and broader workloads have **not** been measured for v0.2.0.
 
 A first end-to-end smoke test on three real coding tasks (a Python bug fix, a multi-file Python feature, a Rust bug fix) is recorded in [evaluation/real-tasks](evaluation/real-tasks/README.md): with Qwen3.5 9B on CPU, Whim completed and verified all three; with Qwen3 4B, one. One run per task, so this is not a success rate.
 

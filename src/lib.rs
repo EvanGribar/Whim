@@ -1,4 +1,4 @@
-//! Whim: a compact, local-first coding agent runtime.
+//! Whim: a compact coding agent runtime for hosted and local models.
 
 pub mod agent;
 pub mod answer_format;

@@ -60,6 +60,8 @@ fn whim(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
         .env_remove("WHIM_BASE_URL")
         .env_remove("WHIM_MODEL")
         .env_remove("WHIM_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -364,6 +366,8 @@ fn whim_with_config(
         .env_remove("WHIM_BASE_URL")
         .env_remove("WHIM_MODEL")
         .env_remove("WHIM_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
         .stdin(Stdio::null());
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -397,6 +401,11 @@ fn version_and_help_standalone_verification() {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.to_ascii_lowercase().contains("local-first"),
+            "help output should be provider-neutral: {stdout}"
+        );
+        assert!(stdout.contains("hosted and local models"), "{stdout}");
         assert!(stdout.contains("USAGE:"), "{stdout}");
         assert!(stdout.contains("whim continue"), "{stdout}");
         assert!(stdout.contains("whim undo"), "{stdout}");
@@ -627,4 +636,135 @@ fn config_error_ux() {
     let err = String::from_utf8_lossy(&missing_val.stderr);
     assert!(err.contains("--provider requires a value"), "{err}");
     assert!(err.contains("whim --help"), "{err}");
+}
+
+#[test]
+fn hosted_preset_preflight_and_config_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let absent_cfg = dir.path().join("no-such-config.json");
+
+    // Hosted presets without API key fail fast with exit 1 and create no session directory.
+    for (provider, expected_env) in [
+        ("openrouter", "OPENROUTER_API_KEY"),
+        ("openai", "OPENAI_API_KEY"),
+    ] {
+        let out = whim(dir.path(), &["--provider", provider, "run", "hi"]);
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(expected_env), "{err}");
+        assert!(err.contains("WHIM_API_KEY"), "{err}");
+        assert!(err.contains("--api-key-env"), "{err}");
+        assert!(
+            !dir.path().join(".whim/sessions").exists(),
+            "preflight failure must not create .whim/sessions"
+        );
+    }
+
+    // Empty preset API key is treated as missing and creates no session.
+    let empty_key = whim_with_config(
+        dir.path(),
+        &absent_cfg,
+        &[("OPENAI_API_KEY", "")],
+        &["--provider", "openai", "-m", "gpt-4o", "run", "hi"],
+    );
+    assert_eq!(empty_key.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&empty_key.stderr);
+    assert!(err.contains("OPENAI_API_KEY"), "{err}");
+    assert!(!dir.path().join(".whim/sessions").exists());
+
+    // `chat` also fails fast before creating a session.
+    let chat_no_key = whim(dir.path(), &["--provider", "openai", "chat"]);
+    assert_eq!(chat_no_key.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&chat_no_key.stderr).contains("OPENAI_API_KEY"));
+    assert!(!dir.path().join(".whim/sessions").exists());
+
+    // Key set but no explicit model fails fast with exit 1 and creates no session.
+    let no_model = whim_with_config(
+        dir.path(),
+        &absent_cfg,
+        &[("OPENAI_API_KEY", "sk-test-secret-012345")],
+        &["--provider", "openai", "run", "hi"],
+    );
+    assert_eq!(no_model.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&no_model.stderr);
+    assert!(err.contains("-m <model>"), "{err}");
+    assert!(err.contains("WHIM_MODEL"), "{err}");
+    assert!(err.contains("config"), "{err}");
+    assert!(!err.contains("sk-test-secret-012345"));
+    assert!(!dir.path().join(".whim/sessions").exists());
+
+    // `whim config` stays inspectable (exit 0) and prints inline hints.
+    let cfg = whim(dir.path(), &["--provider", "openai", "config"]);
+    assert!(
+        cfg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cfg.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cfg.stdout);
+    assert!(stdout.contains("OPENAI_API_KEY"), "{stdout}");
+    assert!(stdout.contains("WHIM_API_KEY"), "{stdout}");
+    assert!(stdout.contains("-m <model>"), "{stdout}");
+    assert!(stdout.contains("WHIM_MODEL"), "{stdout}");
+
+    // Non-inference commands (`tools`, `undo`) do not require a hosted API key.
+    let tools = whim(dir.path(), &["--provider", "openai", "tools"]);
+    assert!(
+        tools.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&tools.stderr)
+    );
+    let undo = whim(dir.path(), &["--provider", "openai", "undo"]);
+    assert_eq!(undo.status.code(), Some(1));
+    let undo_err = String::from_utf8_lossy(&undo.stderr);
+    assert!(undo_err.contains("no saved sessions"), "{undo_err}");
+    assert!(!undo_err.contains("OPENAI_API_KEY"), "{undo_err}");
+
+    // `resume` and `continue` against an existing session also fail fast before opening it.
+    let sid = "20260101-000000-abcdef";
+    let session_dir = dir.path().join(".whim/sessions").join(sid);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(session_dir.join("transcript.json"), "[]").unwrap();
+    for args in [
+        &["--provider", "openai", "resume", sid][..],
+        &["--provider", "openai", "continue", "follow up"][..],
+    ] {
+        let out = whim(dir.path(), args);
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("OPENAI_API_KEY"), "{err}");
+    }
+}
+
+#[test]
+fn tools_surfaces_malformed_config_errors() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Malformed JSON in WHIM_CONFIG exits 1 with a diagnostic on stderr.
+    let bad_json = dir.path().join("bad-tools-config.json");
+    std::fs::write(&bad_json, "{not valid json").unwrap();
+    let out = whim_with_config(dir.path(), &bad_json, &[], &["tools"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("bad-tools-config.json"), "{err}");
+
+    // Unknown field in WHIM_CONFIG exits 1 with a diagnostic on stderr.
+    let unknown_field = dir.path().join("unknown-tools-field.json");
+    std::fs::write(&unknown_field, r#"{"api_key": "sk-secret"}"#).unwrap();
+    let out = whim_with_config(dir.path(), &unknown_field, &[], &["tools"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown-tools-field.json"), "{err}");
+    assert!(err.contains("api_key"), "{err}");
+
+    // Invalid WHIM_PROVIDER env var exits 1 with a diagnostic on stderr.
+    let absent_cfg = dir.path().join("no-such-config.json");
+    let out = whim_with_config(
+        dir.path(),
+        &absent_cfg,
+        &[("WHIM_PROVIDER", "bogus")],
+        &["tools"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown provider"), "{err}");
 }

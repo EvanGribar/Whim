@@ -3,7 +3,7 @@ name = "whim"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Compact, local-first coding agent runtime"
+description = "Compact coding agent runtime for hosted and local models"
 publish = false
 
 [dependencies]

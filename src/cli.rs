@@ -24,7 +24,7 @@ use crate::tools::{ToolOutput, default_registry};
 use crate::verify::{Verification, VerificationStatus};
 
 const USAGE: &str = "\
-whim - compact, local-first coding agent
+whim - compact coding agent for hosted and local models
 
 USAGE:
   whim [chat] [OPTIONS]            Interactive session (default on a terminal)
@@ -680,6 +680,7 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
         return Err("a task is required: whim run \"describe the change\"".into());
     }
     let s = load_settings(cli)?;
+    s.validate_for_inference()?;
     warn_exec_mode(&s);
     let mut agent = build_agent(cli, &s, resume, !cli.json)?;
     let r = run_with_interrupt(&mut agent, &task);
@@ -721,6 +722,7 @@ fn warn_exec_mode(s: &Settings) {
 
 fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
     let s = load_settings(cli)?;
+    s.validate_for_inference()?;
     let mut agent = build_agent(cli, &s, resume, true)?;
     install_interrupt_handler();
     let style = Style::new();
@@ -1102,9 +1104,8 @@ fn cmd_tools(cli: &Cli) -> Result<i32, String> {
     let sys_tok = estimate_tokens(SYSTEM_PROMPT);
     let schema_tok = estimate_schema_tokens(&schemas);
     let workspace = cli.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
-    let ins = load_settings(cli)
-        .map(|s| load_instructions(&workspace, &s))
-        .unwrap_or_default();
+    let s = load_settings(cli)?;
+    let ins = load_instructions(&workspace, &s);
     let ins_section = ins.prompt_section();
     if cli.json {
         let v = json!({
@@ -1235,11 +1236,20 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     println!("config file   : {path}");
     println!("provider      : {}", s.provider);
     println!("base_url      : {}", s.base_url);
-    println!("model         : {}", s.model);
+    if !s.model_explicit && s.preset_key_env.is_some() {
+        println!(
+            "model         : {} (unset; pass -m <model>, set WHIM_MODEL, or set \"model\" in config)",
+            s.model
+        );
+    } else {
+        println!("model         : {}", s.model);
+    }
     println!(
         "api key       : {}",
-        match (&s.api_key, &s.api_key_env) {
-            (Some(_), Some(env)) => format!("set (from ${env})"),
+        match (&s.api_key, &s.api_key_env, s.preset_key_env) {
+            (Some(_), Some(env), _) => format!("set (from ${env})"),
+            (_, _, Some(expected)) =>
+                format!("none (set {expected}, WHIM_API_KEY, or --api-key-env VAR)"),
             _ => "none".into(),
         }
     );
