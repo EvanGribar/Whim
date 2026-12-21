@@ -620,6 +620,158 @@ pub struct OpenAiProvider {
     active_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// Slice size for blocking transport reads so `Agent::shutdown()` unblocks
+/// deterministically on Windows even when `shutdown(SD_BOTH)` does not wake an
+/// already-blocked Winsock `recv()` while the peer holds the socket open.
+const READ_SLICE: Duration = Duration::from_millis(50);
+
+#[derive(Debug)]
+struct ShutdownFlag(AtomicBool);
+
+impl ureq::unversioned::transport::ShutdownHandle for ShutdownFlag {
+    fn shutdown(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn aborted_error() -> ureq::Error {
+    ureq::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "agent shut down",
+    ))
+}
+
+#[derive(Debug)]
+struct InterruptibleTransport<T> {
+    inner: T,
+    closed: Arc<ShutdownFlag>,
+}
+
+impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
+    for InterruptibleTransport<T>
+{
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        if self.closed.0.load(Ordering::SeqCst) {
+            return Err(aborted_error());
+        }
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        use ureq::unversioned::transport::NextTimeout;
+        use ureq::unversioned::transport::time::Duration as UreqDuration;
+
+        if self.closed.0.load(Ordering::SeqCst) {
+            return Err(aborted_error());
+        }
+        let effective = timeout.for_read();
+        if effective.after.is_zero() {
+            return Err(ureq::Error::Timeout(effective.reason));
+        }
+        let started = Instant::now();
+        let budget = effective.not_zero().map(|d| *d);
+        loop {
+            if self.closed.0.load(Ordering::SeqCst) {
+                return Err(aborted_error());
+            }
+            let slice = match budget {
+                Some(total) => {
+                    let remaining = total.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(ureq::Error::Timeout(effective.reason));
+                    }
+                    remaining.min(READ_SLICE)
+                }
+                None => READ_SLICE,
+            };
+            let slice_timeout = NextTimeout {
+                after: UreqDuration::Exact(slice),
+                reason: effective.reason,
+                per_read: None,
+                per_write: timeout.per_write,
+            };
+            match self.inner.await_input(slice_timeout) {
+                Err(ureq::Error::Timeout(_)) => {
+                    if self.closed.0.load(Ordering::SeqCst) {
+                        return Err(aborted_error());
+                    }
+                    if let Some(total) = budget
+                        && started.elapsed() >= total
+                    {
+                        return Err(ureq::Error::Timeout(effective.reason));
+                    }
+                }
+                other => {
+                    if self.closed.0.load(Ordering::SeqCst) {
+                        return Err(aborted_error());
+                    }
+                    return other;
+                }
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        !self.closed.0.load(Ordering::SeqCst) && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+#[derive(Debug, Default)]
+struct InterruptibleTcpConnector(ureq::unversioned::transport::TcpConnector);
+
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
+    for InterruptibleTcpConnector
+{
+    type Out = InterruptibleTransport<
+        <ureq::unversioned::transport::TcpConnector as ureq::unversioned::transport::Connector<
+            In,
+        >>::Out,
+    >;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let Some(inner) = self.0.connect(details, chained)? else {
+            return Ok(None);
+        };
+        let closed = Arc::new(ShutdownFlag(AtomicBool::new(false)));
+        let weak = Arc::downgrade(&closed)
+            as std::sync::Weak<dyn ureq::unversioned::transport::ShutdownHandle>;
+        (details.register_shutdown)(weak)?;
+        Ok(Some(InterruptibleTransport { inner, closed }))
+    }
+}
+
+/// Build a `ureq::Agent` whose TCP reads slice long timeouts so `Agent::shutdown()`
+/// deterministically unblocks active requests on all platforms (including Windows).
+pub(crate) fn build_interruptible_agent(config: ureq::config::Config) -> ureq::Agent {
+    use ureq::unversioned::resolver::DefaultResolver;
+    use ureq::unversioned::transport::{ConnectProxyConnector, Connector, RustlsConnector};
+
+    let connector =
+        ().chain(ConnectProxyConnector::default())
+            .chain(InterruptibleTcpConnector::default())
+            .chain(RustlsConnector::default());
+    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
 fn build_agent(cfg: &OpenAiConfig) -> ureq::Agent {
     let loopback = is_loopback_url(&cfg.base_url);
     let mut builder = ureq::Agent::config_builder()
@@ -634,7 +786,7 @@ fn build_agent(cfg: &OpenAiConfig) -> ureq::Agent {
         // Local inference must not be routed through an environment proxy.
         builder = builder.proxy(None);
     }
-    builder.build().into()
+    build_interruptible_agent(builder.build())
 }
 
 pub(crate) fn install_crypto_provider() {
@@ -947,26 +1099,6 @@ pub fn mark_repetition(mut r: ModelResponse) -> ModelResponse {
 /// uninterruptible DNS resolution or a TCP SYN connect.
 const CANCEL_JOIN_GRACE: Duration = Duration::from_millis(500);
 
-/// Cancel any pending synchronous I/O (such as a blocking Winsock `recv`) on
-/// `worker`. On Windows, `TcpStream::shutdown(Shutdown::Both)` sends a TCP FIN
-/// to the peer and rejects subsequent reads, but does not wake a thread already
-/// blocked inside `recv()` when the peer has not closed its end yet.
-#[cfg(windows)]
-fn cancel_worker_io<T>(worker: &std::thread::JoinHandle<T>) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::IO::CancelSynchronousIo;
-    // SAFETY: `worker` owns a valid OS thread handle until it is joined or
-    // dropped, created by `std::thread::Builder::spawn` with `THREAD_ALL_ACCESS`
-    // (which includes `THREAD_TERMINATE`, required by `CancelSynchronousIo`).
-    unsafe {
-        let _ = CancelSynchronousIo(worker.as_raw_handle() as HANDLE);
-    }
-}
-
-#[cfg(not(windows))]
-fn cancel_worker_io<T>(_worker: &std::thread::JoinHandle<T>) {}
-
 #[cfg(test)]
 struct WorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -1020,7 +1152,6 @@ impl Provider for OpenAiProvider {
                 stop.store(true, Ordering::SeqCst);
                 let old_agent = std::mem::replace(&mut self.agent, build_agent(&self.cfg));
                 old_agent.shutdown();
-                cancel_worker_io(&worker);
                 let deadline = Instant::now() + CANCEL_JOIN_GRACE;
                 let mut worker_finished = false;
                 loop {
@@ -1028,18 +1159,13 @@ impl Provider for OpenAiProvider {
                     if remaining.is_zero() {
                         break;
                     }
-                    let wait = remaining.min(Duration::from_millis(25));
-                    match rx.recv_timeout(wait) {
+                    match rx.recv_timeout(remaining) {
                         Ok(WorkerMsg::Done(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             worker_finished = true;
                             break;
                         }
                         Ok(WorkerMsg::Text(_) | WorkerMsg::Progress(_)) => {}
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            // Re-issue in case the worker entered a blocking read
-                            // right after the first cancellation attempt.
-                            cancel_worker_io(&worker);
-                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
                     }
                 }
                 drop(rx);
@@ -1560,5 +1686,107 @@ mod tests {
         assert_eq!(follow_up.content, "recovered");
         assert_eq!(p.active_workers.load(Ordering::SeqCst), 0);
         server.join().unwrap();
+    }
+
+    #[derive(Debug)]
+    struct SilentTimeoutTransport {
+        buffers: ureq::unversioned::transport::LazyBuffers,
+    }
+
+    impl ureq::unversioned::transport::Transport for SilentTimeoutTransport {
+        fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(
+            &mut self,
+            _amount: usize,
+            _timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(
+            &mut self,
+            timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> Result<bool, ureq::Error> {
+            let effective = timeout.for_read();
+            if let Some(d) = effective.not_zero() {
+                std::thread::sleep(*d);
+            }
+            Err(ureq::Error::Timeout(effective.reason))
+        }
+
+        fn is_open(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn interruptible_transport_unblocks_on_shutdown_flag_when_socket_ignores_shutdown() {
+        use ureq::unversioned::transport::time::Duration as UreqDuration;
+        use ureq::unversioned::transport::{LazyBuffers, NextTimeout, ShutdownHandle, Transport};
+
+        let closed = Arc::new(ShutdownFlag(AtomicBool::new(false)));
+        let mut transport = InterruptibleTransport {
+            inner: SilentTimeoutTransport {
+                buffers: LazyBuffers::new(64, 64),
+            },
+            closed: closed.clone(),
+        };
+        let started = Instant::now();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            closed.shutdown();
+        });
+        let timeout = NextTimeout {
+            after: UreqDuration::NotHappening,
+            reason: ureq::Timeout::Global,
+            per_read: Some(UreqDuration::from_secs(600)),
+            per_write: None,
+        };
+        let err = transport.await_input(timeout).unwrap_err();
+        trigger.join().unwrap();
+        assert!(
+            matches!(&err, ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionAborted),
+            "expected ConnectionAborted, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "shutdown unblock took {:?}",
+            started.elapsed()
+        );
+        assert!(!transport.is_open());
+    }
+
+    #[test]
+    fn interruptible_transport_preserves_caller_read_timeout() {
+        use ureq::unversioned::transport::time::Duration as UreqDuration;
+        use ureq::unversioned::transport::{LazyBuffers, NextTimeout, Transport};
+
+        let closed = Arc::new(ShutdownFlag(AtomicBool::new(false)));
+        let mut transport = InterruptibleTransport {
+            inner: SilentTimeoutTransport {
+                buffers: LazyBuffers::new(64, 64),
+            },
+            closed,
+        };
+        let started = Instant::now();
+        let timeout = NextTimeout {
+            after: UreqDuration::NotHappening,
+            reason: ureq::Timeout::Global,
+            per_read: Some(UreqDuration::from_millis(120)),
+            per_write: None,
+        };
+        let err = transport.await_input(timeout).unwrap_err();
+        assert!(
+            matches!(err, ureq::Error::Timeout(ureq::Timeout::PerRead)),
+            "expected Timeout(PerRead), got {err:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "timed out too early: {:?}",
+            started.elapsed()
+        );
     }
 }

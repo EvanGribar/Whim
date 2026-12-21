@@ -58,7 +58,7 @@ fn build_agent(url: &str, read_timeout: Duration) -> ureq::Agent {
     if is_loopback_url(url) {
         builder = builder.proxy(None);
     }
-    builder.build().into()
+    crate::provider::build_interruptible_agent(builder.build())
 }
 
 pub struct HttpTransport {
