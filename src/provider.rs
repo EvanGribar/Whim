@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::message::{Message, ToolCall};
+use crate::repetition::{Loop, RepetitionDetector, find_loop};
 use crate::secret::Secret;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -244,6 +245,9 @@ pub struct StreamAssembler {
     usage: Usage,
     pub max_bytes: usize,
     bytes: usize,
+    repeat_content: RepetitionDetector,
+    repeat_reasoning: RepetitionDetector,
+    repeat_args: RepetitionDetector,
 }
 
 impl StreamAssembler {
@@ -292,6 +296,7 @@ impl StreamAssembler {
         self.bytes += text.len();
         let reasoning = reasoning_text(delta);
         self.bytes += reasoning.len();
+        self.repeat_reasoning.push(&reasoning);
         self.reasoning.push_str(&reasoning);
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for (pos, tc) in calls.iter().enumerate() {
@@ -330,6 +335,7 @@ impl StreamAssembler {
                     }
                     let args = arguments_text(func.get("arguments"));
                     self.bytes += args.len();
+                    self.repeat_args.push(&args);
                     entry.2.push_str(&args);
                 }
             }
@@ -343,9 +349,18 @@ impl StreamAssembler {
         if text.is_empty() {
             Ok(None)
         } else {
+            self.repeat_content.push(&text);
             self.content.push_str(&text);
             Ok(Some(text))
         }
+    }
+
+    /// A degenerate loop seen so far in the content, reasoning or tool-call arguments.
+    pub fn repetition(&self) -> Option<Loop> {
+        self.repeat_content
+            .hit()
+            .or(self.repeat_reasoning.hit())
+            .or(self.repeat_args.hit())
     }
 
     pub fn finish(self) -> ModelResponse {
@@ -592,7 +607,7 @@ fn http_exchange(
         }
         let v: Value = serde_json::from_slice(&raw)
             .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
-        return parse_completion(&v);
+        return parse_completion(&v).map(mark_repetition);
     }
 
     let mut asm = StreamAssembler::new(cfg.max_response_bytes as usize);
@@ -628,7 +643,7 @@ fn http_exchange(
                     .map_err(|e| ProviderError::Connection(e.to_string()))?;
                 let v: Value = serde_json::from_str(&rest)
                     .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
-                return parse_completion(&v);
+                return parse_completion(&v).map(mark_repetition);
             }
             continue; // event:, id:, retry: fields
         };
@@ -644,11 +659,35 @@ fn http_exchange(
         {
             return Err(ProviderError::Interrupted);
         }
+        if asm.repetition().is_some() {
+            // Closing the connection makes llama.cpp-style servers stop generating.
+            let mut r = asm.finish();
+            r.finish_reason = FINISH_REPETITION.into();
+            return Ok(r);
+        }
     }
     if !saw_data {
         return Err(ProviderError::Malformed("empty stream".into()));
     }
     Ok(asm.finish())
+}
+
+/// `finish_reason` Whim sets when it stopped a response that was looping.
+pub const FINISH_REPETITION: &str = "repetition";
+
+/// Flag a complete (non-streamed) response whose content or tool arguments end
+/// in a degenerate loop. The tokens are already spent, but the loop output must
+/// not be used as an answer or executed.
+pub fn mark_repetition(mut r: ModelResponse) -> ModelResponse {
+    let looped = find_loop(r.content.as_bytes()).is_some()
+        || find_loop(r.reasoning.as_bytes()).is_some()
+        || r.tool_calls
+            .iter()
+            .any(|c| find_loop(c.raw_arguments.as_bytes()).is_some());
+    if looped {
+        r.finish_reason = FINISH_REPETITION.into();
+    }
+    r
 }
 
 impl Provider for OpenAiProvider {

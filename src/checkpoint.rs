@@ -1,0 +1,445 @@
+//! Per-task checkpoints of files changed by Whim's own `edit` and `write` tools,
+//! so a task's file changes can be undone.
+//!
+//! Before the first `edit`/`write` of a path in a task, the file's original
+//! bytes (or the fact that it did not exist) are saved. After each successful
+//! write, a hash of what Whim wrote is recorded. Undo restores the originals of
+//! the most recent task that changed files, newest first, but refuses (unless
+//! forced) when a file has changed since Whim last wrote it, so edits made by
+//! the user or by a shell command are never silently overwritten.
+//!
+//! Shell commands are not tracked: files they change are not restored. Undo
+//! reports how many commands ran during the task so this is visible.
+//!
+//! With a session directory, checkpoints live in `checkpoints/<n>/`
+//! (`manifest.json` plus one file per saved original) and survive resume;
+//! without one they are kept in memory.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::fileio;
+use crate::workspace::Workspace;
+
+/// Largest original saved for undo. Matches the edit/write size limit, which
+/// means anything Whim can change can also be restored.
+pub const MAX_ORIGINAL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// FNV-1a: a stable content hash (unlike `DefaultHasher`, it does not change
+/// between Rust versions, so hashes survive an upgrade between save and undo).
+fn content_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Current state of a file: `None` if it does not exist (or is not a regular file).
+fn current_hash(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_ORIGINAL_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    Some(content_hash(&data))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEntry {
+    /// Workspace-relative path (forward slashes).
+    pub path: String,
+    /// Whether the file existed before the task first changed it.
+    pub existed: bool,
+    /// Name of the saved original inside the checkpoint directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    /// Hash of the content Whim last wrote.
+    pub written_hash: Option<u64>,
+    #[serde(skip)]
+    original: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub id: u32,
+    /// First line of the task that made the changes.
+    pub task: String,
+    pub files: Vec<FileEntry>,
+    /// Shell commands that ran during the task (their changes are not tracked).
+    pub commands: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoReport {
+    pub task: String,
+    pub restored: Vec<String>,
+    pub removed: Vec<String>,
+    pub commands: u32,
+}
+
+impl UndoReport {
+    /// A note for the model so it does not assume the undone changes still exist.
+    pub fn model_note(&self) -> String {
+        let mut files: Vec<&str> = self.restored.iter().map(String::as_str).collect();
+        files.extend(self.removed.iter().map(String::as_str));
+        format!(
+            "[whim] The user undid the file changes from the earlier task \"{}\". These files are back to their state before that task: {}. Re-read files before relying on earlier edits.",
+            self.task,
+            files.join(", ")
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Checkpoints {
+    dir: Option<PathBuf>,
+    done: Vec<Checkpoint>,
+    current: Option<Checkpoint>,
+    next_id: u32,
+}
+
+impl Checkpoints {
+    /// Checkpoints stored under `dir` (created on first use), loading any saved ones.
+    pub fn open(dir: Option<PathBuf>) -> Self {
+        let mut cps = Self {
+            dir,
+            ..Self::default()
+        };
+        if let Some(d) = &cps.dir
+            && let Ok(rd) = fs::read_dir(d)
+        {
+            for e in rd.flatten() {
+                let Ok(raw) = fs::read(e.path().join("manifest.json")) else {
+                    continue;
+                };
+                if let Ok(cp) = serde_json::from_slice::<Checkpoint>(&raw)
+                    && e.file_name().to_string_lossy() == cp.id.to_string()
+                    && !cp.files.is_empty()
+                {
+                    cps.done.push(cp);
+                }
+            }
+        }
+        cps.done.sort_by_key(|c| c.id);
+        cps.next_id = cps.done.last().map_or(1, |c| c.id + 1);
+        cps
+    }
+
+    /// Checkpoints that can be undone, oldest first.
+    pub fn list(&self) -> Vec<&Checkpoint> {
+        self.done
+            .iter()
+            .chain(self.current.iter().filter(|c| !c.files.is_empty()))
+            .collect()
+    }
+
+    /// Start recording a new task. The previous task's checkpoint is kept if it changed files.
+    pub fn begin(&mut self, task: &str) {
+        self.finish();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.current = Some(Checkpoint {
+            id,
+            task: crate::text::clip(task.lines().next().unwrap_or("").trim(), 80),
+            files: Vec::new(),
+            commands: 0,
+        });
+    }
+
+    fn finish(&mut self) {
+        if let Some(cp) = self.current.take()
+            && !cp.files.is_empty()
+        {
+            self.done.push(cp);
+        }
+    }
+
+    fn cp_dir(&self, id: u32) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join(id.to_string()))
+    }
+
+    fn save_manifest(&self, ws: &Workspace, cp: &Checkpoint) {
+        let Some(dir) = self.cp_dir(cp.id) else {
+            return;
+        };
+        if let Ok(data) = serde_json::to_vec_pretty(cp) {
+            let _ = fileio::atomic_write(ws, &dir.join("manifest.json"), &data);
+        }
+    }
+
+    /// Save `real`'s original content before Whim's first change to it in this task.
+    /// Returns an error message when the original cannot be saved; the caller
+    /// should then not make the change.
+    pub fn before_write(&mut self, ws: &Workspace, real: &Path) -> Result<(), String> {
+        let rel = ws.rel(real);
+        let Some(cp) = self.current.as_ref() else {
+            return Ok(());
+        };
+        if cp.files.iter().any(|f| f.path == rel) {
+            return Ok(());
+        }
+        let (existed, original) = match fs::symlink_metadata(real) {
+            Ok(m) if m.is_file() => {
+                if m.len() > MAX_ORIGINAL_BYTES {
+                    return Err(format!("{rel} is too large to checkpoint for undo"));
+                }
+                let data = fs::read(real).map_err(|e| format!("cannot checkpoint {rel}: {e}"))?;
+                (true, Some(data))
+            }
+            // Directories and other non-files are refused by the tools themselves.
+            Ok(_) => return Ok(()),
+            Err(_) => (false, None),
+        };
+        let index = cp.files.len();
+        let cp_dir = self.cp_dir(cp.id);
+        let mut entry = FileEntry {
+            path: rel,
+            existed,
+            blob: None,
+            written_hash: None,
+            original: None,
+        };
+        match (original, cp_dir) {
+            (Some(data), Some(dir)) => {
+                let name = format!("{index}-{}.orig", fastrand::u32(..));
+                fileio::atomic_write(ws, &dir.join(&name), &data)
+                    .map_err(|e| format!("cannot checkpoint {}: {e}", entry.path))?;
+                entry.blob = Some(name);
+            }
+            (Some(data), None) => entry.original = Some(data),
+            (None, _) => {}
+        }
+        let cp = self.current.as_mut().expect("checked above");
+        cp.files.push(entry);
+        Ok(())
+    }
+
+    /// Record what Whim wrote to `real` (call after a successful write).
+    pub fn after_write(&mut self, ws: &Workspace, real: &Path) {
+        let rel = ws.rel(real);
+        let hash = current_hash(real);
+        let Some(cp) = self.current.as_mut() else {
+            return;
+        };
+        if let Some(f) = cp.files.iter_mut().find(|f| f.path == rel) {
+            f.written_hash = hash;
+        }
+        let cp = cp.clone();
+        self.save_manifest(ws, &cp);
+    }
+
+    /// Forget an original saved by `before_write` when the change did not
+    /// happen (refused, denied, or failed) and Whim has not written the file yet.
+    pub fn cancel_write(&mut self, real: &Path, ws: &Workspace) {
+        let rel = ws.rel(real);
+        let dir = self.current.as_ref().and_then(|cp| self.cp_dir(cp.id));
+        let Some(cp) = self.current.as_mut() else {
+            return;
+        };
+        if let Some(i) = cp
+            .files
+            .iter()
+            .position(|f| f.path == rel && f.written_hash.is_none())
+        {
+            let f = cp.files.remove(i);
+            if let (Some(name), Some(dir)) = (f.blob, dir) {
+                let _ = fs::remove_file(dir.join(name));
+            }
+        }
+    }
+
+    /// Count a shell command that ran during the current task.
+    pub fn note_command(&mut self, ws: &Workspace) {
+        if let Some(cp) = self.current.as_mut() {
+            cp.commands += 1;
+            if !cp.files.is_empty() {
+                let cp = cp.clone();
+                self.save_manifest(ws, &cp);
+            }
+        }
+    }
+
+    /// Restore the files of the most recent task that changed files.
+    ///
+    /// Without `force`, nothing is changed if any file differs from what Whim
+    /// last wrote to it; the error lists those files.
+    pub fn undo(&mut self, ws: &Workspace, force: bool) -> Result<UndoReport, String> {
+        self.finish();
+        let Some(cp) = self.done.last() else {
+            return Err("nothing to undo: no file changes from Whim's edit/write tools are recorded in this session".into());
+        };
+        let mut targets = Vec::new();
+        let mut conflicts = Vec::new();
+        for f in &cp.files {
+            let real = ws
+                .resolve(&f.path)
+                .map_err(|e| format!("cannot undo {}: {e}", f.path))?;
+            let now = current_hash(&real);
+            if now != f.written_hash && !(now.is_none() && !f.existed) {
+                conflicts.push(f.path.clone());
+            }
+            targets.push(real);
+        }
+        if !conflicts.is_empty() && !force {
+            return Err(format!(
+                "not undone: changed since Whim edited them: {}. Use /undo --force to restore them anyway.",
+                conflicts.join(", ")
+            ));
+        }
+        let dir = self.cp_dir(cp.id);
+        let mut report = UndoReport {
+            task: cp.task.clone(),
+            restored: Vec::new(),
+            removed: Vec::new(),
+            commands: cp.commands,
+        };
+        // Newest first, so a file written more than once ends at its first original.
+        for (f, real) in cp.files.iter().zip(&targets).rev() {
+            if f.existed {
+                let data = match (&f.original, &f.blob, &dir) {
+                    (Some(d), _, _) => d.clone(),
+                    (None, Some(name), Some(dir)) => fs::read(dir.join(name))
+                        .map_err(|e| format!("cannot read saved original of {}: {e}", f.path))?,
+                    _ => return Err(format!("saved original of {} is missing", f.path)),
+                };
+                fileio::atomic_write(ws, real, &data)
+                    .map_err(|e| format!("cannot restore {}: {e}", f.path))?;
+                report.restored.push(f.path.clone());
+            } else if fs::symlink_metadata(real).is_ok_and(|m| m.is_file()) {
+                fs::remove_file(real).map_err(|e| format!("cannot remove {}: {e}", f.path))?;
+                report.removed.push(f.path.clone());
+            }
+        }
+        if let Some(d) = dir {
+            let _ = fs::remove_dir_all(d);
+        }
+        self.done.pop();
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(persist: bool) -> (tempfile::TempDir, Workspace, Checkpoints) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let store = persist.then(|| ws.root().join(".whim/cp"));
+        (dir, ws, Checkpoints::open(store))
+    }
+
+    fn write(cps: &mut Checkpoints, ws: &Workspace, rel: &str, data: &str) {
+        let real = ws.resolve(rel).unwrap();
+        cps.before_write(ws, &real).unwrap();
+        fileio::atomic_write(ws, &real, data.as_bytes()).unwrap();
+        cps.after_write(ws, &real);
+    }
+
+    fn read(ws: &Workspace, rel: &str) -> Option<String> {
+        fs::read_to_string(ws.root().join(rel)).ok()
+    }
+
+    #[test]
+    fn undo_restores_edits_and_removes_created_files_task_by_task() {
+        for persist in [false, true] {
+            let (_d, ws, mut cps) = setup(persist);
+            fs::write(ws.root().join("a.txt"), "v0").unwrap();
+            cps.begin("task one");
+            write(&mut cps, &ws, "a.txt", "v1");
+            cps.begin("task two");
+            write(&mut cps, &ws, "a.txt", "v2");
+            write(&mut cps, &ws, "a.txt", "v3");
+            write(&mut cps, &ws, "new/b.txt", "new");
+            cps.note_command(&ws);
+            assert_eq!(cps.list().len(), 2);
+
+            let r = cps.undo(&ws, false).unwrap();
+            assert_eq!(r.task, "task two");
+            assert_eq!(r.restored, ["a.txt"]);
+            assert_eq!(r.removed, ["new/b.txt"]);
+            assert_eq!(r.commands, 1);
+            assert!(r.model_note().contains("a.txt, new/b.txt"));
+            assert_eq!(read(&ws, "a.txt").as_deref(), Some("v1"));
+            assert_eq!(read(&ws, "new/b.txt"), None);
+
+            cps.undo(&ws, false).unwrap();
+            assert_eq!(read(&ws, "a.txt").as_deref(), Some("v0"));
+            assert!(
+                cps.undo(&ws, false)
+                    .unwrap_err()
+                    .contains("nothing to undo")
+            );
+        }
+    }
+
+    #[test]
+    fn changes_after_whim_wrote_block_undo_unless_forced() {
+        let (_d, ws, mut cps) = setup(true);
+        fs::write(ws.root().join("a.txt"), "v0").unwrap();
+        cps.begin("t");
+        write(&mut cps, &ws, "a.txt", "v1");
+        fs::write(ws.root().join("a.txt"), "user edit").unwrap();
+        let err = cps.undo(&ws, false).unwrap_err();
+        assert!(err.contains("a.txt") && err.contains("--force"), "{err}");
+        assert_eq!(read(&ws, "a.txt").as_deref(), Some("user edit"));
+        cps.undo(&ws, true).unwrap();
+        assert_eq!(read(&ws, "a.txt").as_deref(), Some("v0"));
+    }
+
+    #[test]
+    fn checkpoints_survive_reopening_the_store() {
+        let (_d, ws, mut cps) = setup(true);
+        fs::write(ws.root().join("a.txt"), "v0").unwrap();
+        cps.begin("persisted task");
+        write(&mut cps, &ws, "a.txt", "v1");
+        cps.begin("read-only task");
+        drop(cps);
+        let mut again = Checkpoints::open(Some(ws.root().join(".whim/cp")));
+        assert_eq!(again.list().len(), 1);
+        again.begin("next");
+        assert_eq!(again.list()[0].task, "persisted task");
+        let r = again.undo(&ws, false).unwrap();
+        assert_eq!(r.restored, ["a.txt"]);
+        assert_eq!(read(&ws, "a.txt").as_deref(), Some("v0"));
+        assert!(!ws.root().join(".whim/cp/1").exists());
+    }
+
+    #[test]
+    fn refused_writes_leave_nothing_to_undo() {
+        let (_d, ws, mut cps) = setup(true);
+        fs::write(ws.root().join("a.txt"), "v0").unwrap();
+        cps.begin("t");
+        let real = ws.resolve("a.txt").unwrap();
+        cps.before_write(&ws, &real).unwrap();
+        cps.cancel_write(&real, &ws);
+        assert!(cps.list().is_empty());
+        write(&mut cps, &ws, "a.txt", "v1");
+        // A later refused write to an already-changed file keeps its checkpoint.
+        cps.before_write(&ws, &real).unwrap();
+        cps.cancel_write(&real, &ws);
+        assert_eq!(cps.list()[0].files.len(), 1);
+        cps.undo(&ws, false).unwrap();
+        assert_eq!(read(&ws, "a.txt").as_deref(), Some("v0"));
+    }
+
+    #[test]
+    fn tasks_without_file_changes_leave_no_checkpoint() {
+        let (_d, ws, mut cps) = setup(true);
+        cps.begin("just looking");
+        cps.note_command(&ws);
+        cps.begin("again");
+        assert!(cps.list().is_empty());
+        assert!(!ws.root().join(".whim/cp").exists());
+    }
+}

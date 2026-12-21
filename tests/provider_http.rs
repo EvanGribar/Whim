@@ -321,3 +321,50 @@ fn non_streaming_reasoning_field_variants() {
         assert_eq!(r.reasoning, "thought", "{field}");
     }
 }
+
+#[test]
+fn looping_stream_is_cut_short_and_flagged() {
+    let line = "Wait, let me re-check the test file one more time.\n";
+    let mut sse = String::from(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Plan: read the file.\\n\"}}]}\n\n",
+    );
+    for _ in 0..400 {
+        let chunk = json!({"choices": [{"delta": {"content": line}}]});
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", &sse)]);
+    let mut p = provider(&base, true, None);
+    let (r, shown) = ask(&mut p);
+    let r = r.unwrap();
+    assert_eq!(r.finish_reason, whim::provider::FINISH_REPETITION);
+    // Stopped long before the 400 copies (about 20 KB) were consumed.
+    assert!(r.content.len() < 3_000, "{}", r.content.len());
+    assert_eq!(shown, r.content);
+    assert!(r.content.starts_with("Plan: read the file.\n"));
+}
+
+#[test]
+fn looping_non_streamed_response_is_flagged() {
+    let content = format!("Answer:\n{}", "same line again\n".repeat(200));
+    let body = json!({"choices": [{"message": {"content": content}, "finish_reason": "length"}]});
+    let (base, _) = serve(vec![http("200 OK", "application/json", &body.to_string())]);
+    let mut p = provider(&base, false, None);
+    let r = ask(&mut p).0.unwrap();
+    assert_eq!(r.finish_reason, whim::provider::FINISH_REPETITION);
+}
+
+#[test]
+fn looping_reasoning_stream_is_cut_short() {
+    let mut sse = String::new();
+    for _ in 0..400 {
+        let chunk = json!({"choices": [{"delta": {"reasoning_content": "Hmm, but maybe the bug is elsewhere. "}}]});
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", &sse)]);
+    let mut p = provider(&base, true, None);
+    let r = ask(&mut p).0.unwrap();
+    assert_eq!(r.finish_reason, whim::provider::FINISH_REPETITION);
+    assert!(r.reasoning.len() < 3_000, "{}", r.reasoning.len());
+}

@@ -1198,3 +1198,89 @@ fn no_restatement_when_not_needed_or_disabled() {
     a.run("Return only the endpoint.");
     assert_eq!(p.requests.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn undo_covers_only_writes_that_happened_in_memory_sessions_too() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "v0\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call(
+            "c1",
+            "write",
+            json!({"path": "a.txt", "content": "denied\n"}),
+        )]),
+        text_response("could not write"),
+        tool_response(vec![call(
+            "c2",
+            "edit",
+            json!({"path": "a.txt", "old": "v0", "new": "v1"}),
+        )]),
+        text_response("edited"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::new(Mode::Deny, Mode::Deny),
+    );
+    a.run("try to write");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v0\n"
+    );
+    assert!(a.checkpoints().is_empty());
+    assert!(a.undo(false).is_err());
+
+    a.permissions.write = Mode::Allow;
+    a.run("edit it");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v1\n"
+    );
+    assert_eq!(a.checkpoints().len(), 1);
+    let r = a.undo(false).unwrap();
+    assert_eq!(r.task, "edit it");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v0\n"
+    );
+}
+
+#[test]
+fn repetition_stops_the_run_without_executing_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let looping = format!(
+        "I will fix it.\n{}",
+        "Let me think again about the bug.\n".repeat(80)
+    );
+    let mut resp = tool_response(vec![call(
+        "w1",
+        "write",
+        json!({"path": "x.txt", "content": "y"}),
+    )]);
+    resp.content = looping;
+    resp.finish_reason = whim::provider::FINISH_REPETITION.into();
+    let p = ScriptedProvider::new(vec![resp]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("fix the bug");
+    assert_eq!(r.status, Status::Repetition);
+    assert_eq!(r.tool_calls, 0);
+    assert!(!dir.path().join("x.txt").exists());
+    assert_eq!(
+        r.final_answer,
+        "I will fix it.\nLet me think again about the bug."
+    );
+    assert!(r.stop_reason.contains("repeated"), "{}", r.stop_reason);
+    // The transcript stays valid: no assistant tool calls without results.
+    let last = a.messages().last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert!(last.tool_calls.is_empty());
+}
