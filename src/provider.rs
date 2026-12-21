@@ -947,6 +947,26 @@ pub fn mark_repetition(mut r: ModelResponse) -> ModelResponse {
 /// uninterruptible DNS resolution or a TCP SYN connect.
 const CANCEL_JOIN_GRACE: Duration = Duration::from_millis(500);
 
+/// Cancel any pending synchronous I/O (such as a blocking Winsock `recv`) on
+/// `worker`. On Windows, `TcpStream::shutdown(Shutdown::Both)` sends a TCP FIN
+/// to the peer and rejects subsequent reads, but does not wake a thread already
+/// blocked inside `recv()` when the peer has not closed its end yet.
+#[cfg(windows)]
+fn cancel_worker_io<T>(worker: &std::thread::JoinHandle<T>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    // SAFETY: `worker` owns a valid OS thread handle until it is joined or
+    // dropped, created by `std::thread::Builder::spawn` with `THREAD_ALL_ACCESS`
+    // (which includes `THREAD_TERMINATE`, required by `CancelSynchronousIo`).
+    unsafe {
+        let _ = CancelSynchronousIo(worker.as_raw_handle() as HANDLE);
+    }
+}
+
+#[cfg(not(windows))]
+fn cancel_worker_io<T>(_worker: &std::thread::JoinHandle<T>) {}
+
 #[cfg(test)]
 struct WorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -1000,6 +1020,7 @@ impl Provider for OpenAiProvider {
                 stop.store(true, Ordering::SeqCst);
                 let old_agent = std::mem::replace(&mut self.agent, build_agent(&self.cfg));
                 old_agent.shutdown();
+                cancel_worker_io(&worker);
                 let deadline = Instant::now() + CANCEL_JOIN_GRACE;
                 let mut worker_finished = false;
                 loop {
@@ -1007,13 +1028,18 @@ impl Provider for OpenAiProvider {
                     if remaining.is_zero() {
                         break;
                     }
-                    match rx.recv_timeout(remaining) {
+                    let wait = remaining.min(Duration::from_millis(25));
+                    match rx.recv_timeout(wait) {
                         Ok(WorkerMsg::Done(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             worker_finished = true;
                             break;
                         }
                         Ok(WorkerMsg::Text(_) | WorkerMsg::Progress(_)) => {}
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // Re-issue in case the worker entered a blocking read
+                            // right after the first cancellation attempt.
+                            cancel_worker_io(&worker);
+                        }
                     }
                 }
                 drop(rx);
