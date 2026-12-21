@@ -39,8 +39,10 @@ Once a provider is set (on the command line or in the config file below), the re
 whim                                  # interactive session in the current directory
 whim run "fix the failing test in src/parser.rs"   # one task, then exit
 whim run --json "..."                 # machine-readable result
-whim sessions                         # list saved sessions
-whim resume <session-id>              # continue one
+whim sessions                         # list saved sessions, most recent last
+whim continue                         # pick up the most recent session (or: whim continue "next task")
+whim resume <session-id>              # continue a specific one (no id: the most recent)
+whim undo                             # revert the file changes of the last task (most recent session)
 whim inspect <session-id>             # tokens, cache hits, guard interventions, unfinished tools
 whim tools                            # tool schemas and static prompt size
 whim config                           # effective settings
@@ -100,8 +102,10 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 
 **Runtime**
 - Reasoning from thinking models (`reasoning_content` or `reasoning`) is collected separately, never displayed and never sent back to the model. If a model finishes with no answer text and only reasoning, Whim can use that reasoning as the answer, labelled as such (`answer_from_reasoning` in `--json` output). Reasoning channels are not guaranteed to be user-facing, so this is on by default only for local (loopback) servers; set it with `--reasoning-answer on|off` or `"reasoning_answer": true|false` in the config file. Reasoning cut off by `max_tokens` is never used.
+- When a task explicitly asks for only a value ("return only the endpoint", "reply with just the number", "no explanation") and the model's final reply looks explained (more than one line, more than six words, or Markdown bold), Whim asks the model once to restate its answer with nothing else. The restatement is the model's own text; Whim never trims or extracts the answer itself. It is used only if it is a finished, non-empty reply without tool calls; otherwise the original answer stands. It costs at most one extra turn, is recorded as `answer_format_retry` events, sets `answer_reformatted: true` in `--json` output, and can be turned off with `--answer-format-retry off` or `"answer_format_retry": false`. The system prompt also asks for exactly the requested format. Whether this improves results has not been measured yet.
 - Streaming responses with incremental assembly of interleaved tool calls; defensive parsing of malformed responses; invalid tool-argument JSON is returned to the model as an error instead of being executed with empty arguments.
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
+- Repetition stop: if the newest streamed output (answer text, reasoning, or tool-call arguments) is one block repeated back to back at least 4 times and at least 1,536 bytes in total, Whim closes the stream, keeps one copy of the text, runs none of that response's tool calls, and ends with status `repetition`. The check is exact (KMP over the last 4 KB, every 128 bytes), so near-repeats such as an incrementing counter are not caught, and a file the model writes that legitimately ends in many identical lines would be stopped too. Non-streamed responses are checked after they arrive.
 - Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable.
 
 **Context management**
@@ -119,8 +123,23 @@ Everything removed is saved first and its stub or note names a `read_obs` id, so
 - **`/compact [focus]`** in an interactive session asks the model for a summary of the conversation (goals, decisions, files changed, errors, next steps), replaces the history with it, and keeps the full earlier transcript retrievable with `read_obs`. If the summary request fails, it falls back to the deterministic compaction above. **`/context`** shows the estimated prompt size against the budget.
 - Every compaction is logged as a `compaction` event (stage counts, tokens before and after) and counted in `whim inspect`.
 - Append-only JSONL event log and an atomically written transcript per session under `.whim/sessions/` (directory mode 0700, files 0600, `.whim/.gitignore` keeps them out of git). Known secret values are redacted from the event log, transcript, and tool output sent to the model.
-- Resume: tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
+- Resume: `whim continue` or `whim resume` reopens the most recent session (by last activity) with its full conversation; the interactive session then shows how many tasks it holds, the last task and the start of the last answer. `/sessions` lists saved sessions from inside a chat. Tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
 - No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
+
+**Undo**
+
+Before Whim's `edit` or `write` tool first changes a file in a task, the file's original content (or the fact that it did not exist) is saved in the session (`.whim/sessions/<id>/checkpoints/`, kept across resume). `/undo` in a chat, or `whim undo [SESSION]`, restores the files of the most recent task that changed files: edited files get their original content back and files the task created are removed. Run it again to step further back; `/checkpoints` lists what can be undone. The model is told about the undo with the next task, so it does not assume its edits are still there.
+- If a file changed after Whim last wrote it (you edited it, or a shell command did), undo changes nothing and names the file; `--force` restores it anyway.
+- Changes made by shell commands are not tracked or restored. Undo says how many commands ran during the task.
+- An edit is refused if its original cannot be saved, so every change Whim's file tools make can be undone.
+
+**Instruction files**
+
+Whim adds project instruction files to the system prompt, the same files other coding agents read:
+- `AGENTS.md` next to the user config file (your own preferences for every project), then
+- `AGENTS.md` and `CLAUDE.md` in each directory from the repository root (the nearest parent with `.git`) down to the workspace. Outside a repository only the workspace root is searched.
+
+Files are added in that order, so the most specific comes last. Duplicates (for example `CLAUDE.md` symlinked to `AGENTS.md`) are loaded once, and the total is capped at 32 KiB with a visible truncation marker. The loaded files are listed when a session starts and in `whim tools`, with their prompt size. They are model instructions only: they cannot change settings or permissions, and a repository file that resolves outside the repository (a symlink to a file elsewhere) is not loaded, so it cannot be sent to the model provider. Turn them off with `--no-instructions` or `"instructions": false`.
 
 **Verification report**
 
@@ -154,6 +173,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
 - No MCP, plugins or subagents yet.
+- Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands.
 
 ## Measurements so far
 

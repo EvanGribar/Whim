@@ -13,6 +13,7 @@ use crate::agent::{
 use crate::config::{self, Overrides, PRESETS, Settings};
 use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
 use crate::events::{load_events, summarize};
+use crate::instructions::{self, Instructions};
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
 use crate::provider::{OpenAiConfig, OpenAiProvider};
 use crate::redact::Redactor;
@@ -26,8 +27,12 @@ whim - compact, local-first coding agent
 USAGE:
   whim [chat] [OPTIONS]            Interactive session (default on a terminal)
   whim run [OPTIONS] <TASK>...     Run one task and exit (TASK '-' reads stdin)
-  whim resume <SESSION> [TASK]     Continue a saved session (chat if no TASK)
-  whim sessions [-w DIR]           List saved sessions
+  whim resume [SESSION] [TASK]     Continue a saved session (chat if no TASK);
+                                   without SESSION, the most recent one
+  whim continue [TASK]             Continue the most recent session
+  whim undo [SESSION] [--force]    Revert the file changes of a session's last task
+                                   that changed files (default: most recent session)
+  whim sessions [-w DIR]           List saved sessions, most recent last
   whim inspect <SESSION> [--json]  Summarize a session's event log
   whim tools [--json]              Show tool schemas and static prompt size
   whim config                      Show effective settings
@@ -54,13 +59,24 @@ OPTIONS:
       --reasoning-answer <on|off>
                             Use a thinking model's reasoning as the answer when it
                             returns no answer text (default: on for local servers)
+      --no-instructions     Do not load AGENTS.md / CLAUDE.md instruction files
+      --answer-format-retry <on|off>
+                            When the task asks for only a value and the answer
+                            explains it, ask the model once to restate it (default: on)
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
+      --force               (undo) Restore files even if they changed since Whim
+                            edited them
   -h, --help                Show this help
   -V, --version             Show version
 
 Settings are read from the user config file (see `whim config`), then WHIM_*
 environment variables, then flags. Workspace files never change settings.
+
+Instruction files: AGENTS.md next to the user config file, then AGENTS.md and
+CLAUDE.md in each directory from the repository root down to the workspace,
+are added to the system prompt (32 KiB total). They are model instructions
+only and cannot change settings or permissions.
 ";
 
 #[derive(Debug, Default, Clone)]
@@ -71,6 +87,7 @@ pub struct Cli {
     pub overrides: Overrides,
     pub no_persist: bool,
     pub json: bool,
+    pub force: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -84,7 +101,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli::default();
     let mut it = args.iter().peekable();
     let commands = [
-        "chat", "run", "resume", "sessions", "inspect", "tools", "config",
+        "chat", "run", "resume", "continue", "undo", "sessions", "inspect", "tools", "config",
     ];
     let mut rest_is_task = false;
     while let Some(arg) = it.next() {
@@ -132,8 +149,17 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                     v => return Err(format!("--reasoning-answer expects on or off (got {v:?})")),
                 })
             }
+            "--answer-format-retry" => {
+                cli.overrides.answer_format_retry = Some(match value(&flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--answer-format-retry expects on or off (got {v:?})")),
+                })
+            }
             "--no-persist" => cli.no_persist = true,
+            "--no-instructions" => cli.overrides.no_instructions = true,
             "--json" => cli.json = true,
+            "--force" => cli.force = true,
             "--" => rest_is_task = true,
             f if f.starts_with('-') && f != "-" => return Err(format!("unknown option {f}")),
             _ => {
@@ -350,7 +376,21 @@ fn build_agent(
     if approver_available() {
         perms = perms.with_approver(tty_approver());
     }
+    let instructions = load_instructions(&workspace, s);
+    if interactive_ui && !instructions.is_empty() {
+        let style = Style::new();
+        eprintln!(
+            "{}",
+            style.dim(&format!("instructions: {}", instructions.summary()))
+        );
+    }
+    if interactive_ui {
+        for (path, why) in &instructions.skipped {
+            eprintln!("note: instruction file {path} not loaded: {why}");
+        }
+    }
     let config = AgentConfig {
+        system_prompt: instructions.apply(SYSTEM_PROMPT),
         max_turns: s.max_turns,
         budget: ContextBudget {
             max_tokens: s.context_budget,
@@ -359,6 +399,7 @@ fn build_agent(
         persist: !cli.no_persist,
         test_commands: s.test_commands.clone(),
         reasoning_answer: s.reasoning_answer,
+        answer_format_retry: s.answer_format_retry,
         ..Default::default()
     };
     let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
@@ -404,6 +445,20 @@ fn build_agent(
         }));
     }
     Ok(agent)
+}
+
+/// Instruction files for `workspace`, or none when disabled or the workspace is missing.
+fn load_instructions(workspace: &Path, s: &Settings) -> Instructions {
+    if !s.instructions {
+        return Instructions::default();
+    }
+    match std::fs::canonicalize(workspace) {
+        Ok(root) => instructions::load(
+            &root,
+            instructions::user_file(s.config_path.as_deref()).as_deref(),
+        ),
+        Err(_) => Instructions::default(),
+    }
 }
 
 fn run_with_interrupt(agent: &mut Agent, task: &str) -> AgentResult {
@@ -513,6 +568,11 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
     if s.exec == Mode::Allow {
         eprintln!("{}", style.yellow("warning: shell commands run without asking, with your full user privileges (no sandbox)"));
     }
+    if resume.is_some() {
+        for line in resume_recap(agent.messages()) {
+            eprintln!("{}", style.dim(&line));
+        }
+    }
     let stdin = io::stdin();
     loop {
         eprint!("{} ", style.bold("›"));
@@ -551,7 +611,7 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             match parts.next().unwrap_or("") {
                 "exit" | "quit" | "q" => return Ok(0),
                 "help" => eprintln!(
-                    "/exit  quit\n/reset  clear the conversation\n/context  show how full the context window is\n/compact [focus]  replace the conversation with a model-written summary\n/tools  list active tools\n/session  show session id\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
+                    "/exit  quit\n/reset  clear the conversation\n/context  show how full the context window is\n/compact [focus]  replace the conversation with a model-written summary\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
                 ),
                 "reset" => {
                     agent.reset();
@@ -596,6 +656,27 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
                     }
                 }
                 "tools" => eprintln!("{}", agent.active_tools().join(", ")),
+                "undo" => {
+                    let force = parts.next() == Some("--force");
+                    match agent.undo(force) {
+                        Ok(r) => eprintln!("{}", undo_summary(&r)),
+                        Err(e) => eprintln!("{}", style.yellow(&e)),
+                    }
+                }
+                "checkpoints" => {
+                    let cps = agent.checkpoints();
+                    if cps.is_empty() {
+                        eprintln!("no file changes to undo");
+                    }
+                    for cp in cps {
+                        eprintln!("{}  {} file(s)  {}", cp.id, cp.files.len(), cp.task);
+                    }
+                }
+                "sessions" => {
+                    for line in session_lines(&sessions_dir(cli)) {
+                        eprintln!("{line}");
+                    }
+                }
                 "session" => eprintln!(
                     "{} (resume with: whim resume {})",
                     agent.session_id(),
@@ -636,39 +717,164 @@ fn sessions_dir(cli: &Cli) -> PathBuf {
         .join("sessions")
 }
 
-fn cmd_sessions(cli: &Cli) -> Result<i32, String> {
-    let dir = sessions_dir(cli);
-    let mut ids: Vec<String> = match std::fs::read_dir(&dir) {
+/// What the user sees when a session is resumed: how much history there is,
+/// the last task and the start of the last answer.
+fn resume_recap(messages: &[crate::message::Message]) -> Vec<String> {
+    use crate::message::Role;
+    let tasks = messages.iter().filter(|m| m.role == Role::User).count();
+    let mut out = vec![format!(
+        "resumed: {tasks} earlier task(s), {} message(s)",
+        messages.len().saturating_sub(1)
+    )];
+    let Some(last_user) = messages.iter().rposition(|m| m.role == Role::User) else {
+        return out;
+    };
+    let task = messages[last_user].content.as_deref().unwrap_or("");
+    out.push(format!(
+        "last task: {}",
+        text::clip(task.lines().next().unwrap_or(""), 100)
+    ));
+    let answer = messages[last_user..]
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant && m.tool_calls.is_empty())
+        .and_then(|m| m.content.as_deref())
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    match answer {
+        Some(a) => out.push(format!(
+            "last answer: {}",
+            text::clip(&a.replace('\n', " "), 200)
+        )),
+        None => out.push("last answer: (none; the task did not finish)".into()),
+    }
+    out
+}
+
+fn undo_summary(r: &crate::checkpoint::UndoReport) -> String {
+    let mut s = format!("undid \"{}\":", r.task);
+    if !r.restored.is_empty() {
+        s.push_str(&format!(" restored {}", r.restored.join(", ")));
+    }
+    if !r.removed.is_empty() {
+        s.push_str(&format!(" removed {}", r.removed.join(", ")));
+    }
+    if r.commands > 0 {
+        s.push_str(&format!(
+            "\nnote: {} shell command(s) ran during that task; files they changed were not restored",
+            r.commands
+        ));
+    }
+    s
+}
+
+fn cmd_undo(cli: &Cli) -> Result<i32, String> {
+    let id = match cli.positional.first() {
+        Some(id) if valid_session_id(id) => id.clone(),
+        Some(id) => return Err(format!("invalid session id {id:?}")),
+        None => latest_session(cli)?,
+    };
+    let s = load_settings(cli)?;
+    let mut agent = build_agent(cli, &s, Some(&id), false)?;
+    let r = agent.undo(cli.force)?;
+    eprintln!("{}", undo_summary(&r));
+    Ok(0)
+}
+
+struct SessionInfo {
+    id: String,
+    modified: std::time::SystemTime,
+}
+
+/// Saved sessions that can be resumed, oldest first by last activity.
+fn list_sessions(dir: &Path) -> Vec<SessionInfo> {
+    let mut out: Vec<SessionInfo> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
             .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| valid_session_id(n))
+            .filter_map(|e| {
+                let id = e.file_name().to_string_lossy().into_owned();
+                if !valid_session_id(&id) {
+                    return None;
+                }
+                let meta = std::fs::metadata(e.path().join("transcript.json")).ok()?;
+                Some(SessionInfo {
+                    id,
+                    modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                })
+            })
             .collect(),
         Err(_) => vec![],
     };
-    ids.sort();
-    if ids.is_empty() {
-        eprintln!("no sessions in {}", dir.display());
+    out.sort_by(|a, b| a.modified.cmp(&b.modified).then(a.id.cmp(&b.id)));
+    out
+}
+
+fn latest_session(cli: &Cli) -> Result<String, String> {
+    let dir = sessions_dir(cli);
+    list_sessions(&dir)
+        .pop()
+        .map(|s| s.id)
+        .ok_or_else(|| format!("no saved sessions in {}", dir.display()))
+}
+
+fn age(t: std::time::SystemTime) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(t)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86_400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
     }
-    for id in ids {
-        let ev = dir.join(&id).join("events.jsonl");
-        let summary = load_events(&ev).map(|e| summarize(&e)).ok();
-        let task = load_events(&ev)
-            .ok()
-            .and_then(|e| {
-                e.iter()
-                    .find(|x| x["type"] == "task")
-                    .and_then(|x| x["task"].as_str().map(str::to_string))
-            })
-            .unwrap_or_default();
-        match summary {
-            Some(s) => println!(
-                "{id}  {:<13} {}",
-                s.final_status,
-                text::clip(task.lines().next().unwrap_or(""), 70)
-            ),
-            None => println!("{id}  (no events)"),
-        }
+}
+
+fn session_lines(dir: &Path) -> Vec<String> {
+    let sessions = list_sessions(dir);
+    if sessions.is_empty() {
+        return vec![format!("no sessions in {}", dir.display())];
+    }
+    sessions
+        .iter()
+        .map(|info| {
+            let events = load_events(&dir.join(&info.id).join("events.jsonl")).ok();
+            let (status, tasks, last) = match &events {
+                Some(e) => {
+                    let tasks: Vec<&str> = e
+                        .iter()
+                        .filter(|x| x["type"] == "task")
+                        .filter_map(|x| x["task"].as_str())
+                        .collect();
+                    (
+                        summarize(e).final_status,
+                        tasks.len(),
+                        tasks.last().copied().unwrap_or(""),
+                    )
+                }
+                None => ("unknown".into(), 0, ""),
+            };
+            format!(
+                "{}  {:>8}  {:<13} {:>2} task(s)  {}",
+                info.id,
+                age(info.modified),
+                status,
+                tasks,
+                text::clip(last.lines().next().unwrap_or(""), 60)
+            )
+        })
+        .collect()
+}
+
+fn cmd_sessions(cli: &Cli) -> Result<i32, String> {
+    let dir = sessions_dir(cli);
+    let lines = session_lines(&dir);
+    if list_sessions(&dir).is_empty() {
+        eprintln!("{}", lines[0]);
+        return Ok(0);
+    }
+    for line in lines {
+        println!("{line}");
     }
     Ok(0)
 }
@@ -720,10 +926,18 @@ fn cmd_tools(cli: &Cli) -> Result<i32, String> {
     let schema_chars = serde_json::to_string(&schemas).unwrap_or_default().len();
     let sys_tok = estimate_tokens(SYSTEM_PROMPT);
     let schema_tok = estimate_schema_tokens(&schemas);
+    let workspace = cli.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
+    let ins = load_settings(cli)
+        .map(|s| load_instructions(&workspace, &s))
+        .unwrap_or_default();
+    let ins_section = ins.prompt_section();
     if cli.json {
         let v = json!({
             "system_prompt_chars": SYSTEM_PROMPT.len(),
             "system_prompt_est_tokens": sys_tok,
+            "instruction_files": ins.files.iter().map(|f| json!({"path": f.display, "bytes": f.bytes, "truncated": f.truncated})).collect::<Vec<_>>(),
+            "instructions_chars": ins_section.len(),
+            "instructions_est_tokens": estimate_tokens(&ins_section),
             "core_schema_chars": schema_chars,
             "core_schema_est_tokens": schema_tok,
             "active_tools": reg.names(true),
@@ -742,6 +956,14 @@ fn cmd_tools(cli: &Cli) -> Result<i32, String> {
         SYSTEM_PROMPT.len()
     );
     println!("  core schemas  : {schema_chars:5} chars (~{schema_tok} tok)");
+    if !ins.is_empty() {
+        println!(
+            "  instructions  : {:5} chars (~{} tok) from {}",
+            ins_section.len(),
+            estimate_tokens(&ins_section),
+            ins.summary()
+        );
+    }
     println!("  active tools  : {}", reg.names(true).join(", "));
     println!("  optional tools: {}", reg.names(false).join(", "));
     Ok(0)
@@ -773,8 +995,16 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
         println!("test_commands : {}", s.test_commands.join(" | "));
     }
     println!(
+        "instructions  : {}",
+        if s.instructions { "on" } else { "off" }
+    );
+    println!(
         "reasoning_answer: {}",
         if s.reasoning_answer { "on" } else { "off" }
+    );
+    println!(
+        "answer_format_retry: {}",
+        if s.answer_format_retry { "on" } else { "off" }
     );
     println!(
         "presets       : {}",
@@ -815,8 +1045,19 @@ pub fn main_with(args: &[String]) -> i32 {
                 }
             }
             Some((id, _)) => Err(format!("invalid session id {id:?}")),
-            None => Err("resume requires a session id (see `whim sessions`)".into()),
+            None => latest_session(&cli).and_then(|id| {
+                eprintln!("resuming most recent session {id}");
+                cmd_chat(&cli, Some(&id))
+            }),
         },
+        "continue" => latest_session(&cli).and_then(|id| {
+            if cli.positional.is_empty() {
+                cmd_chat(&cli, Some(&id))
+            } else {
+                cmd_run(&cli, Some(&id), &cli.positional)
+            }
+        }),
+        "undo" => cmd_undo(&cli),
         "sessions" => cmd_sessions(&cli),
         "inspect" => cmd_inspect(&cli),
         "tools" => cmd_tools(&cli),
@@ -877,6 +1118,9 @@ mod tests {
         assert_eq!(c.overrides.reasoning_answer, Some(false));
         let c = parse_args(&args(&["run", "--reasoning-answer=on", "x"])).unwrap();
         assert_eq!(c.overrides.reasoning_answer, Some(true));
+        assert!(parse_args(&args(&["run", "--answer-format-retry", "maybe", "x"])).is_err());
+        let c = parse_args(&args(&["run", "--answer-format-retry", "off", "x"])).unwrap();
+        assert_eq!(c.overrides.answer_format_retry, Some(false));
         assert!(parse_args(&args(&["run", "--api-key", "sk-123", "x"])).is_err());
         assert!(parse_args(&args(&["--exec", "maybe"])).is_err());
         assert!(parse_args(&args(&["frobnicate"])).is_err());

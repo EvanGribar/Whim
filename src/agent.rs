@@ -12,6 +12,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::answer_format;
+use crate::checkpoint::{Checkpoint, Checkpoints, UndoReport};
 use crate::context::{
     Calibration, CompactionReport, ContextBudget, ObservationStore, estimate_messages_tokens,
     estimate_schema_tokens, is_context_overflow,
@@ -21,8 +23,9 @@ use crate::fileio;
 use crate::loop_guard::{self, Action, LoopGuard};
 use crate::message::{Message, Role, ToolCall};
 use crate::permissions::PermissionPolicy;
-use crate::provider::{Provider, ProviderError};
+use crate::provider::{FINISH_REPETITION, Provider, ProviderError};
 use crate::redact::Redactor;
+use crate::repetition::{self, find_loop};
 use crate::text;
 use crate::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
 use crate::verify::{self, Verification, VerificationTracker};
@@ -30,7 +33,8 @@ use crate::workspace::Workspace;
 
 pub const SYSTEM_PROMPT: &str = "You are Whim, a local coding agent. \
 Use tools to inspect, edit, and verify in the workspace before answering. \
-Prefer exact minimal edits and check results. Be concise.";
+Prefer exact minimal edits and check results. Be concise. \
+If the task asks for only a value or a specific format, your final reply must be exactly that, with no explanation.";
 
 /// Starts the user message that replaces history after `summarize_history`.
 pub const SUMMARY_MARKER: &str = "[whim] Summary of the conversation so far";
@@ -60,6 +64,10 @@ pub struct AgentConfig {
     /// guaranteed to hold user-facing text, so this is off unless enabled; the CLI
     /// enables it by default only for local (loopback) model servers.
     pub reasoning_answer: bool,
+    /// When the task asks for only a value ("return only the endpoint") and the
+    /// final reply looks like an explanation, ask the model once to restate its
+    /// answer in the requested form. Costs at most one extra short turn.
+    pub answer_format_retry: bool,
     /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
     /// response that run at the same time. 1 runs every call in order, one at a time.
     pub max_parallel_tools: usize,
@@ -76,6 +84,7 @@ impl Default for AgentConfig {
             system_prompt: SYSTEM_PROMPT.to_string(),
             test_commands: Vec::new(),
             reasoning_answer: false,
+            answer_format_retry: true,
             max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
         }
     }
@@ -92,6 +101,8 @@ pub enum Status {
     Truncated,
     TurnLimit,
     LoopDetected,
+    /// The model's output degenerated into a repeated block; generation was stopped.
+    Repetition,
     ProviderError,
     Interrupted,
 }
@@ -103,6 +114,7 @@ impl Status {
             Status::Truncated => "truncated",
             Status::TurnLimit => "turn_limit",
             Status::LoopDetected => "loop_detected",
+            Status::Repetition => "repetition",
             Status::ProviderError => "provider_error",
             Status::Interrupted => "interrupted",
         }
@@ -116,6 +128,9 @@ pub struct AgentResult {
     pub final_answer: String,
     /// True when `final_answer` came from the model's reasoning channel, not its content.
     pub answer_from_reasoning: bool,
+    /// True when `final_answer` is the model's restatement after Whim asked it
+    /// for only the requested value (see [`AgentConfig::answer_format_retry`]).
+    pub answer_reformatted: bool,
     pub turns: u32,
     pub tool_calls: u32,
     pub prompt_tokens: u64,
@@ -154,6 +169,9 @@ struct Transcript {
     session_id: String,
     messages: Vec<Message>,
     active_tools: Vec<String>,
+    /// Note for the model to read with the next task (e.g. after an undo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_note: Option<String>,
 }
 
 /// Session IDs become directory names, so only a conservative alphabet is allowed.
@@ -180,6 +198,8 @@ pub struct Agent {
     redactor: Redactor,
     cancel: Arc<AtomicBool>,
     observer: Option<Observer>,
+    checkpoints: Checkpoints,
+    pending_note: Option<String>,
     calibration: Calibration,
 }
 
@@ -285,6 +305,7 @@ impl Agent {
             session_dir.as_ref().map(|d| d.join("obs")),
             config.inline_obs_limit,
         );
+        let checkpoint_dir = session_dir.as_ref().map(|d| d.join("checkpoints"));
         let mut agent = Self {
             ws,
             provider,
@@ -300,6 +321,8 @@ impl Agent {
             cancel: Arc::new(AtomicBool::new(false)),
             observer: None,
             calibration: Calibration::default(),
+            checkpoints: Checkpoints::open(checkpoint_dir),
+            pending_note: None,
             config,
         };
         if resume.is_some() {
@@ -331,6 +354,28 @@ impl Agent {
 
     pub fn active_tools(&self) -> Vec<&'static str> {
         self.registry.names(true)
+    }
+
+    /// File changes that `undo` can revert, oldest first.
+    pub fn checkpoints(&self) -> Vec<&Checkpoint> {
+        self.checkpoints.list()
+    }
+
+    /// Revert the file changes Whim's `edit`/`write` tools made in the most
+    /// recent task that changed files. The model is told with the next task.
+    pub fn undo(&mut self, force: bool) -> Result<UndoReport, String> {
+        let r = self.checkpoints.undo(&self.ws, force)?;
+        self.events.emit(
+            "undo",
+            json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force}),
+        );
+        let note = r.model_note();
+        self.pending_note = Some(match self.pending_note.take() {
+            Some(prev) => format!("{prev}\n{note}"),
+            None => note,
+        });
+        self.persist_transcript();
+        Ok(r)
     }
 
     /// Forget the conversation (keeps the session's log and permissions).
@@ -518,6 +563,7 @@ impl Agent {
         msgs[0] = Message::system(self.config.system_prompt.clone());
         self.messages = msgs;
         self.registry.activate(&t.active_tools);
+        self.pending_note = t.pending_note;
         self.events
             .emit("session_resume", json!({"messages": self.messages.len()}));
         Ok(())
@@ -543,6 +589,7 @@ impl Agent {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+            pending_note: self.pending_note.clone(),
         };
         if let Ok(data) = serde_json::to_vec(&t) {
             let _ = fileio::atomic_write(&self.ws, &dir.join("transcript.json"), &data);
@@ -555,6 +602,11 @@ impl Agent {
         let t0 = Instant::now();
         self.cancel.store(false, Ordering::SeqCst);
         self.verify.reset();
+        self.checkpoints.begin(task);
+        let content = match self.pending_note.take() {
+            Some(note) => format!("{note}\n\n{task}"),
+            None => task.to_string(),
+        };
         match self.messages.last_mut() {
             // A summary from `summarize_history` waits for the next task; join
             // them so user and assistant messages keep alternating.
@@ -566,9 +618,9 @@ impl Agent {
             {
                 let c = m.content.get_or_insert_with(String::new);
                 c.push_str("\n\n---\n\n");
-                c.push_str(task);
+                c.push_str(&content);
             }
-            _ => self.messages.push(Message::user(task)),
+            _ => self.messages.push(Message::user(content)),
         }
         self.events.emit(
             "task",
@@ -580,6 +632,7 @@ impl Agent {
             stop_reason: "max_turns".into(),
             final_answer: String::new(),
             answer_from_reasoning: false,
+            answer_reformatted: false,
             turns: 0,
             tool_calls: 0,
             prompt_tokens: 0,
@@ -707,6 +760,34 @@ impl Agent {
                 }),
             );
 
+            if resp.finish_reason == FINISH_REPETITION {
+                // Keep one copy of the looping text. Tool calls from a looping
+                // response are incomplete or degenerate and are never executed.
+                let kept = repetition::collapse(&resp.content);
+                let detail = if let Some(l) = find_loop(resp.content.as_bytes()) {
+                    l.describe()
+                } else if let Some(l) = find_loop(resp.reasoning.as_bytes()) {
+                    format!("{} in its reasoning", l.describe())
+                } else {
+                    "model tool-call arguments repeated the same block".into()
+                };
+                self.events.emit(
+                    "repetition",
+                    json!({"turn": turn, "detail": detail, "dropped_tool_calls": resp.tool_calls.len()}),
+                );
+                let notice = format!("[whim] stopped: {detail}");
+                self.notify(UiEvent::Notice(&notice));
+                let kept = kept.trim().to_string();
+                self.messages.push(Message::assistant(
+                    (!kept.is_empty()).then(|| kept.clone()),
+                    vec![],
+                ));
+                r.final_answer = kept;
+                r.status = Status::Repetition;
+                r.stop_reason = format!("{detail}; generation stopped early");
+                break;
+            }
+
             let content = (!resp.content.is_empty()).then(|| resp.content.clone());
             if resp.tool_calls.is_empty() {
                 // Thinking models sometimes put their whole final answer in the
@@ -754,6 +835,9 @@ impl Agent {
                 } else {
                     r.status = Status::Completed;
                     r.stop_reason = resp.finish_reason.clone();
+                    if turn < self.config.max_turns {
+                        self.retry_answer_format(turn, task, &mut r);
+                    }
                 }
                 break;
             }
@@ -850,6 +934,82 @@ impl Agent {
             }),
         );
         r
+    }
+
+    /// If the task asked for only a value and the final answer looks explained,
+    /// ask the model once to restate it. The restatement replaces the answer only
+    /// when it is a finished, non-empty text reply; otherwise the original stands
+    /// and the follow-up is removed from the conversation.
+    fn retry_answer_format(&mut self, turn: u32, task: &str, r: &mut AgentResult) {
+        if !self.config.answer_format_retry
+            || !answer_format::requests_bare_answer(task)
+            || !answer_format::looks_explained(&r.final_answer)
+        {
+            return;
+        }
+        let turn = turn + 1;
+        r.turns = turn;
+        self.events
+            .emit("answer_format_retry", json!({"turn": turn, "phase": "ask"}));
+        self.notify(UiEvent::Notice(
+            "the task asked for only the result; asking the model to restate its answer",
+        ));
+        self.messages
+            .push(Message::user(answer_format::REFORMAT_PROMPT));
+        // Same tool schemas as before, so a prompt cache on the server stays valid.
+        let schemas = self.registry.active_schemas();
+        let observer = &mut self.observer;
+        let mut on_text = |t: &str| {
+            if let Some(o) = observer.as_mut() {
+                o(UiEvent::Text(t));
+            }
+        };
+        let outcome =
+            self.provider
+                .complete(&self.messages, &schemas, &mut on_text, Some(&self.cancel));
+        let restated = match &outcome {
+            Ok(resp) => {
+                r.prompt_tokens += resp.usage.prompt_tokens;
+                r.completion_tokens += resp.usage.completion_tokens;
+                r.cache_n += resp.usage.cache_n;
+                r.prompt_n += resp.usage.prompt_n;
+                let text = resp.content.trim();
+                (resp.tool_calls.is_empty() && resp.finish_reason != "length" && !text.is_empty())
+                    .then(|| text.to_string())
+            }
+            Err(_) => None,
+        };
+        match restated {
+            Some(text) => {
+                self.events.emit(
+                    "answer_format_retry",
+                    json!({
+                        "turn": turn,
+                        "phase": "result",
+                        "used": true,
+                        "original": text::head(&r.final_answer, 400),
+                        "answer": text::head(&text, 400),
+                    }),
+                );
+                self.messages
+                    .push(Message::assistant(Some(text.clone()), vec![]));
+                r.final_answer = text;
+                r.answer_reformatted = true;
+            }
+            None => {
+                self.messages.pop();
+                let why = match &outcome {
+                    Ok(resp) if !resp.tool_calls.is_empty() => "tool_calls".to_string(),
+                    Ok(resp) if resp.finish_reason == "length" => "max_tokens".to_string(),
+                    Ok(_) => "empty".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                self.events.emit(
+                    "answer_format_retry",
+                    json!({"turn": turn, "phase": "result", "used": false, "reason": why}),
+                );
+            }
+        }
     }
 
     /// End (exclusive) of the run of calls starting at `start` that may execute
@@ -1043,9 +1203,34 @@ impl Agent {
             }
             _ => None,
         };
-        let out = self
-            .registry
-            .execute(&env, &mut self.permissions, &tc.name, &tc.arguments);
+        // Save the original of a file before Whim's own tools first change it,
+        // so the task can be undone. If it cannot be saved, the change is refused.
+        let write_target = match (
+            tc.name.as_str(),
+            tc.arguments.get("path").and_then(Value::as_str),
+        ) {
+            ("edit" | "write", Some(p)) => self.ws.resolve(p).ok(),
+            _ => None,
+        };
+        let checkpoint_err = write_target
+            .as_ref()
+            .and_then(|real| self.checkpoints.before_write(&self.ws, real).err());
+        let out = match checkpoint_err {
+            Some(e) => ToolOutput::err(ErrorClass::Io, format!("error: {e}; file not changed")),
+            None => self
+                .registry
+                .execute(&env, &mut self.permissions, &tc.name, &tc.arguments),
+        };
+        if let Some(real) = &write_target {
+            if out.mutated {
+                self.checkpoints.after_write(&self.ws, real);
+            } else {
+                self.checkpoints.cancel_write(real, &self.ws);
+            }
+        }
+        if tc.name == "exec" && out.exit_code.is_some() {
+            self.checkpoints.note_command(&self.ws);
+        }
         let fs_changed =
             fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
         self.finish_tool(turn, tc, out, fs_changed, halt)
