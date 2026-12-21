@@ -119,8 +119,8 @@ Per-task outcomes (`4b`, KV-cached):
 python -B -m unittest discover -s evaluation/s2 -v
 
 # Re-analyze preserved Stage 2 traces (instant, zero inference)
-python -B evaluation/s2/analyze.py evaluation/s2/traces_4b_kv.jsonl
-python -B evaluation/s2/analyze.py evaluation/s2/traces_1.7b_cold.jsonl
+python -B evaluation/s2/analyze.py --allow-partial evaluation/s2/traces_4b_kv.jsonl
+python -B evaluation/s2/analyze.py --allow-partial evaluation/s2/traces_1.7b_cold.jsonl
 ```
 
 To re-run live inference in WSL2 (requires `~/.cache/whim2` binaries & GGUF models):
