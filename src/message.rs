@@ -126,8 +126,13 @@ impl ToolCall {
         Self::from_raw(id, name, &raw)
     }
 
+    /// The call as it is replayed in the conversation history. Arguments that
+    /// failed to parse are replayed as `{}`: servers such as llama.cpp parse
+    /// the history and reject the whole request (HTTP 500) when an earlier
+    /// call's arguments are not valid JSON. The tool result already tells the
+    /// model what was wrong.
     pub fn to_msg(&self) -> ToolCallMsg {
-        let arguments = if self.raw_arguments.is_empty() {
+        let arguments = if self.raw_arguments.is_empty() || self.parse_error.is_some() {
             "{}".to_string()
         } else {
             self.raw_arguments.clone()
@@ -158,6 +163,15 @@ pub fn json_kind(v: &Value) -> &'static str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unparseable_arguments_replay_as_empty_object() {
+        let tc = ToolCall::from_raw("c1", "write", r#"{"path": "a", "content": "cut"#);
+        assert!(tc.parse_error.is_some());
+        assert_eq!(tc.to_msg().function.arguments, "{}");
+        let ok = ToolCall::from_raw("c2", "read", r#"{"path": "a"}"#);
+        assert_eq!(ok.to_msg().function.arguments, r#"{"path": "a"}"#);
+    }
 
     #[test]
     fn wire_format() {

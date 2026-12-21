@@ -1333,3 +1333,47 @@ fn malformed_tool_call_from_server_is_retried_not_fatal() {
     assert_eq!(r.status, Status::ProviderError);
     assert_eq!(p.requests.lock().unwrap().len(), 3);
 }
+
+#[test]
+fn tool_call_cut_off_by_max_tokens_is_not_replayed_as_invalid_json() {
+    // llama.cpp parses the whole history and answers HTTP 500 when an earlier
+    // call's arguments are not valid JSON, so a call cut off by max_tokens must
+    // be replayed with valid arguments, and the model told why it failed.
+    let dir = tempfile::tempdir().unwrap();
+    let truncated = r#"{"path": "big.txt", "content": "line one\nline tw"#;
+    let mut cut = tool_response(vec![ToolCall::from_raw("w1", "write", truncated)]);
+    cut.finish_reason = "length".into();
+    let p = ScriptedProvider::with_results(vec![
+        Ok(cut),
+        Ok(tool_response(vec![call(
+            "w2",
+            "write",
+            json!({"path": "big.txt", "content": "line one\n"}),
+        )])),
+        Ok(text_response("done")),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("write big.txt");
+    assert_eq!(r.status, Status::Completed, "{r:?}");
+    let reqs = p.requests.lock().unwrap();
+    let history = &reqs[1].0;
+    let replayed = history
+        .iter()
+        .flat_map(|m| m.tool_calls.iter())
+        .find(|c| c.id == "w1")
+        .unwrap();
+    assert_eq!(replayed.function.arguments, "{}");
+    serde_json::from_str::<serde_json::Value>(&replayed.function.arguments).unwrap();
+    let result = history
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("w1"))
+        .unwrap();
+    let text = result.content.as_deref().unwrap();
+    assert!(text.contains("not valid JSON"), "{text}");
+    assert!(text.contains("output token limit"), "{text}");
+}

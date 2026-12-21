@@ -54,6 +54,9 @@ pub fn is_malformed_tool_call(e: &ProviderError) -> bool {
         && (d.contains("parse") || d.contains("json"))
 }
 
+const CUT_OFF_ARGS_HINT: &str = " (the response reached the output token limit, so the arguments \
+were cut off; send a shorter call, for example write a large file in several smaller edits)";
+
 const UNKNOWN_RESULT: &str = "[whim] result unknown: the session ended before this tool call finished. \
 Verify the workspace state before retrying it.";
 
@@ -523,7 +526,7 @@ impl Agent {
                 self.provider
                     .complete(&self.messages, &schemas, &mut on_text, Some(&self.cancel));
             self.notify(UiEvent::GenerationDone);
-            let resp = match result {
+            let mut resp = match result {
                 Ok(resp) => resp,
                 Err(ProviderError::Interrupted) => {
                     r.status = Status::Interrupted;
@@ -658,6 +661,15 @@ impl Agent {
                 break;
             }
 
+            if resp.finish_reason == "length" {
+                // Output cut off by max_tokens mid-call leaves unparseable
+                // arguments; say why, so the model sends a smaller call.
+                for tc in &mut resp.tool_calls {
+                    if let Some(err) = &mut tc.parse_error {
+                        err.push_str(CUT_OFF_ARGS_HINT);
+                    }
+                }
+            }
             self.messages.push(Message::assistant(
                 content,
                 resp.tool_calls.iter().map(ToolCall::to_msg).collect(),
