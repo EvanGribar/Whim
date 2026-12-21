@@ -811,6 +811,394 @@ fn reasoning_only_answer_is_not_used_when_disabled() {
     assert!(!events.iter().any(|e| e["type"] == "answer_from_reasoning"));
 }
 
+fn tool_texts(msgs: &[whim::message::Message]) -> Vec<(String, String)> {
+    msgs.iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| {
+            (
+                m.tool_call_id.clone().unwrap_or_default(),
+                m.content.clone().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn run_events(r: &whim::agent::AgentResult) -> Vec<serde_json::Value> {
+    load_events(r.events_path.as_ref().unwrap()).unwrap()
+}
+
+#[test]
+fn independent_reads_run_as_one_batch_with_results_in_call_order() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+    fs::write(dir.path().join("c.rs"), "fn gamma() {}\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![
+            call("r1", "read", json!({"path": "a.txt"})),
+            call("r2", "find", json!({"pattern": "gamma"})),
+            call("r3", "read", json!({"path": "b.txt"})),
+            call("r4", "read", json!({"path": "missing.txt"})),
+        ]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    let r = a.run("look around");
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.tool_calls, 4);
+    let texts = tool_texts(a.messages());
+    let ids: Vec<&str> = texts.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["r1", "r2", "r3", "r4"]);
+    assert!(texts[0].1.contains("alpha"), "{}", texts[0].1);
+    assert!(texts[1].1.contains("c.rs"), "{}", texts[1].1);
+    assert!(texts[2].1.contains("beta"), "{}", texts[2].1);
+    assert!(texts[3].1.contains("error"), "{}", texts[3].1);
+
+    let events = run_events(&r);
+    let starts: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["type"] == "tool_start")
+        .collect();
+    assert_eq!(starts.len(), 4);
+    assert!(starts.iter().all(|e| e["parallel"] == 4), "{starts:?}");
+    let results: Vec<&str> = events
+        .iter()
+        .filter(|e| e["type"] == "tool_result")
+        .map(|e| e["call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(results, ["r1", "r2", "r3", "r4"]);
+}
+
+#[test]
+fn parallel_and_sequential_runs_give_the_model_the_same_results() {
+    let run = |max_parallel_tools: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+        let p = ScriptedProvider::new(vec![
+            tool_response(vec![
+                call("r1", "read", json!({"path": "a.txt"})),
+                call("r2", "find", json!({"pattern": "zzz_nothing"})),
+                call("r3", "read", json!({"path": "nope.txt"})),
+                // Identical failing call: the loop guard must block it in both modes.
+                call("r4", "read", json!({"path": "nope.txt"})),
+                call("r5", "read", json!({"path": "."})),
+            ]),
+            text_response("done"),
+        ]);
+        let mut a = agent(
+            dir.path(),
+            &p,
+            AgentConfig {
+                persist: false,
+                max_parallel_tools,
+                ..Default::default()
+            },
+            PermissionPolicy::default(),
+        );
+        let r = a.run("x");
+        (
+            r.tool_calls,
+            r.guard_interventions,
+            tool_texts(a.messages()),
+        )
+    };
+    let serial = run(1);
+    let parallel = run(8);
+    assert_eq!(serial, parallel);
+    assert!(serial.2[3].1.contains("[whim:block]"), "{}", serial.2[3].1);
+}
+
+#[test]
+fn writes_and_shell_commands_split_batches_and_keep_their_order() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("f.txt"), "old\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![
+            call("r1", "read", json!({"path": "f.txt"})),
+            call("r2", "find", json!({"pattern": "old"})),
+            call(
+                "e1",
+                "edit",
+                json!({"path": "f.txt", "old": "old", "new": "new"}),
+            ),
+            call("r3", "read", json!({"path": "f.txt"})),
+            call("x1", "exec", json!({"cmd": "echo hi"})),
+            call("r4", "read", json!({"path": "f.txt"})),
+        ]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        // exec stays denied by the existing permission policy.
+        PermissionPolicy::default(),
+    );
+    let r = a.run("change it");
+    assert_eq!(r.status, Status::Completed);
+    let texts = tool_texts(a.messages());
+    let ids: Vec<&str> = texts.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["r1", "r2", "e1", "r3", "x1", "r4"]);
+    assert!(texts[0].1.contains("old"));
+    assert!(
+        texts[3].1.contains("new"),
+        "read after edit: {}",
+        texts[3].1
+    );
+    assert!(texts[4].1.contains("permission denied"), "{}", texts[4].1);
+
+    let events = run_events(&r);
+    let parallel: Vec<(String, i64)> = events
+        .iter()
+        .filter(|e| e["type"] == "tool_start")
+        .map(|e| {
+            (
+                e["call_id"].as_str().unwrap().to_string(),
+                e["parallel"].as_i64().unwrap_or(1),
+            )
+        })
+        .collect();
+    // Only r1+r2 form a batch; every other call runs on its own.
+    let expect: Vec<(String, i64)> = [("r1", 2), ("r2", 2), ("e1", 1), ("r3", 1), ("r4", 1)]
+        .iter()
+        .map(|(id, n)| (id.to_string(), *n))
+        .collect();
+    // x1 is refused by permissions inside the registry, after its tool_start.
+    let without_exec: Vec<(String, i64)> =
+        parallel.into_iter().filter(|(id, _)| id != "x1").collect();
+    assert_eq!(without_exec, expect);
+}
+
+#[test]
+fn ui_sees_start_and_end_in_call_order_for_a_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![
+            call("r1", "read", json!({"path": "a.txt"})),
+            call("r2", "read", json!({"path": "b.txt"})),
+        ]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    a.set_observer(Box::new(move |ev| match ev {
+        UiEvent::ToolStart { args, .. } => s
+            .lock()
+            .unwrap()
+            .push(format!("start {}", args["path"].as_str().unwrap())),
+        UiEvent::ToolEnd { .. } => s.lock().unwrap().push("end".into()),
+        _ => {}
+    }));
+    a.run("x");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["start a.txt", "end", "start b.txt", "end"]
+    );
+}
+
+#[test]
+fn loop_guard_stop_inside_a_batch_still_answers_every_call() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("readme.txt"), "hello\n").unwrap();
+    let p = ScriptedProvider::new(vec![tool_response(
+        (0..7)
+            .map(|i| {
+                call(
+                    &format!("s{i}"),
+                    "find",
+                    json!({"pattern": format!("missing_{i}")}),
+                )
+            })
+            .collect(),
+    )]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    let r = a.run("find things");
+    assert_eq!(r.status, Status::LoopDetected);
+    assert!(r.stop_reason.contains("search_streak"), "{}", r.stop_reason);
+    assert_tool_calls_answered(a.messages());
+    let texts = tool_texts(a.messages());
+    assert_eq!(texts.len(), 7);
+    assert!(texts[4].1.contains("[whim:stop]"), "{}", texts[4].1);
+    // Calls after the stop had already run in the batch: their real (empty)
+    // results are returned, without further loop-guard notices.
+    assert!(!texts[5].1.contains("[whim:"), "{}", texts[5].1);
+}
+
+const EXPLAINED: &str = "The active environment is `prod`, so env/prod.json overrides the base.\n\n**api.prod.internal:8443**";
+
+/// Round 1 of the head-to-head evaluation: on "return only X" tasks the model gave a
+/// correct explanation around the value instead of the bare value.
+#[test]
+fn bare_answer_request_gets_one_restatement() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "read", json!({"path": "a.txt"}))]),
+        text_response(EXPLAINED),
+        text_response("  api.prod.internal:8443\n"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n2 = notices.clone();
+    a.set_observer(Box::new(move |ev| {
+        if let UiEvent::Notice(n) = ev {
+            n2.lock().unwrap().push(n.to_string());
+        }
+    }));
+    let r = a.run("Which endpoint does the app use in prod? Return only the host:port.");
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.final_answer, "api.prod.internal:8443");
+    assert!(r.answer_reformatted);
+    assert_eq!(r.turns, 3);
+    let reqs = p.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "exactly one extra model call");
+    assert_eq!(
+        reqs[2].1, reqs[1].1,
+        "same tool schemas, so a server prompt cache stays valid"
+    );
+    let last_user = reqs[2].0.last().unwrap();
+    assert_eq!(last_user.role, Role::User);
+    assert_eq!(
+        last_user.content.as_deref(),
+        Some(whim::answer_format::REFORMAT_PROMPT)
+    );
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("restate"))
+    );
+    let events = load_events(r.events_path.as_ref().unwrap()).unwrap();
+    assert!(events.iter().any(|e| {
+        e["type"] == "answer_format_retry"
+            && e["used"] == true
+            && e["original"]
+                .as_str()
+                .unwrap()
+                .contains("active environment")
+    }));
+    // The history ends with the restated answer, ready for a follow-up task.
+    let last = a.messages().last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert_eq!(last.content.as_deref(), Some("api.prod.internal:8443"));
+}
+
+#[test]
+fn restatement_that_calls_tools_keeps_the_original_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        text_response(EXPLAINED),
+        tool_response(vec![call("c1", "read", json!({"path": "a.txt"}))]),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("Return only the endpoint.");
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.final_answer, EXPLAINED);
+    assert!(!r.answer_reformatted);
+    let msgs = a.messages();
+    let last = msgs.last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert_eq!(last.content.as_deref(), Some(EXPLAINED));
+    assert!(
+        !msgs.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c == whim::answer_format::REFORMAT_PROMPT)),
+        "an unused follow-up is removed from the history"
+    );
+    assert_tool_calls_answered(msgs);
+}
+
+#[test]
+fn no_restatement_when_not_needed_or_disabled() {
+    // Bare answer already: one call.
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![text_response("api.prod.internal:8443")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    assert!(!a.run("Return only the endpoint.").answer_reformatted);
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+
+    // Ordinary coding task with a multi-line summary: one call.
+    let p = ScriptedProvider::new(vec![text_response(EXPLAINED)]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    a.run("Make the function return only even numbers.");
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+
+    // Disabled: one call.
+    let p = ScriptedProvider::new(vec![text_response(EXPLAINED)]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            answer_format_retry: false,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+    );
+    assert_eq!(a.run("Return only the endpoint.").final_answer, EXPLAINED);
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+
+    // No turns left: one call.
+    let p = ScriptedProvider::new(vec![text_response(EXPLAINED)]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            max_turns: 1,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+    );
+    a.run("Return only the endpoint.");
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn undo_covers_only_writes_that_happened_in_memory_sessions_too() {
     let dir = tempfile::tempdir().unwrap();

@@ -59,6 +59,9 @@ OPTIONS:
                             Use a thinking model's reasoning as the answer when it
                             returns no answer text (default: on for local servers)
       --no-instructions     Do not load AGENTS.md / CLAUDE.md instruction files
+      --answer-format-retry <on|off>
+                            When the task asks for only a value and the answer
+                            explains it, ask the model once to restate it (default: on)
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
       --force               (undo) Restore files even if they changed since Whim
@@ -143,6 +146,13 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                     "on" => true,
                     "off" => false,
                     v => return Err(format!("--reasoning-answer expects on or off (got {v:?})")),
+                })
+            }
+            "--answer-format-retry" => {
+                cli.overrides.answer_format_retry = Some(match value(&flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--answer-format-retry expects on or off (got {v:?})")),
                 })
             }
             "--no-persist" => cli.no_persist = true,
@@ -388,6 +398,7 @@ fn build_agent(
         persist: !cli.no_persist,
         test_commands: s.test_commands.clone(),
         reasoning_answer: s.reasoning_answer,
+        answer_format_retry: s.answer_format_retry,
         ..Default::default()
     };
     let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
@@ -953,6 +964,10 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
         if s.reasoning_answer { "on" } else { "off" }
     );
     println!(
+        "answer_format_retry: {}",
+        if s.answer_format_retry { "on" } else { "off" }
+    );
+    println!(
         "presets       : {}",
         PRESETS
             .iter()
@@ -1064,6 +1079,9 @@ mod tests {
         assert_eq!(c.overrides.reasoning_answer, Some(false));
         let c = parse_args(&args(&["run", "--reasoning-answer=on", "x"])).unwrap();
         assert_eq!(c.overrides.reasoning_answer, Some(true));
+        assert!(parse_args(&args(&["run", "--answer-format-retry", "maybe", "x"])).is_err());
+        let c = parse_args(&args(&["run", "--answer-format-retry", "off", "x"])).unwrap();
+        assert_eq!(c.overrides.answer_format_retry, Some(false));
         assert!(parse_args(&args(&["run", "--api-key", "sk-123", "x"])).is_err());
         assert!(parse_args(&args(&["--exec", "maybe"])).is_err());
         assert!(parse_args(&args(&["frobnicate"])).is_err());
