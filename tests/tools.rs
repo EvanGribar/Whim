@@ -471,6 +471,22 @@ fn parity_read_pages_in_200_line_windows() {
 }
 
 #[test]
+fn read_always_advances_even_when_one_line_exceeds_the_page() {
+    let mut fx = Fx::new();
+    fx.limits.max_read_output_bytes = 100;
+    fs::write(
+        fx.path("wide.txt"),
+        format!("{}\nsecond\n", "w".repeat(500)),
+    )
+    .unwrap();
+    let r = fx.run("read", json!({"path": "wide.txt"}));
+    assert!(r.text.starts_with("[wide.txt L1-1/2]"), "{}", r.text);
+    assert!(r.text.ends_with("pass start=2)"), "{}", r.text);
+    let r = fx.run("read", json!({"path": "wide.txt", "start": 2}));
+    assert!(r.text.contains("2: second"), "{}", r.text);
+}
+
+#[test]
 fn only_read_only_tools_can_run_concurrently() {
     let fx = Fx::new();
     fs::write(fx.ws.root().join("f.txt"), "keep\n").unwrap();

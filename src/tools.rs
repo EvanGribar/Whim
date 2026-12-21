@@ -138,6 +138,8 @@ pub struct Limits {
     pub max_edit_bytes: u64,
     /// Default number of lines `read` returns.
     pub read_lines: usize,
+    /// Largest page `read` returns; it ends at a line boundary. The agent lowers
+    /// this to fit its context budget.
     pub max_read_output_bytes: usize,
     pub max_line_chars: usize,
     /// Files larger than this are counted but their total line count is not computed.
@@ -752,7 +754,8 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
                 ""
             };
             let entry = format!("{total}: {}{marker}\n", line.text);
-            if out.len() + entry.len() > env.limits.max_read_output_bytes {
+            // Always show at least one line, so "pass start=N" makes progress.
+            if !out.is_empty() && out.len() + entry.len() > env.limits.max_read_output_bytes {
                 capped = true;
             } else {
                 out.push_str(&entry);

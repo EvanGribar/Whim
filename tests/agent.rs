@@ -318,15 +318,11 @@ fn spilled_output_activates_read_obs_and_is_retrievable() {
         .collect();
     fs::write(dir.path().join("big.txt"), &big).unwrap();
     let p = ScriptedProvider::new(vec![
-        tool_response(vec![call(
-            "c1",
-            "read",
-            json!({"path": "big.txt", "start": 1, "end": 400}),
-        )]),
+        tool_response(vec![call("c1", "find", json!({"pattern": "row"}))]),
         tool_response(vec![call(
             "c2",
             "read_obs",
-            json!({"id": "obs_0001", "start": 300, "end": 301}),
+            json!({"id": "obs_0001", "start": 50, "end": 60}),
         )]),
         text_response("done"),
     ]);
@@ -345,7 +341,98 @@ fn spilled_output_activates_read_obs_and_is_retrievable() {
         spilled.len()
     );
     let reread = reqs[2].0.last().unwrap().content.clone().unwrap();
-    assert!(reread.contains("row 0299"), "{reread}");
+    assert!(reread.contains("row 0055"), "{reread}");
+}
+
+/// Three files of about 5 KB each: over the generic inline limit, under one page.
+fn write_modules(dir: &std::path::Path) {
+    for name in ["a.py", "b.py", "c.py"] {
+        let body: String = (1..=120)
+            .map(|i| format!("{name} line {i:04} {}\n", "x".repeat(24)))
+            .collect();
+        fs::write(dir.join(name), body).unwrap();
+    }
+}
+
+#[test]
+fn a_page_of_source_reaches_the_model_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    write_modules(dir.path());
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "read", json!({"path": "a.py"}))]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    assert_eq!(a.run("read it").status, Status::Completed);
+    let reqs = p.requests.lock().unwrap();
+    let seen = reqs[1].0.last().unwrap().content.clone().unwrap();
+    assert!(seen.len() > AgentConfig::default().inline_obs_limit);
+    for i in 1..=120 {
+        assert!(seen.contains(&format!("a.py line {i:04}")), "line {i}");
+    }
+    assert!(!seen.contains("obs_0001"), "{seen}");
+}
+
+#[test]
+fn long_reads_page_at_a_line_boundary_that_fits_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let body: String = (1..=200)
+        .map(|i| format!("row {i:04} {}\n", "z".repeat(90)))
+        .collect();
+    fs::write(dir.path().join("wide.txt"), body).unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call(
+            "c1",
+            "read",
+            json!({"path": "wide.txt", "start": 1, "end": 200}),
+        )]),
+        text_response("done"),
+    ]);
+    let cfg = AgentConfig::default();
+    let page = cfg.budget.max_tokens / 2;
+    let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
+    a.run("read it");
+    let reqs = p.requests.lock().unwrap();
+    let seen = reqs[1].0.last().unwrap().content.clone().unwrap();
+    assert!(seen.len() <= page + 100, "{}", seen.len());
+    let last = seen.lines().filter(|l| l.contains(": row ")).count();
+    assert!(seen.contains(&format!("row {last:04}")), "{seen}");
+    assert!(
+        seen.ends_with(&format!("pass start={})", last + 1)),
+        "{seen}"
+    );
+}
+
+#[test]
+fn many_reads_in_one_turn_cannot_fill_the_context() {
+    let dir = tempfile::tempdir().unwrap();
+    write_modules(dir.path());
+    let reads = ["a.py", "b.py", "c.py"]
+        .iter()
+        .map(|f| call(f, "read", json!({"path": f})))
+        .collect();
+    let p = ScriptedProvider::new(vec![
+        tool_response(reads),
+        tool_response(vec![call("again", "read", json!({"path": "c.py"}))]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    a.run("read them");
+    let reqs = p.requests.lock().unwrap();
+    let texts = tool_texts(&reqs[2].0);
+    let spilled: Vec<bool> = texts.iter().map(|(_, t)| t.contains("obs_0")).collect();
+    // The third read of the turn exceeds the allowance; the next turn starts fresh.
+    assert_eq!(spilled, [false, false, true, false]);
 }
 
 #[test]

@@ -93,6 +93,10 @@ files read or changed and what changed; commands run and their results (exact er
 that still matter); the current state; and the remaining next steps. Use short bullet points. \
 Do not call tools.";
 
+/// Bounds in bytes for one page of `read` output.
+const MIN_READ_PAGE: usize = 4_000;
+const MAX_READ_PAGE: usize = 16_000;
+
 const UNKNOWN_RESULT: &str = "[whim] result unknown: the session ended before this tool call finished. \
 Verify the workspace state before retrying it.";
 
@@ -257,6 +261,8 @@ pub struct Agent {
     checkpoints: Checkpoints,
     pending_note: Option<String>,
     calibration: Calibration,
+    /// Bytes of `read` output kept whole in the current turn.
+    inline_read_bytes: usize,
 }
 
 /// Estimated prompt size against the budget, for display.
@@ -378,6 +384,7 @@ impl Agent {
             observer: None,
             restored_active: Vec::new(),
             calibration: Calibration::default(),
+            inline_read_bytes: 0,
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
             config,
@@ -727,6 +734,7 @@ impl Agent {
         let mut length_continuations = 0u32;
 
         'turns: for turn in 1..=self.config.max_turns {
+            self.inline_read_bytes = 0;
             r.turns = turn;
             if self.cancel.load(Ordering::SeqCst) {
                 r.status = Status::Interrupted;
@@ -1224,9 +1232,10 @@ impl Agent {
 
         let mut outputs: Vec<Option<ToolOutput>> = vec![None; batch.len()];
         let workers = self.config.max_parallel_tools.min(runnable.len()).max(1);
+        let limits = self.tool_limits();
         let env = ToolEnv {
             ws: &self.ws,
-            limits: &self.config.limits,
+            limits: &limits,
             obs: &self.obs,
             cancel: Some(&self.cancel),
         };
@@ -1340,9 +1349,10 @@ impl Agent {
             name: &tc.name,
             args: &tc.arguments,
         });
+        let limits = self.tool_limits();
         let env = ToolEnv {
             ws: &self.ws,
-            limits: &self.config.limits,
+            limits: &limits,
             obs: &self.obs,
             cancel: Some(&self.cancel),
         };
@@ -1399,6 +1409,26 @@ impl Agent {
         self.finish_tool(turn, tc, out, fs_changed, halt)
     }
 
+    /// Tool limits, with `read` pages sized to about an eighth of the context
+    /// budget (at roughly 4 bytes per token).
+    fn tool_limits(&self) -> Limits {
+        let mut limits = self.config.limits.clone();
+        let page = (self.config.budget.max_tokens / 2).clamp(MIN_READ_PAGE, MAX_READ_PAGE);
+        limits.max_read_output_bytes = limits.max_read_output_bytes.min(page);
+        limits
+    }
+
+    /// `read` already returns a bounded page that says how to get the next one.
+    /// Cutting a hole in it makes the model fetch the same lines again, so pages
+    /// stay whole until one turn has read about a quarter of the context budget.
+    fn keep_read_whole(&mut self, tool: &str, text: &str) -> bool {
+        if tool != "read" || self.inline_read_bytes + text.len() > self.config.budget.max_tokens {
+            return false;
+        }
+        self.inline_read_bytes += text.len();
+        true
+    }
+
     /// Everything after a tool ran: redaction, verification, UI, spilling, loop
     /// guard and logging. Returns the text that goes back to the model.
     fn finish_tool(
@@ -1417,7 +1447,11 @@ impl Agent {
             output: &out,
         });
 
-        let (mut ctx_text, obs_id) = self.obs.maybe_spill(&out.text);
+        let (mut ctx_text, obs_id) = if self.keep_read_whole(&tc.name, &out.text) {
+            (out.text.clone(), None)
+        } else {
+            self.obs.maybe_spill(&out.text)
+        };
         if obs_id.is_some() && !self.registry.is_active("read_obs") {
             // Make the retrieval tool visible from the next request onward.
             self.registry.activate(&["read_obs".to_string()]);
