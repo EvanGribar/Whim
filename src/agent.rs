@@ -11,6 +11,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::checkpoint::{Checkpoint, Checkpoints, UndoReport};
 use crate::context::{ContextBudget, ObservationStore};
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
@@ -134,6 +135,9 @@ struct Transcript {
     session_id: String,
     messages: Vec<Message>,
     active_tools: Vec<String>,
+    /// Note for the model to read with the next task (e.g. after an undo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_note: Option<String>,
 }
 
 /// Session IDs become directory names, so only a conservative alphabet is allowed.
@@ -160,6 +164,8 @@ pub struct Agent {
     redactor: Redactor,
     cancel: Arc<AtomicBool>,
     observer: Option<Observer>,
+    checkpoints: Checkpoints,
+    pending_note: Option<String>,
 }
 
 fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
@@ -254,6 +260,7 @@ impl Agent {
             session_dir.as_ref().map(|d| d.join("obs")),
             config.inline_obs_limit,
         );
+        let checkpoint_dir = session_dir.as_ref().map(|d| d.join("checkpoints"));
         let mut agent = Self {
             ws,
             provider,
@@ -268,6 +275,8 @@ impl Agent {
             redactor,
             cancel: Arc::new(AtomicBool::new(false)),
             observer: None,
+            checkpoints: Checkpoints::open(checkpoint_dir),
+            pending_note: None,
             config,
         };
         if resume.is_some() {
@@ -299,6 +308,28 @@ impl Agent {
 
     pub fn active_tools(&self) -> Vec<&'static str> {
         self.registry.names(true)
+    }
+
+    /// File changes that `undo` can revert, oldest first.
+    pub fn checkpoints(&self) -> Vec<&Checkpoint> {
+        self.checkpoints.list()
+    }
+
+    /// Revert the file changes Whim's `edit`/`write` tools made in the most
+    /// recent task that changed files. The model is told with the next task.
+    pub fn undo(&mut self, force: bool) -> Result<UndoReport, String> {
+        let r = self.checkpoints.undo(&self.ws, force)?;
+        self.events.emit(
+            "undo",
+            json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force}),
+        );
+        let note = r.model_note();
+        self.pending_note = Some(match self.pending_note.take() {
+            Some(prev) => format!("{prev}\n{note}"),
+            None => note,
+        });
+        self.persist_transcript();
+        Ok(r)
     }
 
     /// Forget the conversation (keeps the session's log and permissions).
@@ -333,6 +364,7 @@ impl Agent {
         msgs[0] = Message::system(self.config.system_prompt.clone());
         self.messages = msgs;
         self.registry.activate(&t.active_tools);
+        self.pending_note = t.pending_note;
         self.events
             .emit("session_resume", json!({"messages": self.messages.len()}));
         Ok(())
@@ -358,6 +390,7 @@ impl Agent {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+            pending_note: self.pending_note.clone(),
         };
         if let Ok(data) = serde_json::to_vec(&t) {
             let _ = fileio::atomic_write(&self.ws, &dir.join("transcript.json"), &data);
@@ -370,7 +403,12 @@ impl Agent {
         let t0 = Instant::now();
         self.cancel.store(false, Ordering::SeqCst);
         self.verify.reset();
-        self.messages.push(Message::user(task));
+        self.checkpoints.begin(task);
+        let content = match self.pending_note.take() {
+            Some(note) => format!("{note}\n\n{task}"),
+            None => task.to_string(),
+        };
+        self.messages.push(Message::user(content));
         self.events.emit(
             "task",
             json!({"task": task, "workspace": self.ws.root().display().to_string()}),
@@ -650,9 +688,34 @@ impl Agent {
             }
             _ => None,
         };
-        let mut out = self
-            .registry
-            .execute(&env, &mut self.permissions, &tc.name, &tc.arguments);
+        // Save the original of a file before Whim's own tools first change it,
+        // so the task can be undone. If it cannot be saved, the change is refused.
+        let write_target = match (
+            tc.name.as_str(),
+            tc.arguments.get("path").and_then(Value::as_str),
+        ) {
+            ("edit" | "write", Some(p)) => self.ws.resolve(p).ok(),
+            _ => None,
+        };
+        let checkpoint_err = write_target
+            .as_ref()
+            .and_then(|real| self.checkpoints.before_write(&self.ws, real).err());
+        let mut out = match checkpoint_err {
+            Some(e) => ToolOutput::err(ErrorClass::Io, format!("error: {e}; file not changed")),
+            None => self
+                .registry
+                .execute(&env, &mut self.permissions, &tc.name, &tc.arguments),
+        };
+        if let Some(real) = &write_target {
+            if out.mutated {
+                self.checkpoints.after_write(&self.ws, real);
+            } else {
+                self.checkpoints.cancel_write(real, &self.ws);
+            }
+        }
+        if tc.name == "exec" && out.exit_code.is_some() {
+            self.checkpoints.note_command(&self.ws);
+        }
         let fs_changed =
             fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
         out.text = self.redactor.text(&out.text);

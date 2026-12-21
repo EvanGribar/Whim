@@ -810,3 +810,53 @@ fn reasoning_only_answer_is_not_used_when_disabled() {
     assert!(events.iter().any(|e| e["type"] == "reasoning_only_answer"));
     assert!(!events.iter().any(|e| e["type"] == "answer_from_reasoning"));
 }
+
+#[test]
+fn undo_covers_only_writes_that_happened_in_memory_sessions_too() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "v0\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call(
+            "c1",
+            "write",
+            json!({"path": "a.txt", "content": "denied\n"}),
+        )]),
+        text_response("could not write"),
+        tool_response(vec![call(
+            "c2",
+            "edit",
+            json!({"path": "a.txt", "old": "v0", "new": "v1"}),
+        )]),
+        text_response("edited"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::new(Mode::Deny, Mode::Deny),
+    );
+    a.run("try to write");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v0\n"
+    );
+    assert!(a.checkpoints().is_empty());
+    assert!(a.undo(false).is_err());
+
+    a.permissions.write = Mode::Allow;
+    a.run("edit it");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v1\n"
+    );
+    assert_eq!(a.checkpoints().len(), 1);
+    let r = a.undo(false).unwrap();
+    assert_eq!(r.task, "edit it");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v0\n"
+    );
+}

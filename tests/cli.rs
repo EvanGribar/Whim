@@ -273,3 +273,79 @@ fn continue_and_resume_pick_the_most_recent_session() {
     assert!(err.contains("resumed: 2 earlier task(s)"), "{err}");
     assert!(err.contains("last task: third task") && err.contains("last answer: three"));
 }
+
+#[test]
+fn undo_reverts_the_last_task_and_tells_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app.txt");
+    std::fs::write(&app, "colour\n").unwrap();
+    let tool = |id: &str, name: &str, args: Value| {
+        completion(
+            json!({"content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}),
+        )
+    };
+    let base = fake_server(vec![
+        tool(
+            "1",
+            "edit",
+            json!({"path": "app.txt", "old": "colour", "new": "color"}),
+        ),
+        tool(
+            "2",
+            "write",
+            json!({"path": "notes/new.txt", "content": "hi\n"}),
+        ),
+        completion(json!({"content": "Done."})),
+    ]);
+    let out = whim(
+        dir.path(),
+        &[
+            "run",
+            "--base-url",
+            &base,
+            "--no-stream",
+            "--json",
+            "fix it",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&app).unwrap(), "color\n");
+
+    // A user edit after Whim's blocks undo until --force.
+    std::fs::write(&app, "colr\n").unwrap();
+    let blocked = whim(dir.path(), &["undo", "--base-url", &base]);
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("app.txt"));
+    assert!(dir.path().join("notes/new.txt").exists());
+
+    let undo = whim(dir.path(), &["undo", "--force", "--base-url", &base]);
+    let err = String::from_utf8_lossy(&undo.stderr);
+    assert!(undo.status.success(), "{err}");
+    assert!(
+        err.contains("restored app.txt") && err.contains("removed notes/new.txt"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&app).unwrap(), "colour\n");
+    assert!(!dir.path().join("notes/new.txt").exists());
+    let again = whim(dir.path(), &["undo", "--base-url", &base]);
+    assert!(String::from_utf8_lossy(&again.stderr).contains("nothing to undo"));
+
+    let (url, seen) = fake_server_capturing(vec![completion(json!({"content": "ok"}))]);
+    let out = whim(
+        dir.path(),
+        &["continue", "--base-url", &url, "--json", "what now?"],
+    );
+    assert!(out.status.success());
+    let reqs = seen.lock().unwrap();
+    let msgs = reqs[0]["messages"].as_array().unwrap();
+    let last = msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        last.starts_with("[whim] The user undid the file changes from the earlier task \"fix it\""),
+        "{last}"
+    );
+    assert!(last.ends_with("what now?"));
+}

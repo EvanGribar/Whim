@@ -30,6 +30,8 @@ USAGE:
   whim resume [SESSION] [TASK]     Continue a saved session (chat if no TASK);
                                    without SESSION, the most recent one
   whim continue [TASK]             Continue the most recent session
+  whim undo [SESSION] [--force]    Revert the file changes of a session's last task
+                                   that changed files (default: most recent session)
   whim sessions [-w DIR]           List saved sessions, most recent last
   whim inspect <SESSION> [--json]  Summarize a session's event log
   whim tools [--json]              Show tool schemas and static prompt size
@@ -59,6 +61,8 @@ OPTIONS:
       --no-instructions     Do not load AGENTS.md / CLAUDE.md instruction files
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
+      --force               (undo) Restore files even if they changed since Whim
+                            edited them
   -h, --help                Show this help
   -V, --version             Show version
 
@@ -79,6 +83,7 @@ pub struct Cli {
     pub overrides: Overrides,
     pub no_persist: bool,
     pub json: bool,
+    pub force: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -92,7 +97,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli::default();
     let mut it = args.iter().peekable();
     let commands = [
-        "chat", "run", "resume", "continue", "sessions", "inspect", "tools", "config",
+        "chat", "run", "resume", "continue", "undo", "sessions", "inspect", "tools", "config",
     ];
     let mut rest_is_task = false;
     while let Some(arg) = it.next() {
@@ -143,6 +148,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--no-persist" => cli.no_persist = true,
             "--no-instructions" => cli.overrides.no_instructions = true,
             "--json" => cli.json = true,
+            "--force" => cli.force = true,
             "--" => rest_is_task = true,
             f if f.starts_with('-') && f != "-" => return Err(format!("unknown option {f}")),
             _ => {
@@ -593,13 +599,29 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             match parts.next().unwrap_or("") {
                 "exit" | "quit" | "q" => return Ok(0),
                 "help" => eprintln!(
-                    "/exit  quit\n/reset  clear the conversation\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
+                    "/exit  quit\n/reset  clear the conversation\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
                 ),
                 "reset" => {
                     agent.reset();
                     eprintln!("conversation cleared");
                 }
                 "tools" => eprintln!("{}", agent.active_tools().join(", ")),
+                "undo" => {
+                    let force = parts.next() == Some("--force");
+                    match agent.undo(force) {
+                        Ok(r) => eprintln!("{}", undo_summary(&r)),
+                        Err(e) => eprintln!("{}", style.yellow(&e)),
+                    }
+                }
+                "checkpoints" => {
+                    let cps = agent.checkpoints();
+                    if cps.is_empty() {
+                        eprintln!("no file changes to undo");
+                    }
+                    for cp in cps {
+                        eprintln!("{}  {} file(s)  {}", cp.id, cp.files.len(), cp.task);
+                    }
+                }
                 "sessions" => {
                     for line in session_lines(&sessions_dir(cli)) {
                         eprintln!("{line}");
@@ -677,6 +699,36 @@ fn resume_recap(messages: &[crate::message::Message]) -> Vec<String> {
         None => out.push("last answer: (none; the task did not finish)".into()),
     }
     out
+}
+
+fn undo_summary(r: &crate::checkpoint::UndoReport) -> String {
+    let mut s = format!("undid \"{}\":", r.task);
+    if !r.restored.is_empty() {
+        s.push_str(&format!(" restored {}", r.restored.join(", ")));
+    }
+    if !r.removed.is_empty() {
+        s.push_str(&format!(" removed {}", r.removed.join(", ")));
+    }
+    if r.commands > 0 {
+        s.push_str(&format!(
+            "\nnote: {} shell command(s) ran during that task; files they changed were not restored",
+            r.commands
+        ));
+    }
+    s
+}
+
+fn cmd_undo(cli: &Cli) -> Result<i32, String> {
+    let id = match cli.positional.first() {
+        Some(id) if valid_session_id(id) => id.clone(),
+        Some(id) => return Err(format!("invalid session id {id:?}")),
+        None => latest_session(cli)?,
+    };
+    let s = load_settings(cli)?;
+    let mut agent = build_agent(cli, &s, Some(&id), false)?;
+    let r = agent.undo(cli.force)?;
+    eprintln!("{}", undo_summary(&r));
+    Ok(0)
 }
 
 struct SessionInfo {
@@ -951,6 +1003,7 @@ pub fn main_with(args: &[String]) -> i32 {
                 cmd_run(&cli, Some(&id), &cli.positional)
             }
         }),
+        "undo" => cmd_undo(&cli),
         "sessions" => cmd_sessions(&cli),
         "inspect" => cmd_inspect(&cli),
         "tools" => cmd_tools(&cli),

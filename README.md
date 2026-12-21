@@ -42,6 +42,7 @@ whim run --json "..."                 # machine-readable result
 whim sessions                         # list saved sessions, most recent last
 whim continue                         # pick up the most recent session (or: whim continue "next task")
 whim resume <session-id>              # continue a specific one (no id: the most recent)
+whim undo                             # revert the file changes of the last task (most recent session)
 whim inspect <session-id>             # tokens, cache hits, guard interventions, unfinished tools
 whim tools                            # tool schemas and static prompt size
 whim config                           # effective settings
@@ -107,6 +108,13 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Resume: `whim continue` or `whim resume` reopens the most recent session (by last activity) with its full conversation; the interactive session then shows how many tasks it holds, the last task and the start of the last answer. `/sessions` lists saved sessions from inside a chat. Tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
 - No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
 
+**Undo**
+
+Before Whim's `edit` or `write` tool first changes a file in a task, the file's original content (or the fact that it did not exist) is saved in the session (`.whim/sessions/<id>/checkpoints/`, kept across resume). `/undo` in a chat, or `whim undo [SESSION]`, restores the files of the most recent task that changed files: edited files get their original content back and files the task created are removed. Run it again to step further back; `/checkpoints` lists what can be undone. The model is told about the undo with the next task, so it does not assume its edits are still there.
+- If a file changed after Whim last wrote it (you edited it, or a shell command did), undo changes nothing and names the file; `--force` restores it anyway.
+- Changes made by shell commands are not tracked or restored. Undo says how many commands ran during the task.
+- An edit is refused if its original cannot be saved, so every change Whim's file tools make can be undone.
+
 **Instruction files**
 
 Whim adds project instruction files to the system prompt, the same files other coding agents read:
@@ -146,6 +154,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
 - No MCP, plugins, subagents, or parallel tool execution yet.
+- Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands.
 
 ## Measurements so far
 
