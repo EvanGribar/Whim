@@ -187,6 +187,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - Automated tests use a scripted provider and in-process HTTP servers. No specific provider, hosted or local, has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
+- After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Raw reasoning text from thinking models is never displayed. Interactive terminals show a self-erasing progress line (phase, estimated token count, and elapsed time) while waiting or thinking; non-interactive stderr, `--json` mode, and `TERM=dumb` omit it.
 - No plugins or subagents yet. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation); see [docs/MCP.md](docs/MCP.md).
 - Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands or MCP tools.
