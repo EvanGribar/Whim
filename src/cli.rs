@@ -48,7 +48,8 @@ OPTIONS:
       --write <MODE>        File edits: allow | ask | deny (default: allow)
       --max-turns <N>       Model turns per task (default: 16)
       --max-tokens <N>      Max completion tokens per turn (default: 1024)
-      --context-budget <N>  Prompt token budget before compaction (default: 12288)
+      --context-budget <N>  Prompt token budget; older history is compacted to
+                            stay under it (default: 12288)
       --test-cmd <PREFIX>   Also count commands starting with PREFIX as test runs
                             when reporting verification (repeatable)
       --temperature <F>     Sampling temperature (default: 0)
@@ -686,11 +687,49 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             match parts.next().unwrap_or("") {
                 "exit" | "quit" | "q" => return Ok(0),
                 "help" => eprintln!(
-                    "/exit  quit\n/reset  clear the conversation\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
+                    "/exit  quit\n/reset  clear the conversation\n/context  show how full the context window is\n/compact [focus]  replace the conversation with a model-written summary\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
                 ),
                 "reset" => {
                     agent.reset();
                     eprintln!("conversation cleared");
+                }
+                "context" => {
+                    let u = agent.context_usage();
+                    eprintln!(
+                        "~{} of {} tokens ({}%), {} messages; estimate scale {:.2} from provider usage",
+                        u.estimated_tokens,
+                        u.budget_tokens,
+                        u.estimated_tokens * 100 / u.budget_tokens.max(1),
+                        u.messages,
+                        u.scale
+                    );
+                }
+                "compact" => {
+                    let focus = cmd.trim_start_matches("compact").trim();
+                    eprintln!("{}", style.dim("summarizing the conversation..."));
+                    let slot = install_interrupt_handler();
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent.cancel_handle());
+                    let res = agent.summarize_history((!focus.is_empty()).then_some(focus));
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    match res {
+                        Ok(rep) => eprintln!(
+                            "conversation replaced by a summary: ~{} -> ~{} tokens",
+                            rep.tokens_before, rep.tokens_after
+                        ),
+                        Err(e) if e.ends_with("interrupted") => eprintln!("{e}"),
+                        Err(e) => {
+                            // Fall back to deterministic compaction, which needs no model call.
+                            let rep = agent.compact_now();
+                            if rep.changed() {
+                                eprintln!(
+                                    "{e}; compacted old steps instead: ~{} -> ~{} tokens",
+                                    rep.tokens_before, rep.tokens_after
+                                );
+                            } else {
+                                eprintln!("{e}");
+                            }
+                        }
+                    }
                 }
                 "tools" => eprintln!("{}", agent.active_tools().join(", ")),
                 "undo" => {
