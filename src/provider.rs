@@ -514,6 +514,25 @@ pub fn is_loopback_url(url: &str) -> bool {
 pub struct OpenAiProvider {
     cfg: OpenAiConfig,
     agent: ureq::Agent,
+    #[cfg(test)]
+    active_workers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn build_agent(cfg: &OpenAiConfig) -> ureq::Agent {
+    let loopback = is_loopback_url(&cfg.base_url);
+    let mut builder = ureq::Agent::config_builder()
+        // Never follow redirects: they could forward the Authorization header
+        // (and the prompt, which contains workspace code) to another host.
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(cfg.connect_timeout))
+        .timeout_per_read(Some(cfg.read_timeout))
+        .user_agent("whim");
+    if loopback {
+        // Local inference must not be routed through an environment proxy.
+        builder = builder.proxy(None);
+    }
+    builder.build().into()
 }
 
 pub(crate) fn install_crypto_provider() {
@@ -530,21 +549,13 @@ pub(crate) fn install_crypto_provider() {
 impl OpenAiProvider {
     pub fn new(cfg: OpenAiConfig) -> Self {
         install_crypto_provider();
-        let loopback = is_loopback_url(&cfg.base_url);
-        let mut builder = ureq::Agent::config_builder()
-            // Never follow redirects: they could forward the Authorization header
-            // (and the prompt, which contains workspace code) to another host.
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_connect(Some(cfg.connect_timeout))
-            .timeout_per_read(Some(cfg.read_timeout))
-            .user_agent("whim");
-        if loopback {
-            // Local inference must not be routed through an environment proxy.
-            builder = builder.proxy(None);
+        let agent = build_agent(&cfg);
+        Self {
+            cfg,
+            agent,
+            #[cfg(test)]
+            active_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
-        let agent: ureq::Agent = builder.build().into();
-        Self { cfg, agent }
     }
 
     pub fn config(&self) -> &OpenAiConfig {
@@ -597,6 +608,10 @@ fn http_exchange(
     tx: &mpsc::SyncSender<WorkerMsg>,
     stop: &AtomicBool,
 ) -> Result<ModelResponse, ProviderError> {
+    let stopped = || stop.load(Ordering::SeqCst);
+    if stopped() {
+        return Err(ProviderError::Interrupted);
+    }
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let mut req = agent.post(&url).header("Content-Type", "application/json");
     if let Some(key) = cfg.api_key.as_ref().filter(|k| !k.expose().is_empty()) {
@@ -608,9 +623,13 @@ fn http_exchange(
         }
         req = req.header("Authorization", &format!("Bearer {}", key.expose()));
     }
-    let resp = req
-        .send(body)
-        .map_err(|e| ProviderError::Connection(format!("{url}: {e}")))?;
+    let resp = req.send(body).map_err(|e| {
+        if stopped() {
+            ProviderError::Interrupted
+        } else {
+            ProviderError::Connection(format!("{url}: {e}"))
+        }
+    })?;
     let status = resp.status().as_u16();
     let mut reader = resp
         .into_body()
@@ -629,13 +648,16 @@ fn http_exchange(
             detail: OpenAiProvider::read_error_detail(&mut reader),
         });
     }
-    let stopped = || stop.load(Ordering::SeqCst);
 
     if !cfg.stream {
         let mut raw = Vec::new();
-        reader
-            .read_to_end(&mut raw)
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+        reader.read_to_end(&mut raw).map_err(|e| {
+            if stopped() {
+                ProviderError::Interrupted
+            } else {
+                ProviderError::Connection(e.to_string())
+            }
+        })?;
         if stopped() {
             return Err(ProviderError::Interrupted);
         }
@@ -657,8 +679,17 @@ fn http_exchange(
         let n = (&mut lines)
             .take(1 << 20)
             .read_until(b'\n', &mut line)
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| {
+                if stopped() {
+                    ProviderError::Interrupted
+                } else {
+                    ProviderError::Connection(e.to_string())
+                }
+            })?;
         if n == 0 {
+            if stopped() {
+                return Err(ProviderError::Interrupted);
+            }
             break;
         }
         if !line.ends_with(b"\n") && n >= 1 << 20 {
@@ -673,9 +704,16 @@ fn http_exchange(
             // A server that ignored stream=true and returned a plain JSON body.
             if !saw_data && text.starts_with('{') {
                 let mut rest = text.to_string();
-                lines
-                    .read_to_string(&mut rest)
-                    .map_err(|e| ProviderError::Connection(e.to_string()))?;
+                lines.read_to_string(&mut rest).map_err(|e| {
+                    if stopped() {
+                        ProviderError::Interrupted
+                    } else {
+                        ProviderError::Connection(e.to_string())
+                    }
+                })?;
+                if stopped() {
+                    return Err(ProviderError::Interrupted);
+                }
                 let v: Value = serde_json::from_str(&rest)
                     .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
                 return parse_completion(&v).map(mark_repetition);
@@ -731,11 +769,28 @@ pub fn mark_repetition(mut r: ModelResponse) -> ModelResponse {
     r
 }
 
+/// Maximum time to wait for a cancelled HTTP worker thread to finish exiting
+/// after its socket is shut down. Connected sockets unblock within milliseconds;
+/// the bound keeps cancellation responsive even if the worker is blocked in
+/// uninterruptible DNS resolution or a TCP SYN connect.
+const CANCEL_JOIN_GRACE: Duration = Duration::from_millis(500);
+
+#[cfg(test)]
+struct WorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Provider for OpenAiProvider {
     /// The HTTP exchange runs on a worker thread so that cancellation is
     /// observed within ~50 ms even while connecting or while a stream is
-    /// stalled. On cancel the worker is told to stop and abandoned; a worker
-    /// blocked in a socket read exits at its next read or at `read_timeout`.
+    /// stalled. On cancel the underlying `ureq::Agent` is shut down (closing
+    /// its active TCP/TLS socket immediately) and replaced with a fresh agent,
+    /// then the worker thread is joined within a short grace period.
     fn complete(
         &mut self,
         messages: &[Message],
@@ -743,14 +798,24 @@ impl Provider for OpenAiProvider {
         on_text: TextSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelResponse, ProviderError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(ProviderError::Interrupted);
+        }
         let body = serde_json::to_vec(&self.build_payload(messages, tools))
             .map_err(|e| ProviderError::Malformed(e.to_string()))?;
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let (agent, cfg, stop2) = (self.agent.clone(), self.cfg.clone(), stop.clone());
+        #[cfg(test)]
+        let worker_guard = {
+            self.active_workers.fetch_add(1, Ordering::SeqCst);
+            WorkerGuard(self.active_workers.clone())
+        };
         let worker = std::thread::Builder::new()
             .name("whim-http".into())
             .spawn(move || {
+                #[cfg(test)]
+                let _guard = worker_guard;
                 let r = http_exchange(&agent, &cfg, &body, &tx, &stop2);
                 let _ = tx.send(WorkerMsg::Done(r));
             })
@@ -761,6 +826,28 @@ impl Provider for OpenAiProvider {
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 stop.store(true, Ordering::SeqCst);
+                let old_agent = std::mem::replace(&mut self.agent, build_agent(&self.cfg));
+                old_agent.shutdown();
+                let deadline = Instant::now() + CANCEL_JOIN_GRACE;
+                let mut worker_finished = false;
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(remaining) {
+                        Ok(WorkerMsg::Done(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            worker_finished = true;
+                            break;
+                        }
+                        Ok(WorkerMsg::Text(_) | WorkerMsg::Progress(_)) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                drop(rx);
+                if worker_finished {
+                    let _ = worker.join();
+                }
                 return Err(ProviderError::Interrupted);
             }
             if last_emit.elapsed() >= PROGRESS_INTERVAL {
@@ -777,6 +864,7 @@ impl Provider for OpenAiProvider {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = worker.join();
                     return Err(ProviderError::Connection(
                         "request thread ended unexpectedly".into(),
                     ));
@@ -1042,5 +1130,120 @@ mod tests {
         assert!(!is_loopback_url("https://api.openai.com/v1"));
         assert!(!is_loopback_url("http://127.0.0.1.evil.com/v1"));
         assert!(!is_loopback_url("http://localhost@evil.com/v1"));
+    }
+
+    #[test]
+    fn cancel_during_stalled_stream_joins_worker_and_closes_socket() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = mpsc::channel::<Instant>();
+        let server = std::thread::spawn(move || {
+            // Connection 1: send partial SSE chunk, then wait for client to close.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let partial = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            );
+            stream.write_all(partial.as_bytes()).unwrap();
+            let _ = stream.flush();
+            let mut buf = [0u8; 64];
+            let _ = reader.read(&mut buf);
+            let _ = closed_tx.send(Instant::now());
+
+            // Connection 2: verify the provider's replacement agent still works.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let ok = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            stream.write_all(ok.as_bytes()).unwrap();
+            let _ = stream.flush();
+        });
+
+        let mut p = OpenAiProvider::new(OpenAiConfig {
+            base_url: format!("http://{addr}/v1"),
+            stream: true,
+            ..Default::default()
+        });
+        let cancel = AtomicBool::new(false);
+        let mut cancel_at: Option<Instant> = None;
+        let mut shown = String::new();
+        let res = p.complete(
+            &[Message::user("hi")],
+            &[],
+            &mut |ev| {
+                if let StreamEvent::Text(t) = ev {
+                    shown.push_str(t);
+                    if shown == "partial" && cancel_at.is_none() {
+                        cancel_at = Some(Instant::now());
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            },
+            Some(&cancel),
+        );
+        let cancel_at = cancel_at.expect("partial chunk should have triggered cancel");
+        assert_eq!(res, Err(ProviderError::Interrupted));
+        assert_eq!(
+            p.active_workers.load(Ordering::SeqCst),
+            0,
+            "worker thread must be joined before complete() returns"
+        );
+        assert!(
+            cancel_at.elapsed() < Duration::from_millis(500),
+            "cancel took {:?}",
+            cancel_at.elapsed()
+        );
+        let closed_at = closed_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("server must observe connection close promptly");
+        assert!(
+            closed_at.saturating_duration_since(cancel_at) < Duration::from_millis(500),
+            "server observed close after {:?}",
+            closed_at.saturating_duration_since(cancel_at)
+        );
+
+        let follow_up = p
+            .complete(&[Message::user("again")], &[], &mut |_| {}, None)
+            .expect("provider must remain usable after cancel");
+        assert_eq!(follow_up.content, "recovered");
+        assert_eq!(p.active_workers.load(Ordering::SeqCst), 0);
+        server.join().unwrap();
     }
 }
