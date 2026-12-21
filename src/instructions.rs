@@ -163,7 +163,10 @@ fn read_file(path: &Path, bound: Option<&Path>, budget: usize) -> ReadOutcome {
 }
 
 fn display_path(workspace: &Path, path: &Path) -> String {
-    match path.strip_prefix(workspace) {
+    // Compare canonical paths: the workspace is canonical, and on macOS a temp
+    // or config path under /var is really /private/var.
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    match real.strip_prefix(workspace) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
         Err(_) => path.to_string_lossy().into_owned(),
     }
@@ -296,6 +299,20 @@ mod tests {
         let ins = load(&root, None);
         assert!(ins.is_empty());
         assert_eq!(ins.skipped.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_reached_through_a_symlink_display_relative_to_the_workspace() {
+        // macOS temp dirs live under /var, a symlink to /private/var.
+        let dir = tempfile::tempdir().unwrap();
+        let root = canon(dir.path());
+        fs::create_dir_all(root.join("ws")).unwrap();
+        std::os::unix::fs::symlink(root.join("ws"), root.join("link")).unwrap();
+        fs::write(root.join("ws/AGENTS.md"), "rules").unwrap();
+        let ins = load(&root.join("ws"), Some(&root.join("link/AGENTS.md")));
+        assert_eq!(ins.files.len(), 1);
+        assert_eq!(ins.files[0].display, "AGENTS.md");
     }
 
     #[cfg(unix)]
