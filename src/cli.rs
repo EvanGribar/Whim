@@ -4,6 +4,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -16,7 +17,7 @@ use crate::events::{load_events, summarize};
 use crate::instructions::{self, Instructions};
 use crate::mcp;
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
-use crate::provider::{OpenAiConfig, OpenAiProvider};
+use crate::provider::{OpenAiConfig, OpenAiProvider, Progress};
 use crate::redact::Redactor;
 use crate::text;
 use crate::tools::{ToolOutput, default_registry};
@@ -52,7 +53,8 @@ OPTIONS:
       --no-mcp              Do not start MCP servers
       --max-turns <N>       Model turns per task (default: 16)
       --max-tokens <N>      Max completion tokens per turn (default: 1024)
-      --context-budget <N>  Prompt token budget before compaction (default: 12288)
+      --context-budget <N>  Prompt token budget; older history is compacted to
+                            stay under it (default: 12288)
       --test-cmd <PREFIX>   Also count commands starting with PREFIX as test runs
                             when reporting verification (repeatable)
       --temperature <F>     Sampling temperature (default: 0)
@@ -220,6 +222,66 @@ impl Style {
     }
     fn green(&self, s: &str) -> String {
         self.paint("32", s)
+    }
+}
+
+/// A one-line, self-erasing "still working" indicator on stderr. It shows the
+/// phase, an estimated token count and elapsed time, never reasoning text.
+struct Indicator {
+    enabled: bool,
+    shown: bool,
+    started: Option<Instant>,
+}
+
+impl Indicator {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            shown: false,
+            started: None,
+        }
+    }
+
+    fn draw(&mut self, style: &Style, p: Progress) {
+        if !self.enabled {
+            return;
+        }
+        let started = *self.started.get_or_insert_with(Instant::now);
+        eprint!(
+            "\r\x1b[2K{}",
+            style.dim(&progress_text(p, started.elapsed()))
+        );
+        let _ = io::stderr().flush();
+        self.shown = true;
+    }
+
+    fn clear(&mut self) {
+        if self.shown {
+            eprint!("\r\x1b[2K");
+            let _ = io::stderr().flush();
+            self.shown = false;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.clear();
+        self.started = None;
+    }
+}
+
+fn progress_text(p: Progress, elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    // Same ~4 bytes/token estimate the CLI uses elsewhere.
+    let tok = |b: usize| (b / 4).max(1);
+    if p.tool_bytes > 0 {
+        format!(
+            "  writing tool call… ~{} tokens, {secs}s",
+            tok(p.tool_bytes)
+        )
+    } else if p.reasoning_bytes > 0 {
+        format!("  thinking… ~{} tokens, {secs}s", tok(p.reasoning_bytes))
+    } else {
+        format!("  waiting for model… {secs}s")
     }
 }
 
@@ -434,37 +496,52 @@ fn build_agent(
     if interactive_ui {
         let style = Style::new();
         let mut at_line_start = true;
-        agent.set_observer(Box::new(move |ev| match ev {
-            UiEvent::Text(t) => {
-                print!("{t}");
-                let _ = io::stdout().flush();
-                at_line_start = t.ends_with('\n');
+        let mut ind = Indicator::new(
+            io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"),
+        );
+        agent.set_observer(Box::new(move |ev| {
+            // Anything else printed first removes the progress line.
+            if !matches!(ev, UiEvent::Generating(_)) {
+                ind.clear();
             }
-            UiEvent::ToolStart { name, args } => {
-                if !at_line_start {
-                    println!();
-                    at_line_start = true;
-                }
-                eprintln!(
-                    "{}",
-                    style.dim(&format!("  → {}", tool_summary(name, args)))
-                );
-            }
-            UiEvent::ToolEnd { output, .. } => {
-                let line = format!("    {}", result_summary(output));
-                eprintln!(
-                    "{}",
-                    if output.ok {
-                        style.dim(&line)
-                    } else {
-                        style.red(&line)
+            match ev {
+                UiEvent::Generating(p) => {
+                    if at_line_start {
+                        ind.draw(&style, p);
                     }
-                );
+                }
+                UiEvent::GenerationDone => ind.reset(),
+                UiEvent::Text(t) => {
+                    print!("{t}");
+                    let _ = io::stdout().flush();
+                    at_line_start = t.ends_with('\n');
+                }
+                UiEvent::ToolStart { name, args } => {
+                    if !at_line_start {
+                        println!();
+                        at_line_start = true;
+                    }
+                    eprintln!(
+                        "{}",
+                        style.dim(&format!("  → {}", tool_summary(name, args)))
+                    );
+                }
+                UiEvent::ToolEnd { output, .. } => {
+                    let line = format!("    {}", result_summary(output));
+                    eprintln!(
+                        "{}",
+                        if output.ok {
+                            style.dim(&line)
+                        } else {
+                            style.red(&line)
+                        }
+                    );
+                }
+                UiEvent::Notice(n) => eprintln!(
+                    "{}",
+                    style.yellow(&format!("  {}", n.lines().next().unwrap_or("")))
+                ),
             }
-            UiEvent::Notice(n) => eprintln!(
-                "{}",
-                style.yellow(&format!("  {}", n.lines().next().unwrap_or("")))
-            ),
         }));
     }
     Ok(agent)
@@ -709,11 +786,49 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             match parts.next().unwrap_or("") {
                 "exit" | "quit" | "q" => return Ok(0),
                 "help" => eprintln!(
-                    "/exit  quit\n/reset  clear the conversation\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
+                    "/exit  quit\n/reset  clear the conversation\n/context  show how full the context window is\n/compact [focus]  replace the conversation with a model-written summary\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
                 ),
                 "reset" => {
                     agent.reset();
                     eprintln!("conversation cleared");
+                }
+                "context" => {
+                    let u = agent.context_usage();
+                    eprintln!(
+                        "~{} of {} tokens ({}%), {} messages; estimate scale {:.2} from provider usage",
+                        u.estimated_tokens,
+                        u.budget_tokens,
+                        u.estimated_tokens * 100 / u.budget_tokens.max(1),
+                        u.messages,
+                        u.scale
+                    );
+                }
+                "compact" => {
+                    let focus = cmd.trim_start_matches("compact").trim();
+                    eprintln!("{}", style.dim("summarizing the conversation..."));
+                    let slot = install_interrupt_handler();
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent.cancel_handle());
+                    let res = agent.summarize_history((!focus.is_empty()).then_some(focus));
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    match res {
+                        Ok(rep) => eprintln!(
+                            "conversation replaced by a summary: ~{} -> ~{} tokens",
+                            rep.tokens_before, rep.tokens_after
+                        ),
+                        Err(e) if e.ends_with("interrupted") => eprintln!("{e}"),
+                        Err(e) => {
+                            // Fall back to deterministic compaction, which needs no model call.
+                            let rep = agent.compact_now();
+                            if rep.changed() {
+                                eprintln!(
+                                    "{e}; compacted old steps instead: ~{} -> ~{} tokens",
+                                    rep.tokens_before, rep.tokens_after
+                                );
+                            } else {
+                                eprintln!("{e}");
+                            }
+                        }
+                    }
                 }
                 "tools" => eprintln!("{}", agent.active_tools().join(", ")),
                 "undo" => {
@@ -1291,6 +1406,22 @@ mod tests {
     fn double_dash_passes_task_verbatim() {
         let c = parse_args(&args(&["run", "--", "--explain", "-w"])).unwrap();
         assert_eq!(c.positional, ["--explain", "-w"]);
+    }
+
+    #[test]
+    fn progress_line_never_contains_reasoning_text() {
+        let t = |r, b| {
+            progress_text(
+                Progress {
+                    reasoning_bytes: r,
+                    tool_bytes: b,
+                },
+                Duration::from_secs(7),
+            )
+        };
+        assert_eq!(t(0, 0), "  waiting for model… 7s");
+        assert_eq!(t(1200, 0), "  thinking… ~300 tokens, 7s");
+        assert_eq!(t(1200, 40), "  writing tool call… ~10 tokens, 7s");
     }
 
     #[test]

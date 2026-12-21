@@ -210,7 +210,50 @@ impl ObservationStore {
     }
 }
 
-/// Compacts old tool observations when the estimated prompt nears the budget.
+/// What one compaction pass changed. All counts are zero when nothing was needed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionReport {
+    /// Old tool results replaced by a stub that points at the stored full text.
+    pub outputs: usize,
+    /// Old tool-call arguments (e.g. whole-file writes) whose long strings were stubbed.
+    pub arguments: usize,
+    /// Messages of whole old steps removed and replaced by one summary note.
+    pub elided_messages: usize,
+    /// Estimated prompt tokens before and after, after calibration.
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+}
+
+impl CompactionReport {
+    pub fn changed(&self) -> bool {
+        self.outputs + self.arguments + self.elided_messages > 0
+    }
+    /// Number of individual rewrites (for the per-run `compactions` counter).
+    pub fn count(&self) -> usize {
+        self.outputs + self.arguments + self.elided_messages
+    }
+}
+
+/// Marker that starts every summary note written by step elision.
+pub const ELIDED_MARKER: &str = "[whim] Earlier steps were removed to fit the context window.";
+const COMPACTED_ARG: &str = "[compacted:";
+
+/// Keeps the prompt inside the model's context window.
+///
+/// Compaction is deterministic, needs no extra model call, and is reversible by
+/// retrieval: everything removed is first written to the observation store and
+/// the stub that replaces it names the `read_obs` id. It runs in stages, each
+/// only while the estimate is still above the target:
+///
+/// 1. old tool results become one-line stubs;
+/// 2. long string arguments of old tool calls (whole-file writes, large edits)
+///    become stubs, keeping the arguments valid JSON;
+/// 3. whole old steps (an assistant tool-call message and its results) are
+///    removed and replaced by one short note listing what each step did.
+///
+/// User messages and the system prompt are never removed, and the most recent
+/// `keep_recent_messages` are left alone unless the prompt would still exceed
+/// the hard limit, in which case only the latest step is protected.
 ///
 /// Uses hysteresis: compaction starts above `trigger_ratio` and continues down
 /// to `target_ratio`, so it happens in infrequent batches rather than on every
@@ -236,57 +279,434 @@ impl Default for ContextBudget {
     }
 }
 
+/// Learns how far the byte-based estimate is from the provider's real token
+/// count, from the `prompt_tokens` the provider reports for each request.
+#[derive(Debug, Clone, Copy)]
+pub struct Calibration {
+    scale: f64,
+    samples: u32,
+}
+
+impl Default for Calibration {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            samples: 0,
+        }
+    }
+}
+
+impl Calibration {
+    pub const MIN_SCALE: f64 = 0.5;
+    pub const MAX_SCALE: f64 = 4.0;
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Record one request: `estimated` is the raw estimate of what was sent,
+    /// `reported` the provider's prompt token count (0 = not reported).
+    pub fn observe(&mut self, estimated: usize, reported: u64) {
+        if estimated < 64 || reported == 0 {
+            return;
+        }
+        let ratio = (reported as f64 / estimated as f64).clamp(Self::MIN_SCALE, Self::MAX_SCALE);
+        self.scale = if self.samples == 0 {
+            ratio
+        } else {
+            // Weight recent requests more; content mix shifts during a session.
+            0.5 * self.scale + 0.5 * ratio
+        };
+        self.samples += 1;
+    }
+
+    pub fn apply(&self, raw: usize) -> usize {
+        (raw as f64 * self.scale).ceil() as usize
+    }
+}
+
+/// True when a provider error body says the prompt did not fit the context
+/// window. Servers word this differently; these cover OpenAI, llama.cpp,
+/// vLLM, Ollama, LM Studio and OpenRouter style messages.
+pub fn is_context_overflow(status: u16, detail: &str) -> bool {
+    if !matches!(status, 400 | 413 | 422 | 500) {
+        return false;
+    }
+    let d = detail.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "maximum context",
+        "context size",
+        "exceeds the available context",
+        "exceed_context_size",
+        "n_ctx",
+        "prompt is too long",
+        "too many tokens",
+        "input is too long",
+        "reduce the length",
+        "maximum input length",
+    ]
+    .iter()
+    .any(|p| d.contains(p))
+}
+
 impl ContextBudget {
-    /// Returns the number of tool messages compacted. The full text of each
-    /// compacted message is stored in `obs` so it remains retrievable.
+    /// Compact if the estimate is above the trigger. `scale` is the calibration
+    /// factor from [`Calibration`] (1.0 when unknown).
     pub fn compact(
         &self,
-        messages: &mut [Message],
+        messages: &mut Vec<Message>,
         schemas: &[serde_json::Value],
         obs: &mut ObservationStore,
-    ) -> usize {
+        scale: f64,
+    ) -> CompactionReport {
+        let est = |m: &[Message]| {
+            ((estimate_schema_tokens(schemas) + estimate_messages_tokens(m)) as f64 * scale).ceil()
+                as usize
+        };
+        let before = est(messages);
         let trigger = (self.max_tokens as f64 * self.trigger_ratio) as usize;
-        let target = (self.max_tokens as f64 * self.target_ratio) as usize;
-        let mut current = estimate_schema_tokens(schemas) + estimate_messages_tokens(messages);
-        if current <= trigger {
-            return 0;
+        if before <= trigger {
+            return CompactionReport {
+                tokens_before: before,
+                tokens_after: before,
+                ..Default::default()
+            };
         }
-        // Protect the system prompt, the first user task and the recent tail.
-        let first_user = messages
-            .iter()
-            .position(|m| m.role == Role::User)
-            .unwrap_or(0);
-        let cutoff = messages.len().saturating_sub(self.keep_recent_messages);
-        let mut compacted = 0;
-        for (idx, msg) in messages.iter_mut().enumerate().take(cutoff) {
-            if current <= target {
+        let target = (self.max_tokens as f64 * self.target_ratio) as usize;
+        self.compact_to(messages, schemas, obs, scale, target, true)
+    }
+
+    /// Compact unconditionally toward `target` estimated tokens. Used after the
+    /// provider rejects a prompt as too long, and by explicit requests.
+    pub fn compact_to(
+        &self,
+        messages: &mut Vec<Message>,
+        schemas: &[serde_json::Value],
+        obs: &mut ObservationStore,
+        scale: f64,
+        target: usize,
+        protect_tail: bool,
+    ) -> CompactionReport {
+        let schema_raw = estimate_schema_tokens(schemas);
+        let to_scaled = |raw: usize| ((raw + schema_raw) as f64 * scale).ceil() as usize;
+        let mut raw = estimate_messages_tokens(messages);
+        let mut report = CompactionReport {
+            tokens_before: to_scaled(raw),
+            ..Default::default()
+        };
+        // Work in raw (unscaled) units for the message part.
+        let target_raw = ((target as f64 / scale) as usize).saturating_sub(schema_raw);
+        let hard_raw = ((self.max_tokens as f64 / scale) as usize).saturating_sub(schema_raw);
+
+        let normal_tail = messages.len().saturating_sub(self.keep_recent_messages);
+        let mut cutoff = align_cutoff(messages, normal_tail);
+        for pass in 0..2 {
+            if pass == 1 {
+                // Still over the hard limit (or asked not to protect the recent
+                // tail): from here only the latest step is protected.
+                if protect_tail && raw <= hard_raw {
+                    break;
+                }
+                cutoff = align_cutoff(messages, last_step_start(messages));
+            }
+            if raw <= target_raw {
                 break;
             }
-            if idx <= first_user || msg.role != Role::Tool {
-                continue;
+            report.outputs += compact_outputs(messages, cutoff, obs, &mut raw, target_raw);
+            if raw <= target_raw {
+                break;
             }
-            let Some(content) = msg.content.as_deref() else {
-                continue;
-            };
-            if content.len() <= 200 || content.starts_with("[compacted]") {
-                continue;
+            report.arguments += compact_arguments(messages, cutoff, obs, &mut raw, target_raw);
+            if raw <= target_raw {
+                break;
             }
-            let first_line = text::clip(content.lines().next().unwrap_or(""), 120);
-            let reference = match obs.store(content) {
-                Ok(id) => format!("; full text: read_obs id={id}"),
-                Err(_) => String::new(),
-            };
-            let stub = format!(
-                "[compacted] {first_line} ({} bytes{reference})",
-                content.len()
-            );
-            current = current
-                .saturating_sub(estimate_tokens(content).saturating_sub(estimate_tokens(&stub)));
-            msg.content = Some(stub);
-            compacted += 1;
+            report.elided_messages += elide_steps(messages, cutoff, obs, &mut raw, target_raw);
         }
-        compacted
+        report.tokens_after = to_scaled(estimate_messages_tokens(messages));
+        report
     }
+}
+
+/// Move `cutoff` back so it never splits an assistant message from its tool results.
+fn align_cutoff(messages: &[Message], mut cutoff: usize) -> usize {
+    cutoff = cutoff.min(messages.len());
+    while cutoff > 0 && cutoff < messages.len() && messages[cutoff].role == Role::Tool {
+        cutoff -= 1;
+    }
+    cutoff
+}
+
+/// Index of the last assistant message that made tool calls (or the end).
+fn last_step_start(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        .unwrap_or(messages.len())
+}
+
+fn first_user(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .position(|m| m.role == Role::User)
+        .unwrap_or(0)
+}
+
+fn compact_outputs(
+    messages: &mut [Message],
+    cutoff: usize,
+    obs: &mut ObservationStore,
+    raw: &mut usize,
+    target: usize,
+) -> usize {
+    let start = first_user(messages) + 1;
+    let mut n = 0;
+    for msg in messages.iter_mut().take(cutoff).skip(start) {
+        if *raw <= target {
+            break;
+        }
+        if msg.role != Role::Tool {
+            continue;
+        }
+        let Some(content) = msg.content.as_deref() else {
+            continue;
+        };
+        if content.len() <= 200 || content.starts_with("[compacted]") {
+            continue;
+        }
+        let first_line = text::clip(content.lines().next().unwrap_or(""), 120);
+        let reference = match obs.store(content) {
+            Ok(id) => format!("; full text: read_obs id={id}"),
+            Err(_) => String::new(),
+        };
+        let stub = format!(
+            "[compacted] {first_line} ({} bytes{reference})",
+            content.len()
+        );
+        *raw = raw.saturating_sub(estimate_tokens(content).saturating_sub(estimate_tokens(&stub)));
+        msg.content = Some(stub);
+        n += 1;
+    }
+    n
+}
+
+/// Replace long string values in a tool call's JSON arguments with stubs.
+/// Returns `None` when nothing in the arguments is worth compacting.
+fn stub_arguments(args: &str, id: Option<&str>) -> Option<String> {
+    const LONG: usize = 256;
+    let reference = id.map_or(String::new(), |id| format!(" read_obs id={id}"));
+    let mut value: serde_json::Value = match serde_json::from_str(args) {
+        Ok(v) => v,
+        Err(_) => {
+            return (args.len() > LONG).then(|| {
+                serde_json::json!({
+                    "_whim": format!("{COMPACTED_ARG} {} bytes of unparseable arguments;{reference}]", args.len())
+                })
+                .to_string()
+            });
+        }
+    };
+    fn walk(v: &mut serde_json::Value, reference: &str, changed: &mut bool) {
+        match v {
+            serde_json::Value::String(s) if s.len() > LONG && !s.starts_with(COMPACTED_ARG) => {
+                let lines = s.lines().count();
+                let first = text::clip(s.lines().next().unwrap_or(""), 80);
+                *s = format!(
+                    "{COMPACTED_ARG} {} bytes, {lines} lines, starting {first:?};{reference}]",
+                    s.len()
+                );
+                *changed = true;
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, reference, changed)),
+            serde_json::Value::Object(o) => {
+                o.values_mut().for_each(|x| walk(x, reference, changed))
+            }
+            _ => {}
+        }
+    }
+    let mut changed = false;
+    walk(&mut value, &reference, &mut changed);
+    changed.then(|| value.to_string())
+}
+
+fn compact_arguments(
+    messages: &mut [Message],
+    cutoff: usize,
+    obs: &mut ObservationStore,
+    raw: &mut usize,
+    target: usize,
+) -> usize {
+    let start = first_user(messages) + 1;
+    let mut n = 0;
+    for msg in messages.iter_mut().take(cutoff).skip(start) {
+        if *raw <= target {
+            break;
+        }
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        for tc in &mut msg.tool_calls {
+            let args = &tc.function.arguments;
+            if args.len() <= 300 || stub_arguments(args, None).is_none() {
+                continue;
+            }
+            let id = obs.store(args).ok();
+            let Some(new) = stub_arguments(args, id.as_deref()) else {
+                continue;
+            };
+            *raw = raw.saturating_sub(estimate_tokens(args).saturating_sub(estimate_tokens(&new)));
+            tc.function.arguments = new;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// One line describing a removed step, for the summary note.
+fn step_line(name: &str, args: &str, result: Option<&str>) -> String {
+    let brief_args = match serde_json::from_str::<serde_json::Value>(args) {
+        Ok(serde_json::Value::Object(o)) => o
+            .iter()
+            .filter_map(|(k, v)| match v {
+                serde_json::Value::String(s) if !s.starts_with(COMPACTED_ARG) => Some(format!(
+                    "{k}={}",
+                    text::clip(s.lines().next().unwrap_or(""), 60)
+                )),
+                serde_json::Value::Number(n) => Some(format!("{k}={n}")),
+                serde_json::Value::Bool(b) => Some(format!("{k}={b}")),
+                _ => None,
+            })
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    };
+    let outcome = result
+        .map(|r| {
+            let first = r.lines().next().unwrap_or("");
+            // A compacted result's stub ends with "(N bytes; full text: ...)";
+            // the elision record already holds the full text.
+            let first = match first.strip_prefix("[compacted] ") {
+                Some(rest) => rest.rfind(" (").map_or(rest, |i| &rest[..i]),
+                None => first,
+            };
+            text::clip(first.trim(), 80)
+        })
+        .unwrap_or_default();
+    text::clip(&format!("- {name} {brief_args} -> {outcome}"), 160)
+}
+
+fn is_step(m: &Message) -> bool {
+    m.role == Role::Assistant && !m.tool_calls.is_empty()
+}
+
+/// Remove whole steps before `cutoff`, oldest first, until the estimate is at
+/// or below `target`. Each run of consecutive removed steps leaves one note.
+/// Returns the number of messages removed.
+fn elide_steps(
+    messages: &mut Vec<Message>,
+    mut cutoff: usize,
+    obs: &mut ObservationStore,
+    raw: &mut usize,
+    target: usize,
+) -> usize {
+    let mut removed_total = 0;
+    let mut i = first_user(messages) + 1;
+    while *raw > target && i < cutoff {
+        if !is_step(&messages[i]) {
+            i += 1;
+            continue;
+        }
+        // Grow a run of whole steps starting at `i`.
+        let span_start = i;
+        let mut span_end = i;
+        // Leave room for the note that replaces the run.
+        const NOTE_RESERVE: usize = 160;
+        while span_end < cutoff && *raw + NOTE_RESERVE > target && is_step(&messages[span_end]) {
+            let mut j = span_end + 1;
+            while j < messages.len() && messages[j].role == Role::Tool {
+                j += 1;
+            }
+            if j > cutoff {
+                break;
+            }
+            *raw = raw.saturating_sub(estimate_messages_tokens(&messages[span_end..j]));
+            span_end = j;
+        }
+        if span_end == span_start {
+            break;
+        }
+        let removed: Vec<Message> = messages.drain(span_start..span_end).collect();
+        removed_total += removed.len();
+        cutoff -= removed.len();
+        let note = elision_note(&removed, obs);
+        // Keep role order valid: merge the note into the next assistant message
+        // if there is one, otherwise insert it as an assistant message.
+        if span_start < messages.len() && messages[span_start].role == Role::Assistant {
+            let next = &mut messages[span_start];
+            let old = next.content.take().unwrap_or_default();
+            *raw += estimate_tokens(&note) + 1;
+            next.content = Some(if old.trim().is_empty() {
+                note
+            } else {
+                format!("{note}\n\n{old}")
+            });
+        } else {
+            *raw += estimate_tokens(&note) + 4;
+            messages.insert(span_start, Message::assistant(Some(note), vec![]));
+            cutoff += 1;
+        }
+        i = span_start + 1;
+    }
+    removed_total
+}
+
+/// Store the removed messages and describe them in a short note.
+fn elision_note(removed: &[Message], obs: &mut ObservationStore) -> String {
+    let mut record = String::new();
+    let mut lines: Vec<String> = Vec::new();
+    for m in removed {
+        match m.role {
+            Role::Assistant => {
+                if let Some(c) = m.content.as_deref().filter(|c| !c.trim().is_empty()) {
+                    record.push_str(&format!("assistant: {c}\n"));
+                }
+                for tc in &m.tool_calls {
+                    record.push_str(&format!(
+                        "call {} {}: {}\n",
+                        tc.id, tc.function.name, tc.function.arguments
+                    ));
+                    let result = removed
+                        .iter()
+                        .find(|r| r.role == Role::Tool && r.tool_call_id.as_deref() == Some(&tc.id))
+                        .and_then(|r| r.content.as_deref());
+                    lines.push(step_line(&tc.function.name, &tc.function.arguments, result));
+                }
+            }
+            Role::Tool => record.push_str(&format!(
+                "result {}: {}\n",
+                m.tool_call_id.as_deref().unwrap_or(""),
+                m.content.as_deref().unwrap_or("")
+            )),
+            _ => {}
+        }
+    }
+    let reference = obs
+        .store(&record)
+        .map(|id| format!(" Full record: read_obs id={id}."))
+        .unwrap_or_default();
+    const MAX_LINES: usize = 16;
+    let mut note = format!(
+        "{ELIDED_MARKER}{reference} Tool calls made in those steps ({}):\n",
+        lines.len()
+    );
+    note.push_str(&lines[..lines.len().min(MAX_LINES)].join("\n"));
+    if lines.len() > MAX_LINES {
+        note.push_str(&format!("\n- ... and {} more", lines.len() - MAX_LINES));
+    }
+    note
 }
 
 #[cfg(test)]
@@ -353,7 +773,7 @@ mod tests {
             Message::assistant(None, vec![]),
             Message::tool("2", format!("recent {}", "y".repeat(300))),
         ];
-        assert_eq!(budget.compact(&mut msgs, &[], &mut obs), 1);
+        assert_eq!(budget.compact(&mut msgs, &[], &mut obs, 1.0).outputs, 1);
         assert_eq!(msgs[0].content.as_deref(), Some("sys"));
         assert_eq!(msgs[1].content.as_deref(), Some("task"));
         let stub = msgs[3].content.clone().unwrap();
@@ -365,5 +785,211 @@ mod tests {
             .unwrap()
             .trim_end_matches(')');
         assert!(obs.read_range(id, 2, 2).text.contains("xxxx"));
+    }
+
+    fn call(id: &str, name: &str, args: serde_json::Value) -> crate::message::ToolCallMsg {
+        crate::message::ToolCall::new(id, name, args).to_msg()
+    }
+
+    /// The roles a strict chat template accepts: system, then user/assistant
+    /// alternating, with tool results only right after the call that made them.
+    fn assert_valid(msgs: &[Message]) {
+        assert_eq!(msgs[0].role, Role::System);
+        let mut pending: Vec<String> = vec![];
+        let mut prev = Role::System;
+        for m in &msgs[1..] {
+            match m.role {
+                Role::Tool => {
+                    let id = m.tool_call_id.clone().unwrap();
+                    let pos = pending
+                        .iter()
+                        .position(|p| *p == id)
+                        .expect("orphan tool result");
+                    pending.remove(pos);
+                }
+                r => {
+                    assert!(pending.is_empty(), "tool call without result");
+                    assert!(
+                        !(r == prev && r == Role::Assistant || r == prev && r == Role::User),
+                        "two {r:?} messages in a row"
+                    );
+                    pending = m.tool_calls.iter().map(|c| c.id.clone()).collect();
+                }
+            }
+            prev = m.role;
+        }
+        assert!(pending.is_empty());
+    }
+
+    fn long_session(steps: usize) -> Vec<Message> {
+        let mut msgs = vec![Message::system("sys"), Message::user("fix the bug")];
+        for i in 0..steps {
+            msgs.push(Message::assistant(
+                None,
+                vec![call(
+                    &format!("c{i}"),
+                    "write_file",
+                    serde_json::json!({"path": format!("src/f{i}.rs"), "content": "fn x() {}\n".repeat(80)}),
+                )],
+            ));
+            msgs.push(Message::tool(
+                format!("c{i}"),
+                format!("wrote src/f{i}.rs\n{}", "z".repeat(600)),
+            ));
+        }
+        msgs
+    }
+
+    #[test]
+    fn arguments_are_stubbed_as_valid_json() {
+        let mut obs = ObservationStore::new(None, 10_000);
+        let budget = ContextBudget {
+            max_tokens: 2_000,
+            trigger_ratio: 0.5,
+            target_ratio: 0.45,
+            keep_recent_messages: 2,
+        };
+        let mut msgs = long_session(6);
+        let rep = budget.compact(&mut msgs, &[], &mut obs, 1.0);
+        assert!(rep.arguments > 0, "{rep:?}");
+        assert!(rep.tokens_after < rep.tokens_before);
+        let stubbed = &msgs[2].tool_calls[0].function.arguments;
+        let v: serde_json::Value = serde_json::from_str(stubbed).unwrap();
+        assert_eq!(v["path"], "src/f0.rs");
+        let content = v["content"].as_str().unwrap();
+        assert!(content.starts_with("[compacted:"), "{content}");
+        let id = content
+            .split("read_obs id=")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']');
+        assert!(obs.read_range(id, 1, 1).text.contains("fn x() {}"));
+        // The latest step is untouched.
+        assert!(
+            msgs.last()
+                .unwrap()
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("zzzz")
+        );
+        assert_valid(&msgs);
+    }
+
+    #[test]
+    fn whole_steps_are_elided_with_a_note_and_valid_roles() {
+        let mut obs = ObservationStore::new(None, 10_000);
+        let budget = ContextBudget {
+            max_tokens: 1_500,
+            trigger_ratio: 0.85,
+            target_ratio: 0.6,
+            keep_recent_messages: 2,
+        };
+        let mut msgs = long_session(30);
+        let before = msgs.len();
+        let rep = budget.compact(&mut msgs, &[], &mut obs, 1.0);
+        assert!(rep.elided_messages > 0, "{rep:?}");
+        assert!(msgs.len() < before);
+        assert!(rep.tokens_after <= 900, "{rep:?}");
+        assert_valid(&msgs);
+        assert_eq!(msgs[1].content.as_deref(), Some("fix the bug"));
+        let note = msgs[2].content.as_deref().unwrap();
+        assert!(note.starts_with(ELIDED_MARKER), "{note}");
+        assert!(note.contains("write_file path=src/f0.rs"), "{note}");
+        let id = note
+            .split("read_obs id=")
+            .nth(1)
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap();
+        let rec = obs.read_range(id, 1, 3).text;
+        assert!(rec.contains("call c0 write_file"), "{rec}");
+        // Compacting again keeps the result valid and does not grow it.
+        let n = msgs.len();
+        budget.compact(&mut msgs, &[], &mut obs, 1.0);
+        assert!(msgs.len() <= n);
+        assert_valid(&msgs);
+    }
+
+    #[test]
+    fn elision_between_tasks_keeps_alternation() {
+        let mut obs = ObservationStore::new(None, 10_000);
+        let budget = ContextBudget {
+            max_tokens: 900,
+            trigger_ratio: 0.5,
+            target_ratio: 0.3,
+            keep_recent_messages: 2,
+        };
+        let mut msgs = long_session(8);
+        msgs.push(Message::assistant(Some("done".into()), vec![]));
+        msgs.push(Message::user("second task"));
+        let more = long_session(8);
+        msgs.extend(more.into_iter().skip(2));
+        budget.compact(&mut msgs, &[], &mut obs, 1.0);
+        assert_valid(&msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| m.content.as_deref() == Some("second task"))
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.ends_with("done")))
+        );
+    }
+
+    #[test]
+    fn forced_compaction_reaches_into_the_recent_tail() {
+        let mut obs = ObservationStore::new(None, 10_000);
+        let budget = ContextBudget {
+            max_tokens: 100_000,
+            keep_recent_messages: 50,
+            ..Default::default()
+        };
+        let mut msgs = long_session(10);
+        let before = estimate_messages_tokens(&msgs);
+        let rep = budget.compact_to(&mut msgs, &[], &mut obs, 1.0, before / 3, false);
+        assert!(rep.changed());
+        assert!(rep.tokens_after <= before / 3, "{rep:?}");
+        assert_valid(&msgs);
+        // Not protected by the tail: but the very last step still is.
+        assert!(
+            msgs.last()
+                .unwrap()
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("zzzz")
+        );
+    }
+
+    #[test]
+    fn calibration_tracks_reported_usage() {
+        let mut c = Calibration::default();
+        c.observe(1000, 0);
+        assert_eq!(c.scale(), 1.0);
+        c.observe(1000, 1500);
+        assert!((c.scale() - 1.5).abs() < 1e-9);
+        c.observe(1000, 100_000);
+        assert!(c.scale() <= Calibration::MAX_SCALE);
+        assert_eq!(Calibration::default().apply(100), 100);
+    }
+
+    #[test]
+    fn overflow_errors_are_recognised() {
+        assert!(is_context_overflow(
+            400,
+            r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens"}}"#
+        ));
+        assert!(is_context_overflow(
+            400,
+            "the request exceeds the available context size, try increasing it"
+        ));
+        assert!(is_context_overflow(
+            400,
+            "prompt is too long: 210000 tokens > 200000 maximum"
+        ));
+        assert!(!is_context_overflow(400, "invalid model name"));
+        assert!(!is_context_overflow(401, "context length"));
     }
 }
