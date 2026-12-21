@@ -24,20 +24,27 @@ use whim::verify::VerificationStatus;
 fn fake_server() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let exe = std::env::current_exe().unwrap();
-        let dir = exe.parent().unwrap().parent().unwrap().join("examples");
-        let path = dir.join(format!("mcp_fake_server{}", std::env::consts::EXE_SUFFIX));
-        if !path.exists() {
-            // `cargo test` builds examples; a filtered run (`--test mcp`) may not.
-            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-            let ok = std::process::Command::new(cargo)
-                .args(["build", "--example", "mcp_fake_server"])
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "building the fake MCP server failed");
-        }
-        path
+        // Ask cargo where the example binary is: the target layout differs
+        // between cargo versions, so its path cannot be derived reliably.
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = std::process::Command::new(cargo)
+            .args([
+                "build",
+                "--example",
+                "mcp_fake_server",
+                "--message-format=json",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "building the fake MCP server failed");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|m| m["target"]["name"] == "mcp_fake_server" && m["executable"].is_string())
+            .map(|m| PathBuf::from(m["executable"].as_str().unwrap()))
+            .expect("cargo reported no executable for mcp_fake_server")
     })
     .clone()
 }
