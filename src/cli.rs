@@ -13,6 +13,7 @@ use crate::agent::{
 use crate::config::{self, Overrides, PRESETS, Settings};
 use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
 use crate::events::{load_events, summarize};
+use crate::mcp;
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
 use crate::provider::{OpenAiConfig, OpenAiProvider};
 use crate::redact::Redactor;
@@ -30,6 +31,7 @@ USAGE:
   whim sessions [-w DIR]           List saved sessions
   whim inspect <SESSION> [--json]  Summarize a session's event log
   whim tools [--json]              Show tool schemas and static prompt size
+  whim mcp [--json]                Start configured MCP servers and list their tools
   whim config                      Show effective settings
 
 OPTIONS:
@@ -40,6 +42,9 @@ OPTIONS:
       --api-key-env <VAR>   Read the API key from this environment variable
       --exec <MODE>         Shell commands: ask | allow | deny (default: ask)
       --write <MODE>        File edits: allow | ask | deny (default: allow)
+      --mcp <MODE>          MCP server tools: ask | allow | deny (default: ask;
+                            overrides per-server settings when given)
+      --no-mcp              Do not start MCP servers
       --max-turns <N>       Model turns per task (default: 16)
       --max-tokens <N>      Max completion tokens per turn (default: 1024)
       --context-budget <N>  Prompt token budget before compaction (default: 12288)
@@ -83,7 +88,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli::default();
     let mut it = args.iter().peekable();
     let commands = [
-        "chat", "run", "resume", "sessions", "inspect", "tools", "config",
+        "chat", "run", "resume", "sessions", "inspect", "tools", "config", "mcp",
     ];
     let mut rest_is_task = false;
     while let Some(arg) = it.next() {
@@ -115,6 +120,8 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--api-key" => return Err("--api-key is not supported (keys on the command line leak via shell history and process lists); use --api-key-env VAR".into()),
             "--exec" => cli.overrides.exec = Some(value(&flag)?.parse()?),
             "--write" => cli.overrides.write = Some(value(&flag)?.parse()?),
+            "--mcp" => cli.overrides.mcp = Some(value(&flag)?.parse()?),
+            "--no-mcp" => cli.overrides.no_mcp = true,
             "--max-turns" => cli.overrides.max_turns = Some(parse_num(&flag, &value(&flag)?)?),
             "--max-tokens" => cli.overrides.max_tokens = Some(parse_num(&flag, &value(&flag)?)?),
             "--context-budget" => cli.overrides.context_budget = Some(parse_num(&flag, &value(&flag)?)?),
@@ -283,7 +290,7 @@ fn approver_available() -> bool {
 
 fn tty_approver() -> crate::permissions::Approver {
     let style = Style::new();
-    Box::new(move |cap, _tool, args| {
+    Box::new(move |cap, tool, args| {
         let what = match cap {
             Capability::Exec => format!(
                 "run: {}",
@@ -293,10 +300,15 @@ fn tty_approver() -> crate::permissions::Approver {
                 "write: {}",
                 args.get("path").and_then(Value::as_str).unwrap_or("")
             ),
+            Capability::Mcp => format!(
+                "call {tool} {}",
+                text::clip(&serde_json::to_string(args).unwrap_or_default(), 400)
+            ),
         };
         let always = match cap {
             Capability::Exec => "always this exact command",
             Capability::Write => "always for writes",
+            Capability::Mcp => "always this tool (any arguments)",
         };
         eprint!(
             "{} {}\n  [y]es / [n]o / [a]{}: ",
@@ -346,6 +358,14 @@ fn build_agent(
         ..Default::default()
     });
     let mut perms = PermissionPolicy::new(s.exec, s.write);
+    perms.mcp = s.mcp;
+    if !s.mcp_forced {
+        for server in &s.mcp_servers {
+            if let Some(m) = server.permission {
+                perms.mcp_servers.insert(server.name.clone(), m);
+            }
+        }
+    }
     if approver_available() {
         perms = perms.with_approver(tty_approver());
     }
@@ -366,6 +386,9 @@ fn build_agent(
         None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),
     }
     .map_err(|e| format!("cannot start session in {}: {e}", workspace.display()))?;
+    if !s.mcp_servers.is_empty() {
+        start_mcp(&mut agent, s);
+    }
     if interactive_ui {
         let style = Style::new();
         let mut at_line_start = true;
@@ -403,6 +426,81 @@ fn build_agent(
         }));
     }
     Ok(agent)
+}
+
+/// Start the configured MCP servers and register their tools. A server that
+/// fails to start is reported and skipped; the session still runs.
+fn start_mcp(agent: &mut Agent, s: &Settings) {
+    let style = Style::new();
+    let root = agent.workspace().root().to_path_buf();
+    for report in mcp::start_all(&s.mcp_servers, &root) {
+        let ms = report.elapsed.as_millis() as u64;
+        match report.result {
+            Ok(c) => {
+                let rejected = agent.add_external_tools(c.specs());
+                let count = c.tools.len() - rejected.len();
+                agent.log_event(
+                    "mcp_server",
+                    json!({"server": report.name, "ok": true, "protocol": c.protocol, "tools": count, "ms": ms,
+                           "skipped": c.skipped.len() + rejected.len()}),
+                );
+                eprintln!(
+                    "{}",
+                    style.dim(&format!(
+                        "mcp {}: {count} tool(s), protocol {} ({ms} ms)",
+                        report.name, c.protocol
+                    ))
+                );
+                for (name, why) in &c.skipped {
+                    eprintln!(
+                        "{}",
+                        style.yellow(&format!("mcp {}: skipped tool {name}: {why}", report.name))
+                    );
+                }
+                for name in rejected {
+                    eprintln!(
+                        "{}",
+                        style.yellow(&format!(
+                            "mcp {}: skipped tool {name}: name already in use",
+                            report.name
+                        ))
+                    );
+                }
+                // Keep the server alive for the session: tools hold it.
+                drop(c.server);
+            }
+            Err(e) => {
+                agent.log_event(
+                    "mcp_server",
+                    json!({"server": report.name, "ok": false, "error": e, "ms": ms}),
+                );
+                eprintln!(
+                    "{}",
+                    style.yellow(&format!("mcp {}: not started: {e}", report.name))
+                );
+            }
+        }
+    }
+    let effective = |name: &str| {
+        if s.mcp_forced {
+            s.mcp
+        } else {
+            s.mcp_servers
+                .iter()
+                .find(|c| c.name == name)
+                .and_then(|c| c.permission)
+                .unwrap_or(s.mcp)
+        }
+    };
+    if !approver_available()
+        && s.mcp_servers
+            .iter()
+            .any(|c| effective(&c.name) == Mode::Ask)
+    {
+        eprintln!(
+            "note: MCP tools need approval but there is no terminal to ask; they will be refused (use --mcp allow or set \"permission\" per server)"
+        );
+    }
 }
 
 fn run_with_interrupt(agent: &mut Agent, task: &str) -> AgentResult {
@@ -708,6 +806,87 @@ fn cmd_tools(cli: &Cli) -> Result<i32, String> {
     Ok(0)
 }
 
+fn cmd_mcp(cli: &Cli) -> Result<i32, String> {
+    let s = load_settings(cli)?;
+    if s.mcp_servers.is_empty() {
+        let path = s
+            .config_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "the user config file".into());
+        println!("no MCP servers configured (add \"mcp_servers\" to {path}; see README)");
+        return Ok(0);
+    }
+    let workspace = cli.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
+    let root = std::fs::canonicalize(&workspace)
+        .map_err(|e| format!("workspace {}: {e}", workspace.display()))?;
+    let reports = mcp::start_all(&s.mcp_servers, &root);
+    let mut failed = 0;
+    let mut out = Vec::new();
+    for (r, cfg) in reports.iter().zip(&s.mcp_servers) {
+        let ms = r.elapsed.as_millis() as u64;
+        let perm = if s.mcp_forced {
+            s.mcp
+        } else {
+            cfg.permission.unwrap_or(s.mcp)
+        };
+        match &r.result {
+            Ok(c) => out.push(json!({
+                "server": r.name, "ok": true, "target": cfg.describe(), "permission": perm.to_string(),
+                "protocol": c.protocol, "server_name": c.server_name, "server_version": c.server_version,
+                "ms": ms, "eager": cfg.eager,
+                "tools": c.tools.iter().map(|t| json!({"name": t.local_name, "remote_name": t.remote_name, "description": t.description})).collect::<Vec<_>>(),
+                "skipped": c.skipped.iter().map(|(n, w)| json!({"name": n, "reason": w})).collect::<Vec<_>>(),
+                "instructions": c.instructions,
+            })),
+            Err(e) => {
+                failed += 1;
+                out.push(json!({"server": r.name, "ok": false, "target": cfg.describe(), "error": e, "ms": ms}));
+            }
+        }
+    }
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        for v in &out {
+            let name = v["server"].as_str().unwrap_or("");
+            if v["ok"] == true {
+                println!(
+                    "{name}: ok · {} {} · protocol {} · {} ms · permission {}{}",
+                    v["server_name"].as_str().unwrap_or(""),
+                    v["server_version"].as_str().unwrap_or(""),
+                    v["protocol"].as_str().unwrap_or(""),
+                    v["ms"],
+                    v["permission"].as_str().unwrap_or(""),
+                    if v["eager"] == true { " · eager" } else { "" }
+                );
+                for t in v["tools"].as_array().into_iter().flatten() {
+                    println!(
+                        "  {}  {}",
+                        t["name"].as_str().unwrap_or(""),
+                        text::clip(t["description"].as_str().unwrap_or(""), 90)
+                    );
+                }
+                for t in v["skipped"].as_array().into_iter().flatten() {
+                    println!(
+                        "  (skipped {}: {})",
+                        t["name"].as_str().unwrap_or(""),
+                        t["reason"].as_str().unwrap_or("")
+                    );
+                }
+            } else {
+                println!(
+                    "{name}: FAILED after {} ms · {}\n  {}",
+                    v["ms"],
+                    v["target"].as_str().unwrap_or(""),
+                    v["error"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+    Ok(if failed > 0 { 1 } else { 0 })
+}
+
 fn cmd_config(cli: &Cli) -> Result<i32, String> {
     let s = load_settings(cli)?;
     let path = s
@@ -727,6 +906,23 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
         }
     );
     println!("exec / write  : {} / {}", s.exec, s.write);
+    println!(
+        "mcp           : {} ({} server(s){})",
+        s.mcp,
+        s.mcp_servers.len(),
+        if s.mcp_servers.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                s.mcp_servers
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    );
     println!("stream        : {}", s.stream);
     println!("max_turns     : {}", s.max_turns);
     println!("context_budget: {}", s.context_budget);
@@ -782,12 +978,15 @@ pub fn main_with(args: &[String]) -> i32 {
         "inspect" => cmd_inspect(&cli),
         "tools" => cmd_tools(&cli),
         "config" => cmd_config(&cli),
+        "mcp" => cmd_mcp(&cli),
         "" if io::stdin().is_terminal() => cmd_chat(&cli, None),
         _ => {
             print!("{USAGE}");
             Ok(0)
         }
     };
+    // MCP servers closed with their session exit in parallel; wait for them.
+    mcp::stdio::finish_shutdowns();
     match result {
         Ok(code) => code,
         Err(e) => {

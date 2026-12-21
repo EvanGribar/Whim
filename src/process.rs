@@ -315,6 +315,9 @@ mod imp {
 }
 
 #[cfg(windows)]
+pub(crate) use imp::Job;
+
+#[cfg(windows)]
 mod imp {
     use super::*;
     use std::io::Read;
@@ -330,10 +333,14 @@ mod imp {
     };
 
     /// A job object that kills every process assigned to it when terminated or closed.
-    struct Job(HANDLE);
+    pub(crate) struct Job(HANDLE);
+
+    // SAFETY: a job handle may be used and closed from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
 
     impl Job {
-        fn new() -> Option<Job> {
+        pub(crate) fn new() -> Option<Job> {
             // SAFETY: plain Win32 calls with valid pointers; the handle is owned by Job.
             unsafe {
                 let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -355,11 +362,11 @@ mod imp {
                 Some(Job(h))
             }
         }
-        fn assign(&self, child: &Child) -> bool {
+        pub(crate) fn assign(&self, child: &Child) -> bool {
             // SAFETY: both handles are valid for the duration of the call.
             unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) != 0 }
         }
-        fn terminate(&self) {
+        pub(crate) fn terminate(&self) {
             // SAFETY: valid job handle.
             unsafe {
                 TerminateJobObject(self.0, 1);

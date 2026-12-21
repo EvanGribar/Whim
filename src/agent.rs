@@ -20,7 +20,9 @@ use crate::permissions::PermissionPolicy;
 use crate::provider::{Provider, ProviderError};
 use crate::redact::Redactor;
 use crate::text;
-use crate::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
+use crate::tools::{
+    ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
+};
 use crate::verify::{self, Verification, VerificationTracker};
 use crate::workspace::Workspace;
 
@@ -160,6 +162,9 @@ pub struct Agent {
     redactor: Redactor,
     cancel: Arc<AtomicBool>,
     observer: Option<Observer>,
+    /// Active tools from a resumed transcript that are not registered (yet),
+    /// e.g. MCP tools whose servers start after the transcript is loaded.
+    restored_active: Vec<String>,
 }
 
 fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
@@ -268,6 +273,7 @@ impl Agent {
             redactor,
             cancel: Arc::new(AtomicBool::new(false)),
             observer: None,
+            restored_active: Vec::new(),
             config,
         };
         if resume.is_some() {
@@ -297,8 +303,26 @@ impl Agent {
         &self.ws
     }
 
-    pub fn active_tools(&self) -> Vec<&'static str> {
+    pub fn active_tools(&self) -> Vec<&str> {
         self.registry.names(true)
+    }
+
+    /// Register external (e.g. MCP) tools. Tools a resumed session had active
+    /// are re-activated. Returns names that were refused because they clash
+    /// with an existing tool.
+    pub fn add_external_tools(&mut self, specs: Vec<ExternalSpec>) -> Vec<String> {
+        let rejected = self.registry.add_external(specs);
+        if !self.restored_active.is_empty() {
+            let names = std::mem::take(&mut self.restored_active);
+            let (_, missing) = self.registry.activate(&names);
+            self.restored_active = missing;
+        }
+        rejected
+    }
+
+    /// Append an entry to the session's event log.
+    pub fn log_event(&mut self, kind: &str, data: Value) {
+        self.events.emit(kind, data);
     }
 
     /// Forget the conversation (keeps the session's log and permissions).
@@ -332,7 +356,8 @@ impl Agent {
         // Always use the current system prompt (it may have changed between versions).
         msgs[0] = Message::system(self.config.system_prompt.clone());
         self.messages = msgs;
-        self.registry.activate(&t.active_tools);
+        let (_, missing) = self.registry.activate(&t.active_tools);
+        self.restored_active = missing;
         self.events
             .emit("session_resume", json!({"messages": self.messages.len()}));
         Ok(())
@@ -641,6 +666,9 @@ impl Agent {
         };
         // Fingerprint the workspace around commands that might change files, so
         // verification can tell a real change from a read-only script run.
+        // External tools that run on this machine (MCP stdio or loopback servers)
+        // can change files too.
+        let local_external = self.registry.external_may_change(&tc.name) == Some(true);
         let fp_before = match (
             tc.name.as_str(),
             tc.arguments.get("cmd").and_then(Value::as_str),
@@ -648,13 +676,19 @@ impl Agent {
             ("exec", Some(cmd)) if self.verify.exec_may_change(cmd) => {
                 verify::workspace_fingerprint(&self.ws)
             }
+            _ if local_external => verify::workspace_fingerprint(&self.ws),
             _ => None,
         };
         let mut out = self
             .registry
             .execute(&env, &mut self.permissions, &tc.name, &tc.arguments);
-        let fs_changed =
+        let mut fs_changed =
             fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
+        if local_external && fs_changed.is_none() && out.error_class != ErrorClass::PermissionDenied
+        {
+            // The tree was too large to fingerprint: assume the call may have changed it.
+            fs_changed = Some(true);
+        }
         out.text = self.redactor.text(&out.text);
         self.verify
             .record(&tc.name, &tc.arguments, &out, fs_changed);

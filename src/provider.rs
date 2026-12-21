@@ -468,7 +468,7 @@ pub struct OpenAiProvider {
     agent: ureq::Agent,
 }
 
-fn install_crypto_provider() {
+pub(crate) fn install_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     // ring avoids the aws-lc C/CMake build on every platform; post-quantum key
