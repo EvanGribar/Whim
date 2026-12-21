@@ -5,7 +5,8 @@ Whole-task runs are too noisy to compare recovery messages, so this branches
 every variant from the same real cut-off. For each scenario and seed the model
 first makes its own call under a small limit; if that call is cut off, each
 variant replays it differently and the model tries again, up to 3 times. The
-score is how often, and how fast, a complete call follows.
+score is how often, and how fast, a complete call follows. A call that copies
+the cut-off marker into its arguments would corrupt a file and is not a success.
 
 Usage: cutoff_bench.py --server http://127.0.0.1:PORT --request request.json --output out.jsonl
 request.json is one real Whim request body (system prompt and tool schemas).
@@ -91,7 +92,8 @@ def chain(server, req, base, first, variant, seed, limit, retries=3) -> dict:
         res = call(server, req, messages, seed, limit)
         tokens += res["usage"]["completion_tokens"]
         prompt = res["usage"]["prompt_tokens"]
-        kind = "cut" if cut_call(res) else "call" if res["calls"] else "text-cut" if res["finish"] == "length" else "text"
+        copied = any(CUT in json.dumps(c["function"]["arguments"], ensure_ascii=False) for c in res["calls"])
+        kind = "cut" if cut_call(res) else "copied-marker" if copied else "call" if res["calls"] else "text-cut" if res["finish"] == "length" else "text"
         outcome.append(kind)
         if kind != "cut":
             break

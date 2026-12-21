@@ -21,6 +21,7 @@ FIXTURES = HERE / "fixtures"
 
 # Paths of the Whim repository copied into the "whim" base. Never the
 # evaluation directory: it holds the hidden graders.
+WHIM_COMMIT = "ce4afe61ee2bc8f199cb89a5cac03bf2b022d3db"
 WHIM_SNAPSHOT = ["Cargo.toml", "Cargo.lock", "README.md", "src", "tests", "examples", "docs"]
 
 
@@ -39,12 +40,9 @@ def _copy_tree(src: Path, dst: Path) -> None:
 
 def materialize_base(base: str, workdir: Path) -> None:
     if base == "whim":
-        for name in WHIM_SNAPSHOT:
-            src = REPO / name
-            if src.is_dir():
-                _copy_tree(src, workdir / name)
-            elif src.exists():
-                shutil.copyfile(src, workdir / name)
+        # A fixed commit, so the task does not change as Whim itself does.
+        tar = subprocess.run(["git", "archive", WHIM_COMMIT, *WHIM_SNAPSHOT], cwd=REPO, check=True, capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(workdir)], input=tar, check=True)
         return
     _copy_tree(FIXTURES / base, workdir)
 

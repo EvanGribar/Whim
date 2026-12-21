@@ -187,21 +187,29 @@ def run(args: argparse.Namespace) -> None:
         for line in out_path.read_text(encoding="utf8").splitlines():
             r = json.loads(line)
             done.add((r["harness"], r["task_id"], r["repeat"]))
-    task_rev = hashlib.sha256(b"".join(p.read_bytes() for p in sorted((HERE / "tasks").rglob("*")) if p.is_file() and "__pycache__" not in p.parts)).hexdigest()[:16]
+    task_files = [HERE / "common.py"] + sorted(
+        p for d in ("tasks", "fixtures") for p in (HERE / d).rglob("*") if p.is_file() and "__pycache__" not in p.parts
+    )
+    task_rev = hashlib.sha256(b"".join(p.read_bytes() for p in task_files)).hexdigest()[:16]
     versions = {h: (s3.harness_version("whim") if h == "whim" else VERSIONS[h]) for h in harnesses}
 
-    upstream_port = s2._free_port()
-    llama_env = dict(os.environ, LD_LIBRARY_PATH=str(CACHE / "llama-b13521"))
-    server = subprocess.Popen(
-        [str(s2.LLAMA_BIN), "-m", str(mspec["path"]), "--alias", mspec["id"], "--host", "127.0.0.1",
-         "--port", str(upstream_port), *llama_flags(mspec, args.threads)],
-        env=llama_env, stdout=subprocess.DEVNULL, stderr=open(out_path.with_suffix(".server.log"), "a"),
-    )
+    server = None
+    upstream_port = args.upstream_port or s2._free_port()
+    if not args.upstream_port:
+        llama_env = dict(os.environ, LD_LIBRARY_PATH=str(CACHE / "llama-b13521"))
+        server = subprocess.Popen(
+            [str(s2.LLAMA_BIN), "-m", str(mspec["path"]), "--alias", mspec["id"], "--host", "127.0.0.1",
+             "--port", str(upstream_port), *llama_flags(mspec, args.threads)],
+            env=llama_env, stdout=subprocess.DEVNULL, stderr=open(out_path.with_suffix(".server.log"), "a"),
+        )
     proxy = RecordingProxy(upstream_port, max_turns=args.max_turns, max_tokens=args.max_tokens, seed=0, cache_prompt=True)
     proxy.state.temperature = args.temperature
     proxy.start()
     try:
-        s2._wait_ready(upstream_port, server, timeout_s=900)
+        if server is not None:
+            s2._wait_ready(upstream_port, server, timeout_s=900)
+        elif not _health(upstream_port):
+            raise SystemExit("no healthy model server on --upstream-port")
         print(f"[{args.model}] ready, set={args.set} versions={versions}", flush=True)
         with out_path.open("a", encoding="utf8") as out_f:
             for rep in range(args.repeats):
@@ -212,7 +220,8 @@ def run(args: argparse.Namespace) -> None:
                         continue
                     spec = tasks[task_id]
                     max_turns = int(spec.get("max_turns", args.max_turns))
-                    _wait_idle(upstream_port)
+                    if server is not None:
+                        _wait_idle(upstream_port)
                     proxy.state.reset(max_turns, args.max_tokens, rep)
                     with tempfile.TemporaryDirectory(prefix="whim4-") as td:
                         workdir, cfgdir = Path(td) / "work", Path(td) / "cfg"
@@ -225,7 +234,7 @@ def run(args: argparse.Namespace) -> None:
                             args.timeout, max_turns, args.max_tokens, reasoning=mspec["reasoning"],
                         )
                         wall_ms = (time.monotonic() - t0) * 1000
-                        server_alive = server.poll() is None and _health(upstream_port)
+                        server_alive = (server is None or server.poll() is None) and _health(upstream_port)
                         try:
                             passed, vdetail = run_grade(spec, workdir, ans)
                         except Exception as exc:  # a crashing grader is a failed attempt
@@ -257,6 +266,7 @@ def run(args: argparse.Namespace) -> None:
                         "seed": rep,
                         "max_tokens": args.max_tokens,
                         "max_turns": max_turns,
+                        "shared_server": server is None,
                         "passed": passed,
                         "verify_detail": vdetail,
                         "terminated_cleanly": terminated_cleanly(harness, rstatus, rc, proxy.state.turn_limit_hit, extra),
@@ -293,8 +303,9 @@ def run(args: argparse.Namespace) -> None:
                         raise SystemExit("model server is down; stopping (rerun resumes)")
     finally:
         proxy.stop()
-        server.kill()
-        server.wait()
+        if server is not None:
+            server.kill()
+            server.wait()
 
 
 def main() -> None:
@@ -309,6 +320,8 @@ def main() -> None:
     p.add_argument("--max-tokens", type=int, default=1024)
     p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--threads", type=int, default=os.cpu_count() or 4)
+    p.add_argument("--upstream-port", type=int, default=0,
+                   help="use an already running model server, shared with other runners; wall times are then not comparable")
     p.add_argument("--output", required=True)
     run(p.parse_args())
 
