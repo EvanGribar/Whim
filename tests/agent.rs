@@ -1284,3 +1284,52 @@ fn repetition_stops_the_run_without_executing_tool_calls() {
     assert_eq!(last.role, Role::Assistant);
     assert!(last.tool_calls.is_empty());
 }
+
+/// Seen in the Stage 3 evaluation: llama.cpp answers HTTP 500 when the model's
+/// tool-call arguments are truncated JSON. The run should continue, not stop.
+#[test]
+fn malformed_tool_call_from_server_is_retried_not_fatal() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = || {
+        Err(ProviderError::Http {
+            status: 500,
+            detail: "Failed to parse tool call arguments as JSON: missing closing quote".into(),
+        })
+    };
+    let p = ScriptedProvider::with_results(vec![
+        bad(),
+        Ok(tool_response(vec![call(
+            "w1",
+            "write",
+            json!({"path": "a.txt", "content": "hi"}),
+        )])),
+        Ok(text_response("done")),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("write a.txt");
+    assert_eq!(r.status, Status::Completed, "{r:?}");
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "hi");
+    // The model was told what happened before its second attempt.
+    let reqs = p.requests.lock().unwrap();
+    let note = reqs[1].0.last().unwrap();
+    assert_eq!(note.role, Role::User);
+    assert!(note.content.as_deref().unwrap().contains("not valid JSON"));
+    drop(reqs);
+
+    // A server that keeps rejecting stops after the retry budget.
+    let p = ScriptedProvider::with_results(vec![bad(), bad(), bad(), Ok(text_response("x"))]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("again");
+    assert_eq!(r.status, Status::ProviderError);
+    assert_eq!(p.requests.lock().unwrap().len(), 3);
+}
