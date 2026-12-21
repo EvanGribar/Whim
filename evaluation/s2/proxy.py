@@ -22,6 +22,8 @@ class RecordingState:
         self.max_tokens = max_tokens
         self.seed = seed
         self.cache_prompt = cache_prompt
+        # Stage 2 used greedy decoding; Stage 3 sets this for repeated sampled attempts.
+        self.temperature = 0.0
         self.lock = threading.Lock()
         self.turns: list[dict[str, Any]] = []
         self.turn_limit_hit = False
@@ -111,7 +113,7 @@ def _make_handler(state: RecordingState):
             stream = bool(payload.get("stream"))
 
             # Enforce identical inference parameters across harnesses.
-            payload["temperature"] = 0
+            payload["temperature"] = state.temperature
             payload["seed"] = state.seed
             payload["cache_prompt"] = state.cache_prompt
             payload["max_tokens"] = state.max_tokens

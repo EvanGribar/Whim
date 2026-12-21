@@ -1187,9 +1187,14 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         } else {
             sample.join(", ")
         };
+        let elsewhere = if base != env.ws.root() {
+            matches_elsewhere(env, args)
+        } else {
+            String::new()
+        };
         return ToolOutput::empty(
             ErrorClass::EmptySearch,
-            format!("{what}. Sample files: {samples}{note}"),
+            format!("{what} under {raw_dir:?}. Sample files: {samples}{elsewhere}{note}"),
         );
     }
     let mut out = hits.join("\n");
@@ -1203,6 +1208,37 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     }
     out.push_str(&note);
     ToolOutput::ok(out)
+}
+
+/// After an empty search in a subdirectory, run the same search from the
+/// workspace root and name up to a few places where it does match. Small
+/// models often guess the wrong directory and conclude the thing doesn't exist.
+fn matches_elsewhere(env: &ToolEnv<'_>, args: &Map<String, Value>) -> String {
+    const SHOW: usize = 5;
+    let mut root_args = args.clone();
+    root_args.insert("path".into(), Value::String(".".into()));
+    let out = handle_find(env, &root_args);
+    if !out.ok || out.error_class == ErrorClass::EmptySearch {
+        return String::new();
+    }
+    let lines: Vec<&str> = out
+        .text
+        .lines()
+        .filter(|l| !l.starts_with("...") && !l.starts_with('['))
+        .collect();
+    let mut s = format!(
+        "\nThe same search from the workspace root matches {}:",
+        if lines.len() > SHOW {
+            "elsewhere (first few)"
+        } else {
+            "elsewhere"
+        }
+    );
+    for l in lines.iter().take(SHOW) {
+        s.push_str("\n  ");
+        s.push_str(l);
+    }
+    s
 }
 
 // ---------- exec ----------

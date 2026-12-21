@@ -38,6 +38,30 @@ Use tools to inspect, edit, and verify in the workspace before answering. \
 Prefer exact minimal edits and check results. Be concise. \
 If the task asks for only a value or a specific format, your final reply must be exactly that, with no explanation.";
 
+/// Retries per task after the server rejects a malformed tool call.
+const MAX_MALFORMED_RETRIES: u32 = 2;
+
+const MALFORMED_TOOL_CALL_NOTE: &str = "[whim] Your last tool call was rejected before it ran: \
+its arguments were not valid JSON (they may have been cut off by the output token limit). \
+Nothing was executed. Send the tool call again with complete, valid JSON arguments; \
+for long content, make several smaller edits instead of one large one.";
+
+/// True for a server error that means "the model's tool-call arguments could
+/// not be parsed" (llama.cpp returns HTTP 500 with such a message). Other
+/// provider errors still end the run.
+pub fn is_malformed_tool_call(e: &ProviderError) -> bool {
+    let ProviderError::Http { status, detail } = e else {
+        return false;
+    };
+    let d = detail.to_ascii_lowercase();
+    (400..600).contains(status)
+        && (d.contains("tool call") || d.contains("tool_call"))
+        && (d.contains("parse") || d.contains("json"))
+}
+
+const CUT_OFF_ARGS_HINT: &str = " (the response reached the output token limit, so the arguments \
+were cut off; send a shorter call, for example write a large file in several smaller edits)";
+
 /// Starts the user message that replaces history after `summarize_history`.
 pub const SUMMARY_MARKER: &str = "[whim] Summary of the conversation so far";
 
@@ -677,6 +701,7 @@ impl Agent {
             verification: self.verify.report(),
         };
         let guard_start = self.guard.interventions;
+        let mut malformed_retries = 0u32;
 
         'turns: for turn in 1..=self.config.max_turns {
             r.turns = turn;
@@ -708,7 +733,7 @@ impl Agent {
             );
 
             let mut overflow_retries = 0u32;
-            let (resp, sent_raw) = loop {
+            let (mut resp, sent_raw) = loop {
                 let sent_raw =
                     estimate_schema_tokens(&schemas) + estimate_messages_tokens(&self.messages);
                 let observer = &mut self.observer;
@@ -771,6 +796,22 @@ impl Agent {
                         self.notify(UiEvent::Notice(&msg));
                         continue;
                     }
+                }
+                if is_malformed_tool_call(&err) && malformed_retries < MAX_MALFORMED_RETRIES {
+                    // The server could not parse the model's tool call (typically
+                    // JSON cut off by max_tokens). Nothing ran; tell the model and
+                    // let it try again instead of ending the task.
+                    malformed_retries += 1;
+                    self.events.emit(
+                        "malformed_tool_call",
+                        json!({"turn": turn, "retry": malformed_retries, "error": text::head(&err.to_string(), 300)}),
+                    );
+                    self.notify(UiEvent::Notice(
+                        "the model sent a tool call the server could not parse; asking it to resend",
+                    ));
+                    self.messages.push(Message::user(MALFORMED_TOOL_CALL_NOTE));
+                    self.persist_transcript();
+                    continue 'turns;
                 }
                 self.fail_provider(&mut r, turn, err);
                 break 'turns;
@@ -877,6 +918,15 @@ impl Agent {
                 break;
             }
 
+            if resp.finish_reason == "length" {
+                // Output cut off by max_tokens mid-call leaves unparseable
+                // arguments; say why, so the model sends a smaller call.
+                for tc in &mut resp.tool_calls {
+                    if let Some(err) = &mut tc.parse_error {
+                        err.push_str(CUT_OFF_ARGS_HINT);
+                    }
+                }
+            }
             self.messages.push(Message::assistant(
                 content,
                 resp.tool_calls.iter().map(ToolCall::to_msg).collect(),
@@ -1455,6 +1505,23 @@ mod tests {
             .map(|m| m.content.clone().unwrap())
             .collect();
         assert_eq!(texts, ["together", "together", "together"]);
+    }
+
+    #[test]
+    fn recognizes_malformed_tool_call_errors() {
+        let http = |status, d: &str| ProviderError::Http {
+            status,
+            detail: d.into(),
+        };
+        assert!(is_malformed_tool_call(&http(
+            500,
+            r#"{"error":{"code":500,"message":"Failed to parse tool call arguments as JSON: parse error"}}"#
+        )));
+        assert!(!is_malformed_tool_call(&http(500, "internal server error")));
+        assert!(!is_malformed_tool_call(&http(401, "invalid api key")));
+        assert!(!is_malformed_tool_call(&ProviderError::Connection(
+            "tool call parse".into()
+        )));
     }
 
     #[test]

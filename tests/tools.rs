@@ -294,6 +294,30 @@ fn find_glob_regex_gitignore_and_empty_hint() {
     assert!(miss.text.contains("Sample files"));
 }
 
+/// Stage 3 evaluation, task explore-01: the model searched `env/` for
+/// `prod.json`, found nothing, and concluded the file did not exist. It was in
+/// `config/`. An empty search in a subdirectory now names matches elsewhere.
+#[test]
+fn empty_find_in_subdirectory_points_to_matches_elsewhere() {
+    let mut fx = Fx::new();
+    fs::create_dir_all(fx.path("env")).unwrap();
+    fs::create_dir_all(fx.path("config")).unwrap();
+    fs::write(fx.path("env/active.txt"), "prod\n").unwrap();
+    fs::write(fx.path("config/prod.json"), "{\"port\": 8443}\n").unwrap();
+
+    let miss = fx.run("find", json!({"path": "env", "glob": "prod.json"}));
+    assert_eq!(miss.error_class, ErrorClass::EmptySearch);
+    assert!(miss.text.contains("under \"env\""), "{}", miss.text);
+    assert!(miss.text.contains("config/prod.json"), "{}", miss.text);
+
+    let miss = fx.run("find", json!({"path": "env", "pattern": "8443"}));
+    assert!(miss.text.contains("config/prod.json:1:"), "{}", miss.text);
+
+    // Nothing anywhere: no "elsewhere" section.
+    let none = fx.run("find", json!({"path": "env", "glob": "nope.yaml"}));
+    assert!(!none.text.contains("elsewhere"), "{}", none.text);
+}
+
 #[cfg(unix)]
 #[test]
 fn find_never_reads_through_symlinks_out_of_workspace() {
