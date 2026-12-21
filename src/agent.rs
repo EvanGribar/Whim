@@ -1,11 +1,12 @@
 //! The agent coordinator: compact prompt, permission-checked tools, loop guard,
 //! observation spilling, event log, interruption and session recovery.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use crate::answer_format;
 use crate::context::{ContextBudget, ObservationStore};
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
-use crate::loop_guard::{Action, LoopGuard};
+use crate::loop_guard::{self, Action, LoopGuard};
 use crate::message::{Message, Role, ToolCall};
 use crate::permissions::PermissionPolicy;
 use crate::provider::{Provider, ProviderError};
@@ -53,6 +54,9 @@ pub struct AgentConfig {
     /// final reply looks like an explanation, ask the model once to restate its
     /// answer in the requested form. Costs at most one extra short turn.
     pub answer_format_retry: bool,
+    /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
+    /// response that run at the same time. 1 runs every call in order, one at a time.
+    pub max_parallel_tools: usize,
 }
 
 impl Default for AgentConfig {
@@ -67,9 +71,13 @@ impl Default for AgentConfig {
             test_commands: Vec::new(),
             reasoning_answer: false,
             answer_format_retry: true,
+            max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
         }
     }
 }
+
+/// Default cap on concurrent read-only tool calls.
+pub const DEFAULT_PARALLEL_TOOLS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -541,14 +549,17 @@ impl Agent {
             self.persist_transcript();
 
             let mut halt: Option<(Status, String)> = None;
-            for (i, tc) in resp.tool_calls.iter().enumerate() {
+            let calls = &resp.tool_calls;
+            let mut i = 0;
+            while i < calls.len() {
                 if let Some((_, reason)) = &halt {
                     let note = format!("[whim] skipped: run stopped ({reason})");
-                    self.messages.push(Message::tool(tc.id.clone(), note));
+                    self.messages.push(Message::tool(calls[i].id.clone(), note));
+                    i += 1;
                     continue;
                 }
                 if self.cancel.load(Ordering::SeqCst) {
-                    for rest in &resp.tool_calls[i..] {
+                    for rest in &calls[i..] {
                         self.messages.push(Message::tool(
                             rest.id.clone(),
                             "[whim] interrupted by the user before this call ran",
@@ -557,9 +568,22 @@ impl Agent {
                     halt = Some((Status::Interrupted, "interrupted".into()));
                     break;
                 }
+                let end = self.parallel_batch_end(calls, i);
+                if end - i > 1 {
+                    let batch = &calls[i..end];
+                    let texts = self.run_parallel_batch(turn, batch, &mut halt);
+                    r.tool_calls += texts.iter().filter(|(_, attempted)| *attempted).count() as u32;
+                    for (tc, (text, _)) in batch.iter().zip(texts) {
+                        self.messages.push(Message::tool(tc.id.clone(), text));
+                    }
+                    i = end;
+                    continue;
+                }
+                let tc = &calls[i];
                 r.tool_calls += 1;
                 let text = self.run_tool_call(turn, tc, &mut halt);
                 self.messages.push(Message::tool(tc.id.clone(), text));
+                i += 1;
             }
             self.persist_transcript();
 
@@ -687,13 +711,138 @@ impl Agent {
         }
     }
 
-    /// Execute one tool call and return the text that goes back to the model.
-    fn run_tool_call(
+    /// End (exclusive) of the run of calls starting at `start` that may execute
+    /// concurrently: consecutive, well-formed calls to parallel-safe tools. A call
+    /// identical to an earlier one in the run ends it, so the loop guard sees the
+    /// first result before deciding whether to allow the repeat.
+    fn parallel_batch_end(&self, calls: &[ToolCall], start: usize) -> usize {
+        if self.config.max_parallel_tools <= 1 {
+            return start + 1;
+        }
+        let mut seen = HashSet::new();
+        let mut end = start;
+        for tc in &calls[start..] {
+            if tc.parse_error.is_some()
+                || !self.registry.is_parallel_safe(&tc.name)
+                || !seen.insert(loop_guard::fingerprint(&tc.name, &tc.arguments))
+            {
+                break;
+            }
+            end += 1;
+        }
+        end.max(start + 1)
+    }
+
+    /// Run a batch of parallel-safe calls. Loop-guard checks, logging, UI events
+    /// and result handling happen in call order on this thread, exactly as for
+    /// sequential calls; only the tool handlers run concurrently. Returns, per call,
+    /// the text for the model and whether it counts as an attempted call (false
+    /// only for calls skipped because the run stopped).
+    fn run_parallel_batch(
+        &mut self,
+        turn: u32,
+        batch: &[ToolCall],
+        halt: &mut Option<(Status, String)>,
+    ) -> Vec<(String, bool)> {
+        // Pre-checks in order. A guard stop ends the batch like it ends a sequential run.
+        let mut pre: Vec<Option<String>> = Vec::with_capacity(batch.len());
+        let mut runnable = Vec::new();
+        for (k, tc) in batch.iter().enumerate() {
+            if halt.is_some() {
+                break;
+            }
+            match self.pre_tool(turn, tc, halt) {
+                Ok(()) => {
+                    pre.push(None);
+                    runnable.push(k);
+                }
+                Err(text) => pre.push(Some(text)),
+            }
+        }
+        for &k in &runnable {
+            let tc = &batch[k];
+            self.events.emit(
+                "tool_start",
+                json!({"turn": turn, "call_id": tc.id, "tool": tc.name, "args": tc.arguments, "parallel": runnable.len()}),
+            );
+        }
+
+        let mut outputs: Vec<Option<ToolOutput>> = vec![None; batch.len()];
+        let workers = self.config.max_parallel_tools.min(runnable.len()).max(1);
+        let env = ToolEnv {
+            ws: &self.ws,
+            limits: &self.config.limits,
+            obs: &self.obs,
+            cancel: Some(&self.cancel),
+        };
+        let registry = &self.registry;
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let j = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&k) = runnable.get(j) else { break };
+                            let tc = &batch[k];
+                            done.push((
+                                k,
+                                registry.execute_read_only(&env, &tc.name, &tc.arguments),
+                            ));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for h in handles {
+                // Handlers already catch their own panics; a panic here would be a
+                // bug in this loop, and the affected calls are reported below.
+                if let Ok(done) = h.join() {
+                    for (k, out) in done {
+                        outputs[k] = Some(out);
+                    }
+                }
+            }
+        });
+
+        let mut texts = Vec::with_capacity(batch.len());
+        for (k, tc) in batch.iter().enumerate() {
+            if let Some(Some(text)) = pre.get(k) {
+                texts.push((text.clone(), true));
+                continue;
+            }
+            let Some(out) = outputs[k].take() else {
+                let attempted = pre.get(k).is_some();
+                let text = match (attempted, &halt) {
+                    (false, Some((_, reason))) => {
+                        format!("[whim] skipped: run stopped ({reason})")
+                    }
+                    _ => format!("error: internal error in tool '{}'", tc.name),
+                };
+                texts.push((text, attempted));
+                continue;
+            };
+            if !self.registry.is_active(&tc.name) {
+                self.registry.activate(std::slice::from_ref(&tc.name));
+            }
+            self.notify(UiEvent::ToolStart {
+                name: &tc.name,
+                args: &tc.arguments,
+            });
+            texts.push((self.finish_tool(turn, tc, out, None, halt), true));
+        }
+        texts
+    }
+
+    /// Checks that come before running a call: argument parse errors and the
+    /// loop guard. `Err` carries the text that goes back to the model instead.
+    fn pre_tool(
         &mut self,
         turn: u32,
         tc: &ToolCall,
         halt: &mut Option<(Status, String)>,
-    ) -> String {
+    ) -> Result<(), String> {
         if let Some(err) = &tc.parse_error {
             let out = ToolOutput::err(
                 ErrorClass::InvalidArgs,
@@ -702,7 +851,7 @@ impl Agent {
             self.events.emit("tool_result", json!({"turn": turn, "call_id": tc.id, "tool": tc.name, "ok": false, "error_class": "invalid_args"}));
             self.guard
                 .record(&tc.name, &json!({"__raw": tc.raw_arguments}), &out);
-            return out.text;
+            return Err(out.text);
         }
         let pre = self.guard.pre_check(&tc.name, &tc.arguments);
         if matches!(pre.action, Action::Block | Action::Stop) {
@@ -712,7 +861,20 @@ impl Agent {
             }
             let notice = pre.notice();
             self.notify(UiEvent::Notice(&notice));
-            return notice;
+            return Err(notice);
+        }
+        Ok(())
+    }
+
+    /// Execute one tool call and return the text that goes back to the model.
+    fn run_tool_call(
+        &mut self,
+        turn: u32,
+        tc: &ToolCall,
+        halt: &mut Option<(Status, String)>,
+    ) -> String {
+        if let Err(text) = self.pre_tool(turn, tc, halt) {
+            return text;
         }
 
         self.events.emit(
@@ -740,11 +902,24 @@ impl Agent {
             }
             _ => None,
         };
-        let mut out = self
+        let out = self
             .registry
             .execute(&env, &mut self.permissions, &tc.name, &tc.arguments);
         let fs_changed =
             fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
+        self.finish_tool(turn, tc, out, fs_changed, halt)
+    }
+
+    /// Everything after a tool ran: redaction, verification, UI, spilling, loop
+    /// guard and logging. Returns the text that goes back to the model.
+    fn finish_tool(
+        &mut self,
+        turn: u32,
+        tc: &ToolCall,
+        mut out: ToolOutput,
+        fs_changed: Option<bool>,
+        halt: &mut Option<(Status, String)>,
+    ) -> String {
         out.text = self.redactor.text(&out.text);
         self.verify
             .record(&tc.name, &tc.arguments, &out, fs_changed);
@@ -758,13 +933,17 @@ impl Agent {
             // Make the retrieval tool visible from the next request onward.
             self.registry.activate(&["read_obs".to_string()]);
         }
-        let post = self.guard.record(&tc.name, &tc.arguments, &out);
-        if matches!(post.action, Action::Nudge | Action::Stop) {
-            ctx_text.push('\n');
-            ctx_text.push_str(&post.notice());
-            self.events.emit("loop_guard", json!({"turn": turn, "phase": "post", "action": format!("{:?}", post.action).to_lowercase(), "tool": tc.name, "reason": post.reason}));
-            if post.action == Action::Stop {
-                *halt = Some((Status::LoopDetected, post.reason.clone()));
+        // Once the run is stopping, later results in a parallel batch are still
+        // returned (the calls did run) but no longer count toward the loop guard.
+        if halt.is_none() {
+            let post = self.guard.record(&tc.name, &tc.arguments, &out);
+            if matches!(post.action, Action::Nudge | Action::Stop) {
+                ctx_text.push('\n');
+                ctx_text.push_str(&post.notice());
+                self.events.emit("loop_guard", json!({"turn": turn, "phase": "post", "action": format!("{:?}", post.action).to_lowercase(), "tool": tc.name, "reason": post.reason}));
+                if post.action == Action::Stop {
+                    *halt = Some((Status::LoopDetected, post.reason.clone()));
+                }
             }
         }
         if out.error_class == ErrorClass::Interrupted {
@@ -841,6 +1020,67 @@ mod tests {
                 .unwrap()
                 .contains("result unknown")
         );
+    }
+
+    /// Proves that a batch really runs concurrently: each handler waits (bounded)
+    /// until every call in the batch has started. Run one at a time, the first
+    /// call would time out and report "alone".
+    #[test]
+    fn read_only_batch_runs_handlers_concurrently() {
+        use crate::tools::{ToolEnv, ToolSpec};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        fn rendezvous(_: &ToolEnv<'_>, _: &serde_json::Map<String, Value>) -> ToolOutput {
+            STARTED.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while STARTED.load(Ordering::SeqCst) < 3 {
+                if Instant::now() > deadline {
+                    return ToolOutput::ok("alone");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            ToolOutput::ok("together")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = crate::provider::ScriptedProvider::new(vec![
+            crate::provider::tool_response(vec![
+                ToolCall::new("a", "read", json!({"n": 1})),
+                ToolCall::new("b", "read", json!({"n": 2})),
+                ToolCall::new("c", "read", json!({"n": 3})),
+            ]),
+            crate::provider::text_response("done"),
+        ]);
+        let mut agent = Agent::new(
+            dir.path(),
+            Box::new(p),
+            AgentConfig {
+                persist: false,
+                ..Default::default()
+            },
+            PermissionPolicy::default(),
+            Redactor::default(),
+        )
+        .unwrap();
+        agent.registry = ToolRegistry::new(vec![ToolSpec {
+            name: "read",
+            description: "test",
+            parameters: json!({"type": "object"}),
+            capability: None,
+            core: true,
+            handler: rendezvous,
+        }]);
+        let r = agent.run("x");
+        assert_eq!(r.status, Status::Completed);
+        let texts: Vec<_> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.clone().unwrap())
+            .collect();
+        assert_eq!(texts, ["together", "together", "together"]);
     }
 
     #[test]

@@ -445,3 +445,42 @@ fn parity_read_pages_in_200_line_windows() {
     let r = fx.run("read", json!({"path": "long.txt", "start": 401}));
     assert!(r.text.starts_with("[long.txt L401-450/450]"));
 }
+
+#[test]
+fn only_read_only_tools_can_run_concurrently() {
+    let fx = Fx::new();
+    fs::write(fx.ws.root().join("f.txt"), "keep\n").unwrap();
+    for name in ["read", "find", "read_obs"] {
+        assert!(fx.reg.is_parallel_safe(name), "{name}");
+    }
+    for name in ["edit", "write", "exec", "load_tools", "nope"] {
+        assert!(!fx.reg.is_parallel_safe(name), "{name}");
+    }
+    let env = ToolEnv {
+        ws: &fx.ws,
+        limits: &fx.limits,
+        obs: &fx.obs,
+        cancel: None,
+    };
+    // The shared-reference path refuses side-effecting tools, so it can never
+    // bypass the permission check that `execute` applies.
+    let out = fx.reg.execute_read_only(
+        &env,
+        "write",
+        &json!({"path": "f.txt", "content": "clobbered"}),
+    );
+    assert!(!out.ok);
+    assert_eq!(out.error_class, ErrorClass::Internal);
+    let out = fx
+        .reg
+        .execute_read_only(&env, "exec", &json!({"cmd": "echo hi"}));
+    assert!(!out.ok);
+    assert_eq!(
+        fs::read_to_string(fx.ws.root().join("f.txt")).unwrap(),
+        "keep\n"
+    );
+    let out = fx
+        .reg
+        .execute_read_only(&env, "read", &json!({"path": "f.txt"}));
+    assert!(out.ok && out.text.contains("keep"), "{}", out.text);
+}
