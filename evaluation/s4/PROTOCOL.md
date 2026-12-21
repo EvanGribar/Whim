@@ -1,0 +1,46 @@
+# Stage 4 protocol (written before any Stage 4 run, 2026-12-21)
+
+Stage 3 is saturated (Whim 30/30, OpenCode 26/30), so it can no longer separate agents on success. Stage 3 stays as a **regression suite**: it is re-run to catch regressions, and no change is tuned against it.
+
+Stage 4 asks harder questions on tasks no agent has been developed against, with more models and more baselines.
+
+## Task sets
+
+- **dev** (`tasks/dev`): used freely while developing Whim. Results on dev are never reported as evidence of capability, only as defect discovery.
+- **holdout** (`tasks/holdout`): written in the same commit as this protocol, before any Whim change made in Stage 4. Their SHA-256 manifest is in `HOLDOUT.sha256`. Holdout tasks are not run, read for tuning, or debugged against until the Whim commit under test is frozen. Each holdout result is reported, including failures, with the Whim commit it ran.
+- Every task is self-authored for this stage, so no model can have seen it in pretraining. Categories (each set covers all of them): bug in a larger repository from a user-level symptom, multi-file change, ambiguous requirement with an issue description, debugging from a large log (context pressure), long multi-step session, cross-file refactor, exact-answer exploration in a large tree, and a Rust bug in a snapshot of a real project.
+- No task-specific logic may enter Whim. A Whim change needs a reason that holds across tasks and models (a defect seen in traces, or published evidence), and a regression test.
+
+## Grading
+
+Graded after the agent exits, outside the agent, by hidden tests or exact answers the agent never sees. Original tests are restored before grading, so editing tests cannot pass a task. Four outcomes are recorded separately for every attempt:
+
+1. **correct**: the independent grader passed.
+2. **terminated cleanly**: the agent exited by itself with a final answer (not timeout, crash, turn cap or provider error).
+3. **verification accuracy** (Whim only): Whim's `verified/unverified/failed/no_changes` label against the grade.
+4. **recovery**: per attempt, counts of malformed or cut-off tool calls, tool errors, and whether the attempt still finished and passed after each.
+
+## Equal conditions
+
+All agents go through the Stage 2 recording proxy, which forces the same temperature, seed (= attempt index), `max_tokens`, `cache_prompt` and model-call cap for every request. Same machine, same model file, same wall-clock limit, same permissions (all agents may run commands and edit files without prompts), fresh temporary git workspace per attempt, shuffled order. Each agent runs with its own default prompt and tools; only provider settings are configured.
+
+Output budgets: every comparison states its `max_tokens`. The primary budget is 1024; 4096 is run as a second budget on a subset.
+
+## Infrastructure failures and exclusions (fixed before running)
+
+An attempt is **excluded and rerun once** only if one of these holds, and the excluded row is kept in a separate `*-excluded.jsonl` file:
+
+- the model server crashed or was not ready (process exited, or `/health` not OK) during the attempt;
+- the proxy returned 502/504 for a request that never reached the model server, before the agent's first model reply;
+- the grader crashed for a reason unrelated to the workspace (for example missing toolchain), verified by grading the untouched fixture;
+- the host ran out of disk or memory (OOM kill of the server or proxy).
+
+Everything else counts against the agent, including timeouts, turn-cap hits, malformed tool calls, provider errors that the agent caused (for example by replaying invalid history), crashes and empty answers. A second infrastructure failure on the rerun is reported as such and the cell is left empty, not filled.
+
+## Measurements per attempt
+
+Pass, termination, wall time, model calls, prompt and output tokens, prompt tokens actually evaluated by the server (after prefix cache), agent CPU time (user+system from `wait4`), agent peak RSS, cut-off/malformed tool calls, tool errors, Whim's verification label. Tokens per **passed** attempt is reported, not only per attempt.
+
+## Reporting
+
+Pass rates with 95% Wilson intervals, paired comparisons on (task, attempt) with an exact McNemar test, per-category breakdown and a failure-mode table. With the sample sizes possible on a 4-vCPU CPU-only machine, differences of a few attempts are reported as inconclusive. No performance claim without a measurement.
