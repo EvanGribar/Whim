@@ -45,6 +45,7 @@ whim resume <session-id>              # continue a specific one (no id: the most
 whim undo                             # revert the file changes of the last task (most recent session)
 whim inspect <session-id>             # tokens, cache hits, guard interventions, unfinished tools
 whim tools                            # tool schemas and static prompt size
+whim mcp                              # start configured MCP servers, list their tools
 whim config                           # effective settings
 ```
 
@@ -82,6 +83,21 @@ Some built-in defaults still date from the research phase, which used small loca
 
 API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file and never accepted on the command line. A preset's variable is only used for that preset's exact origin: `--provider openai --base-url https://other.example/v1` does **not** send `OPENAI_API_KEY`, and it is never sent to a local server. Any key is refused over plain `http://` to a non-loopback host unless you pass `--allow-insecure-http`.
 
+### MCP servers
+
+Whim connects to MCP servers over stdio or Streamable HTTP (protocol 2026-07-28 and the earlier `initialize`-based revisions). Configure them in the user config file under `mcp_servers` (or `mcpServers`):
+
+```json
+{
+  "mcp_servers": {
+    "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"]},
+    "github": {"url": "https://api.githubcopilot.com/mcp/", "bearer_token_env": "GITHUB_PAT"}
+  }
+}
+```
+
+Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `load_tools` unless the server is marked `"eager": true`, and need approval by default (`mcp` permission: `ask`, settable per server or with `--mcp`). `whim mcp` starts the configured servers and lists their tools. Details, security notes and what is not supported yet: [docs/MCP.md](docs/MCP.md).
+
 ## What is implemented
 
 **Tools** (core set, about 1.4 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and are activated automatically when needed (a spilled observation activates `read_obs`).
@@ -107,7 +123,22 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
 - Progress indicator: while a model request is in flight, an interactive terminal shows one self-erasing stderr line, `waiting for model… 12s`, `thinking… ~300 tokens, 25s`, or `writing tool call… ~80 tokens, 31s`. It is built from byte counts only; reasoning text is never displayed. It updates at most every 200 ms, also while the server is still reading the prompt, and is off when stderr is not a terminal, in `--json` mode, and with `TERM=dumb`.
 - Repetition stop: if the newest streamed output (answer text, reasoning, or tool-call arguments) is one block repeated back to back at least 4 times and at least 1,536 bytes in total, Whim closes the stream, keeps one copy of the text, runs none of that response's tool calls, and ends with status `repetition`. The check is exact (KMP over the last 4 KB, every 128 bytes), so near-repeats such as an incrementing counter are not caught, and a file the model writes that legitimately ends in many identical lines would be stopped too. Non-streamed responses are checked after they arrive.
-- Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable. Context compaction rewrites old tool results to short stubs in infrequent batches and keeps the full text retrievable with `read_obs`.
+- Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable.
+
+**Context management**
+
+Long sessions are kept inside the model's context window without an extra model call. Before each request Whim estimates the prompt size; above 85% of `context_budget` it compacts older history down to 60%, in stages that stop as soon as the prompt fits:
+
+1. Old tool results become one-line stubs.
+2. Long string arguments of old tool calls (whole-file `write` contents, large `edit` snippets) become stubs; the arguments stay valid JSON.
+3. Whole old steps (a tool-call message and its results) are removed and replaced by one note listing each call and its outcome.
+
+Everything removed is saved first and its stub or note names a `read_obs` id, so the model can read the exact text back (the full text stays on disk under the session directory). The system prompt and every user message are never removed. The last 6 messages are left alone unless the prompt would still exceed the budget, in which case only the latest step is protected. Role order stays valid for strict chat templates (no orphan tool results, no two assistant messages in a row).
+
+- **Calibrated estimates.** The ~4 bytes/token estimate is corrected with the `prompt_tokens` the server reports for each request, so code-heavy prompts that tokenize densely are not underestimated.
+- **Overflow recovery.** If the server still rejects a prompt as too long (OpenAI `context_length_exceeded`, llama.cpp "exceeds the available context size", "prompt is too long", and similar), Whim compacts harder, lowers the session's budget to below what failed, and retries, at most twice per turn.
+- **`/compact [focus]`** in an interactive session asks the model for a summary of the conversation (goals, decisions, files changed, errors, next steps), replaces the history with it, and keeps the full earlier transcript retrievable with `read_obs`. If the summary request fails, it falls back to the deterministic compaction above. **`/context`** shows the estimated prompt size against the budget.
+- Every compaction is logged as a `compaction` event (stage counts, tokens before and after) and counted in `whim inspect`.
 - Append-only JSONL event log and an atomically written transcript per session under `.whim/sessions/` (directory mode 0700, files 0600, `.whim/.gitignore` keeps them out of git). Known secret values are redacted from the event log, transcript, and tool output sent to the model.
 - Resume: `whim continue` or `whim resume` reopens the most recent session (by last activity) with its full conversation; the interactive session then shows how many tasks it holds, the last task and the start of the last answer. `/sessions` lists saved sessions from inside a chat. Tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
 - No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
@@ -151,20 +182,23 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - Path checks cannot defeat a concurrent process running as you that swaps directories between check and use; they prevent accidents and model mistakes, not a local attacker.
 - Secret redaction only covers values Whim knows about (credential-looking environment variables and the configured API key).
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.
-- Token counts in the CLI are estimates (~4 bytes/token) unless the server reports usage.
+- Token counts in the CLI are estimates (~4 bytes/token, calibrated against server-reported usage once a request has been answered). Compaction keeps the estimate under the budget; it cannot know a server's window in advance, so set `--context-budget` to your model's window minus room for `--max-tokens`, or rely on overflow recovery.
+- Automatic compaction is deterministic and drops detail: the stub or note is all the model sees of an old step unless it calls `read_obs`. Model-written summaries only happen on `/compact`. Whether either helps task completion has not been measured.
 - Automated tests use a scripted provider and in-process HTTP servers. No specific provider, hosted or local, has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
-- No MCP, plugins or subagents yet.
-- Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands.
+- No plugins or subagents yet. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation); see [docs/MCP.md](docs/MCP.md).
+- Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands or MCP tools.
 
 ## Measurements so far
 
 Only one thing has been measured, on the Linux cloud development container, comparing the release binary with the Python v0.1.0 runtime it replaced: `whim tools` (startup, no model call) took a median of **1.4 ms vs 89 ms** over 20 runs, with peak RSS of about **13 MB vs 22 MB**. This says nothing about agent task completion, token use or end-to-end latency, which have **not** been measured for v0.2.0.
 
 A first end-to-end smoke test on three real coding tasks (a Python bug fix, a multi-file Python feature, a Rust bug fix) is recorded in [evaluation/real-tasks](evaluation/real-tasks/README.md): with Qwen3.5 9B on CPU, Whim completed and verified all three; with Qwen3 4B, one. One run per task, so this is not a success rate.
+
+MCP: with two Node.js MCP servers configured, a `whim run` against a stub model took a median of 512 ms instead of 3 ms, mostly server start-up and shutdown; see [docs/MCP.md](docs/MCP.md#measured-cost). No task results with MCP tools have been measured.
 
 ## Unverified hypotheses
 

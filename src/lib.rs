@@ -10,6 +10,7 @@ pub mod events;
 pub mod fileio;
 pub mod instructions;
 pub mod loop_guard;
+pub mod mcp;
 pub mod message;
 pub mod permissions;
 pub mod process;

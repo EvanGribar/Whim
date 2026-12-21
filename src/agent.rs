@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 
 use crate::answer_format;
 use crate::checkpoint::{Checkpoint, Checkpoints, UndoReport};
-use crate::context::{ContextBudget, ObservationStore};
+use crate::context::{
+    Calibration, CompactionReport, ContextBudget, ObservationStore, estimate_messages_tokens,
+    estimate_schema_tokens, is_context_overflow,
+};
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
 use crate::loop_guard::{self, Action, LoopGuard};
@@ -24,7 +27,9 @@ use crate::provider::{FINISH_REPETITION, Progress, Provider, ProviderError, Stre
 use crate::redact::Redactor;
 use crate::repetition::{self, find_loop};
 use crate::text;
-use crate::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
+use crate::tools::{
+    ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
+};
 use crate::verify::{self, Verification, VerificationTracker};
 use crate::workspace::Workspace;
 
@@ -56,6 +61,15 @@ pub fn is_malformed_tool_call(e: &ProviderError) -> bool {
 
 const CUT_OFF_ARGS_HINT: &str = " (the response reached the output token limit, so the arguments \
 were cut off; send a shorter call, for example write a large file in several smaller edits)";
+
+/// Starts the user message that replaces history after `summarize_history`.
+pub const SUMMARY_MARKER: &str = "[whim] Summary of the conversation so far";
+
+const SUMMARY_PROMPT: &str = "Write a summary of this conversation so far that lets you continue \
+the work without the earlier messages. Include: the user's goals and constraints; decisions made; \
+files read or changed and what changed; commands run and their results (exact error messages \
+that still matter); the current state; and the remaining next steps. Use short bullet points. \
+Do not call tools.";
 
 const UNKNOWN_RESULT: &str = "[whim] result unknown: the session ended before this tool call finished. \
 Verify the workspace state before retrying it.";
@@ -215,8 +229,22 @@ pub struct Agent {
     redactor: Redactor,
     cancel: Arc<AtomicBool>,
     observer: Option<Observer>,
+    /// Active tools from a resumed transcript that are not registered (yet),
+    /// e.g. MCP tools whose servers start after the transcript is loaded.
+    restored_active: Vec<String>,
     checkpoints: Checkpoints,
     pending_note: Option<String>,
+    calibration: Calibration,
+}
+
+/// Estimated prompt size against the budget, for display.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextUsage {
+    pub estimated_tokens: usize,
+    pub budget_tokens: usize,
+    pub messages: usize,
+    /// Factor applied to the byte-based estimate, learned from provider usage.
+    pub scale: f64,
 }
 
 fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
@@ -326,6 +354,8 @@ impl Agent {
             redactor,
             cancel: Arc::new(AtomicBool::new(false)),
             observer: None,
+            restored_active: Vec::new(),
+            calibration: Calibration::default(),
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
             config,
@@ -357,8 +387,26 @@ impl Agent {
         &self.ws
     }
 
-    pub fn active_tools(&self) -> Vec<&'static str> {
+    pub fn active_tools(&self) -> Vec<&str> {
         self.registry.names(true)
+    }
+
+    /// Register external (e.g. MCP) tools. Tools a resumed session had active
+    /// are re-activated. Returns names that were refused because they clash
+    /// with an existing tool.
+    pub fn add_external_tools(&mut self, specs: Vec<ExternalSpec>) -> Vec<String> {
+        let rejected = self.registry.add_external(specs);
+        if !self.restored_active.is_empty() {
+            let names = std::mem::take(&mut self.restored_active);
+            let (_, missing) = self.registry.activate(&names);
+            self.restored_active = missing;
+        }
+        rejected
+    }
+
+    /// Append an entry to the session's event log.
+    pub fn log_event(&mut self, kind: &str, data: Value) {
+        self.events.emit(kind, data);
     }
 
     /// File changes that `undo` can revert, oldest first.
@@ -390,6 +438,159 @@ impl Agent {
         self.persist_transcript();
     }
 
+    /// The current estimated prompt size (system prompt, history and active
+    /// tool schemas), calibrated against the provider's reported usage.
+    pub fn context_usage(&self) -> ContextUsage {
+        let raw = estimate_schema_tokens(&self.registry.active_schemas())
+            + estimate_messages_tokens(&self.messages);
+        ContextUsage {
+            estimated_tokens: self.calibration.apply(raw),
+            budget_tokens: self.config.budget.max_tokens,
+            messages: self.messages.len(),
+            scale: self.calibration.scale(),
+        }
+    }
+
+    /// Run deterministic compaction now, down to the budget's target ratio,
+    /// protecting only the latest step.
+    pub fn compact_now(&mut self) -> CompactionReport {
+        let schemas = self.registry.active_schemas();
+        let target = ((self.config.budget.max_tokens as f64 * self.config.budget.target_ratio)
+            as usize)
+            .min(self.context_usage().estimated_tokens / 2);
+        let rep = self.config.budget.compact_to(
+            &mut self.messages,
+            &schemas,
+            &mut self.obs,
+            self.calibration.scale(),
+            target,
+            false,
+        );
+        self.after_compaction(0, &rep, "manual");
+        rep
+    }
+
+    /// Ask the model to summarize the conversation, then replace the history
+    /// with that summary. The full earlier transcript is kept in the
+    /// observation store and the summary names its `read_obs` id. `focus` is
+    /// an optional instruction about what the summary should keep.
+    pub fn summarize_history(&mut self, focus: Option<&str>) -> Result<CompactionReport, String> {
+        if !self.messages.iter().any(|m| m.role == Role::Assistant) {
+            return Err("nothing to summarize yet".into());
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        let before = self.context_usage().estimated_tokens;
+        // Make sure the summary request itself fits.
+        let mut request = self.messages.clone();
+        let target =
+            (self.config.budget.max_tokens as f64 * self.config.budget.target_ratio) as usize;
+        self.config.budget.compact_to(
+            &mut request,
+            &[],
+            &mut self.obs,
+            self.calibration.scale(),
+            target,
+            false,
+        );
+        let mut ask = SUMMARY_PROMPT.to_string();
+        if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
+            ask.push_str(&format!("\nPay particular attention to: {f}"));
+        }
+        // A trailing summary message waiting for the next task is merged, not duplicated.
+        match request.last_mut() {
+            Some(m) if m.role == Role::User => {
+                let c = m.content.get_or_insert_with(String::new);
+                c.push_str("\n\n");
+                c.push_str(&ask);
+            }
+            _ => request.push(Message::user(ask)),
+        }
+        let resp = self
+            .provider
+            .complete(&request, &[], &mut |_| {}, Some(&self.cancel))
+            .map_err(|e| format!("summary request failed: {e}"))?;
+        let mut summary = resp.content.trim().to_string();
+        if summary.is_empty() && self.config.reasoning_answer && resp.finish_reason != "length" {
+            summary = resp.reasoning.trim().to_string();
+        }
+        if summary.is_empty() {
+            return Err("the model returned an empty summary".into());
+        }
+        // Keep the full transcript retrievable.
+        let record: String = self.messages[1..]
+            .iter()
+            .filter_map(|m| serde_json::to_string(m).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reference = self
+            .obs
+            .store(&record)
+            .map(|id| format!(" (earlier messages were replaced by this summary; full record: read_obs id={id})"))
+            .unwrap_or_default();
+        if !reference.is_empty() && !self.registry.is_active("read_obs") {
+            self.registry.activate(&["read_obs".to_string()]);
+        }
+        let removed = self.messages.len() - 1;
+        self.messages.truncate(1);
+        self.messages.push(Message::user(format!(
+            "{SUMMARY_MARKER}{reference}:\n\n{summary}"
+        )));
+        self.guard = LoopGuard::default();
+        let rep = CompactionReport {
+            elided_messages: removed,
+            tokens_before: before,
+            tokens_after: self.context_usage().estimated_tokens,
+            ..Default::default()
+        };
+        self.after_compaction(0, &rep, "summary");
+        Ok(rep)
+    }
+
+    fn fail_provider(&mut self, r: &mut AgentResult, turn: u32, e: ProviderError) {
+        if matches!(e, ProviderError::Interrupted) {
+            r.status = Status::Interrupted;
+            r.stop_reason = "interrupted".into();
+            return;
+        }
+        r.status = Status::ProviderError;
+        r.stop_reason = e.to_string();
+        r.final_answer = format!("Provider error: {e}");
+        self.events
+            .emit("error", json!({"turn": turn, "error": e.to_string()}));
+    }
+
+    fn after_compaction(&mut self, turn: u32, rep: &CompactionReport, reason: &str) {
+        if !rep.changed() {
+            return;
+        }
+        if self.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("read_obs id="))
+                || m.tool_calls
+                    .iter()
+                    .any(|t| t.function.arguments.contains("read_obs id="))
+        }) && !self.registry.is_active("read_obs")
+        {
+            self.registry.activate(&["read_obs".to_string()]);
+        }
+        self.events.emit(
+            "compaction",
+            json!({
+                "turn": turn,
+                "reason": reason,
+                "count": rep.count(),
+                "outputs": rep.outputs,
+                "arguments": rep.arguments,
+                "elided_messages": rep.elided_messages,
+                "tokens_before": rep.tokens_before,
+                "tokens_after": rep.tokens_after,
+                "budget": self.config.budget.max_tokens,
+            }),
+        );
+        self.persist_transcript();
+    }
+
     fn notify(&mut self, ev: UiEvent<'_>) {
         if let Some(o) = self.observer.as_mut() {
             o(ev);
@@ -414,7 +615,8 @@ impl Agent {
         // Always use the current system prompt (it may have changed between versions).
         msgs[0] = Message::system(self.config.system_prompt.clone());
         self.messages = msgs;
-        self.registry.activate(&t.active_tools);
+        let (_, missing) = self.registry.activate(&t.active_tools);
+        self.restored_active = missing;
         self.pending_note = t.pending_note;
         self.events
             .emit("session_resume", json!({"messages": self.messages.len()}));
@@ -459,7 +661,21 @@ impl Agent {
             Some(note) => format!("{note}\n\n{task}"),
             None => task.to_string(),
         };
-        self.messages.push(Message::user(content));
+        match self.messages.last_mut() {
+            // A summary from `summarize_history` waits for the next task; join
+            // them so user and assistant messages keep alternating.
+            Some(m)
+                if m.role == Role::User
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with(SUMMARY_MARKER)) =>
+            {
+                let c = m.content.get_or_insert_with(String::new);
+                c.push_str("\n\n---\n\n");
+                c.push_str(&content);
+            }
+            _ => self.messages.push(Message::user(content)),
+        }
         self.events.emit(
             "task",
             json!({"task": task, "workspace": self.ws.root().display().to_string()}),
@@ -495,15 +711,18 @@ impl Agent {
                 break;
             }
             let schemas = self.registry.active_schemas();
-            let compacted = self
-                .config
-                .budget
-                .compact(&mut self.messages, &schemas, &mut self.obs);
-            if compacted > 0 {
-                r.compactions += compacted as u32;
-                self.events
-                    .emit("compaction", json!({"turn": turn, "count": compacted}));
+            let rep = self.config.budget.compact(
+                &mut self.messages,
+                &schemas,
+                &mut self.obs,
+                self.calibration.scale(),
+            );
+            if rep.changed() {
+                r.compactions += rep.count() as u32;
+                self.after_compaction(turn, &rep, "budget");
             }
+            // Compaction may have activated read_obs.
+            let schemas = self.registry.active_schemas();
             let tool_names: Vec<&str> = schemas
                 .iter()
                 .filter_map(|s| s["function"]["name"].as_str())
@@ -513,36 +732,79 @@ impl Agent {
                 json!({"turn": turn, "active_tools": tool_names}),
             );
 
-            let observer = &mut self.observer;
-            let mut on_text = |ev: StreamEvent<'_>| {
-                if let Some(o) = observer.as_mut() {
-                    match ev {
-                        StreamEvent::Text(t) => o(UiEvent::Text(t)),
-                        StreamEvent::Progress(p) => o(UiEvent::Generating(p)),
+            let mut overflow_retries = 0u32;
+            let (mut resp, sent_raw) = loop {
+                let sent_raw =
+                    estimate_schema_tokens(&schemas) + estimate_messages_tokens(&self.messages);
+                let observer = &mut self.observer;
+                let mut on_text = |ev: StreamEvent<'_>| {
+                    if let Some(o) = observer.as_mut() {
+                        match ev {
+                            StreamEvent::Text(t) => o(UiEvent::Text(t)),
+                            StreamEvent::Progress(p) => o(UiEvent::Generating(p)),
+                        }
+                    }
+                };
+                let result = self.provider.complete(
+                    &self.messages,
+                    &schemas,
+                    &mut on_text,
+                    Some(&self.cancel),
+                );
+                self.notify(UiEvent::GenerationDone);
+                let err = match result {
+                    Ok(resp) => break (resp, sent_raw),
+                    Err(e) => e,
+                };
+                if let ProviderError::Http { status, detail } = &err
+                    && overflow_retries < 2
+                    && is_context_overflow(*status, detail)
+                {
+                    // The server's window is smaller than the configured budget.
+                    // Learn a smaller budget for this session and retry once more
+                    // with the history cut harder (only the latest step protected).
+                    overflow_retries += 1;
+                    let sent = self.calibration.apply(sent_raw);
+                    let learned = (sent * 8 / 10).max(1024);
+                    if learned < self.config.budget.max_tokens {
+                        self.config.budget.max_tokens = learned;
+                    }
+                    let ratio = if overflow_retries == 1 { 0.6 } else { 0.35 };
+                    let target = ((sent as f64 * ratio) as usize).min(
+                        (self.config.budget.max_tokens as f64 * self.config.budget.target_ratio)
+                            as usize,
+                    );
+                    let rep = self.config.budget.compact_to(
+                        &mut self.messages,
+                        &schemas,
+                        &mut self.obs,
+                        self.calibration.scale(),
+                        target,
+                        false,
+                    );
+                    self.events.emit(
+                        "context_overflow",
+                        json!({"turn": turn, "status": status, "estimated_tokens": sent, "new_budget": self.config.budget.max_tokens, "compacted": rep.count()}),
+                    );
+                    if rep.changed() {
+                        r.compactions += rep.count() as u32;
+                        self.after_compaction(turn, &rep, "overflow");
+                        let msg = format!(
+                            "the model server rejected the prompt as too long (~{sent} tokens); compacted history to ~{} tokens and retrying (context budget now {})",
+                            rep.tokens_after, self.config.budget.max_tokens
+                        );
+                        self.notify(UiEvent::Notice(&msg));
+                        continue;
                     }
                 }
-            };
-            let result =
-                self.provider
-                    .complete(&self.messages, &schemas, &mut on_text, Some(&self.cancel));
-            self.notify(UiEvent::GenerationDone);
-            let mut resp = match result {
-                Ok(resp) => resp,
-                Err(ProviderError::Interrupted) => {
-                    r.status = Status::Interrupted;
-                    r.stop_reason = "interrupted".into();
-                    break;
-                }
-                Err(e)
-                    if is_malformed_tool_call(&e) && malformed_retries < MAX_MALFORMED_RETRIES =>
-                {
+                if is_malformed_tool_call(&err) && malformed_retries < MAX_MALFORMED_RETRIES {
                     // The server could not parse the model's tool call (typically
                     // JSON cut off by max_tokens). Nothing ran; tell the model and
                     // let it try again instead of ending the task.
                     malformed_retries += 1;
                     self.events.emit(
                         "malformed_tool_call",
-                        json!({"turn": turn, "retry": malformed_retries, "error": text::head(&e.to_string(), 300)}),
+                        json!({"turn": turn, "retry": malformed_retries, "error": text::head(&err.to_string(), 300)}),
                     );
                     self.notify(UiEvent::Notice(
                         "the model sent a tool call the server could not parse; asking it to resend",
@@ -551,15 +813,10 @@ impl Agent {
                     self.persist_transcript();
                     continue 'turns;
                 }
-                Err(e) => {
-                    r.status = Status::ProviderError;
-                    r.stop_reason = e.to_string();
-                    r.final_answer = format!("Provider error: {e}");
-                    self.events
-                        .emit("error", json!({"turn": turn, "error": e.to_string()}));
-                    break;
-                }
+                self.fail_provider(&mut r, turn, err);
+                break 'turns;
             };
+            self.calibration.observe(sent_raw, resp.usage.prompt_tokens);
             r.prompt_tokens += resp.usage.prompt_tokens;
             r.completion_tokens += resp.usage.completion_tokens;
             r.cache_n += resp.usage.cache_n;
@@ -1026,6 +1283,9 @@ impl Agent {
         };
         // Fingerprint the workspace around commands that might change files, so
         // verification can tell a real change from a read-only script run.
+        // External tools that run on this machine (MCP stdio or loopback servers)
+        // can change files too.
+        let local_external = self.registry.external_may_change(&tc.name) == Some(true);
         let fp_before = match (
             tc.name.as_str(),
             tc.arguments.get("cmd").and_then(Value::as_str),
@@ -1033,6 +1293,7 @@ impl Agent {
             ("exec", Some(cmd)) if self.verify.exec_may_change(cmd) => {
                 verify::workspace_fingerprint(&self.ws)
             }
+            _ if local_external => verify::workspace_fingerprint(&self.ws),
             _ => None,
         };
         // Save the original of a file before Whim's own tools first change it,
@@ -1063,8 +1324,13 @@ impl Agent {
         if tc.name == "exec" && out.exit_code.is_some() {
             self.checkpoints.note_command(&self.ws);
         }
-        let fs_changed =
+        let mut fs_changed =
             fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
+        if local_external && fs_changed.is_none() && out.error_class != ErrorClass::PermissionDenied
+        {
+            // The tree was too large to fingerprint: assume the call may have changed it.
+            fs_changed = Some(true);
+        }
         self.finish_tool(turn, tc, out, fs_changed, halt)
     }
 

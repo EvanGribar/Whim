@@ -1,9 +1,11 @@
 //! Compact tool plane: specs, permission-checked dispatch and handlers.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,10 @@ pub enum ErrorClass {
     EmptySearch,
     Io,
     Internal,
+    /// An external tool ran and reported failure (MCP `isError`).
+    ToolError,
+    /// An external tool server could not be reached or broke the protocol.
+    ServerError,
 }
 
 impl ErrorClass {
@@ -61,6 +67,8 @@ impl ErrorClass {
             ErrorClass::EmptySearch => "empty_search",
             ErrorClass::Io => "io_error",
             ErrorClass::Internal => "internal_error",
+            ErrorClass::ToolError => "tool_error",
+            ErrorClass::ServerError => "server_error",
         }
     }
 }
@@ -169,6 +177,7 @@ pub struct ToolEnv<'a> {
 
 type Handler = fn(&ToolEnv<'_>, &Map<String, Value>) -> ToolOutput;
 
+/// A built-in tool, described statically.
 pub struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
@@ -185,8 +194,46 @@ impl ToolSpec {
     }
 }
 
+/// A tool provided at run time from outside Whim (e.g. an MCP server).
+pub trait ExternalTool: Send + Sync {
+    fn call(&self, env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput;
+    /// Whether a call might change files in the workspace (a local process
+    /// can; a remote service cannot). Used to decide when verification must
+    /// fingerprint the workspace around the call.
+    fn may_change_workspace(&self) -> bool;
+}
+
+/// Registration data for an [`ExternalTool`].
+pub struct ExternalSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub capability: Capability,
+    pub core: bool,
+    pub tool: Arc<dyn ExternalTool>,
+}
+
+enum Kind {
+    Builtin(Handler),
+    External(Arc<dyn ExternalTool>),
+}
+
+struct Entry {
+    name: Cow<'static, str>,
+    description: Cow<'static, str>,
+    parameters: Value,
+    capability: Option<Capability>,
+    kind: Kind,
+}
+
+impl Entry {
+    fn schema(&self) -> Value {
+        json!({"type": "function", "function": {"name": self.name, "description": self.description, "parameters": self.parameters}})
+    }
+}
+
 pub struct ToolRegistry {
-    specs: Vec<ToolSpec>,
+    entries: Vec<Entry>,
     active: Vec<bool>,
 }
 
@@ -201,23 +248,55 @@ pub const PARALLEL_SAFE: &[&str] = &["read", "find", "read_obs"];
 impl ToolRegistry {
     pub fn new(specs: Vec<ToolSpec>) -> Self {
         let active = specs.iter().map(|s| s.core).collect();
-        Self { specs, active }
+        let entries = specs
+            .into_iter()
+            .map(|s| Entry {
+                name: Cow::Borrowed(s.name),
+                description: Cow::Borrowed(s.description),
+                parameters: s.parameters,
+                capability: s.capability,
+                kind: Kind::Builtin(s.handler),
+            })
+            .collect();
+        Self { entries, active }
     }
 
-    pub fn names(&self, active: bool) -> Vec<&'static str> {
-        self.specs
+    /// Register external tools. A name that is already taken is skipped and
+    /// returned, so a server can never shadow a built-in tool.
+    pub fn add_external(&mut self, specs: Vec<ExternalSpec>) -> Vec<String> {
+        let mut rejected = Vec::new();
+        for s in specs {
+            if self.position(&s.name).is_some() {
+                rejected.push(s.name);
+                continue;
+            }
+            self.active.push(s.core);
+            self.entries.push(Entry {
+                name: Cow::Owned(s.name),
+                description: Cow::Owned(s.description),
+                parameters: s.parameters,
+                capability: Some(s.capability),
+                kind: Kind::External(s.tool),
+            });
+        }
+        rejected
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.name == name)
+    }
+
+    pub fn names(&self, active: bool) -> Vec<&str> {
+        self.entries
             .iter()
             .zip(&self.active)
             .filter(|(_, a)| **a == active)
-            .map(|(s, _)| s.name)
+            .map(|(e, _)| e.name.as_ref())
             .collect()
     }
 
     pub fn is_active(&self, name: &str) -> bool {
-        self.specs
-            .iter()
-            .zip(&self.active)
-            .any(|(s, a)| s.name == name && *a)
+        self.position(name).is_some_and(|i| self.active[i])
     }
 
     /// Activate tools by name. Returns (activated, unknown).
@@ -225,7 +304,7 @@ impl ToolRegistry {
         let mut done = Vec::new();
         let mut missing = Vec::new();
         for n in names {
-            match self.specs.iter().position(|s| s.name == n) {
+            match self.position(n) {
                 Some(i) => {
                     self.active[i] = true;
                     done.push(n.clone());
@@ -240,13 +319,13 @@ impl ToolRegistry {
     /// `load_tools` description names the inactive tools so they can be found.
     pub fn active_schemas(&self) -> Vec<Value> {
         let inactive = self.names(false);
-        self.specs
+        self.entries
             .iter()
             .zip(&self.active)
             .filter(|(_, a)| **a)
-            .map(|(s, _)| {
-                let mut v = s.schema();
-                if s.name == LOAD_TOOLS {
+            .map(|(e, _)| {
+                let mut v = e.schema();
+                if e.name == LOAD_TOOLS {
                     let desc = if inactive.is_empty() {
                         "Activate optional tools (none available).".to_string()
                     } else {
@@ -260,10 +339,15 @@ impl ToolRegistry {
     }
 
     pub fn capability(&self, name: &str) -> Option<Capability> {
-        self.specs
-            .iter()
-            .find(|s| s.name == name)
-            .and_then(|s| s.capability)
+        self.position(name).and_then(|i| self.entries[i].capability)
+    }
+
+    /// `Some(..)` for external tools: whether the call may change workspace files.
+    pub fn external_may_change(&self, name: &str) -> Option<bool> {
+        match &self.entries[self.position(name)?].kind {
+            Kind::External(t) => Some(t.may_change_workspace()),
+            Kind::Builtin(_) => None,
+        }
     }
 
     /// Validate, permission-check and run a tool. Never panics: handler panics
@@ -275,7 +359,7 @@ impl ToolRegistry {
         name: &str,
         args: &Value,
     ) -> ToolOutput {
-        let Some(idx) = self.specs.iter().position(|s| s.name == name) else {
+        let Some(idx) = self.position(name) else {
             return ToolOutput::err(
                 ErrorClass::ToolUnknown,
                 format!(
@@ -293,7 +377,7 @@ impl ToolRegistry {
         if name == LOAD_TOOLS {
             return self.load_tools(obj);
         }
-        if let Some(cap) = self.specs[idx].capability
+        if let Some(cap) = self.entries[idx].capability
             && let Err(reason) = perms.check(cap, name, args)
         {
             return ToolOutput::err(
@@ -303,17 +387,18 @@ impl ToolRegistry {
         }
         // A known-but-inactive tool called directly is activated for later turns.
         self.active[idx] = true;
-        run_handler(&self.specs[idx], env, obj)
+        run_handler(&self.entries[idx], env, obj)
     }
 
-    /// True when `name` is a registered, read-only tool that needs no permission,
-    /// so calls to it may run concurrently with each other.
+    /// True when `name` is a registered, read-only built-in tool that needs no
+    /// permission, so calls to it may run concurrently with each other.
+    /// External (MCP) tools never qualify.
     pub fn is_parallel_safe(&self, name: &str) -> bool {
         PARALLEL_SAFE.contains(&name)
-            && self
-                .specs
-                .iter()
-                .any(|s| s.name == name && s.capability.is_none())
+            && self.position(name).is_some_and(|i| {
+                let e = &self.entries[i];
+                e.capability.is_none() && matches!(e.kind, Kind::Builtin(_))
+            })
     }
 
     /// Run a parallel-safe tool through a shared reference, so several calls can
@@ -333,8 +418,8 @@ impl ToolRegistry {
                 format!("error: arguments for '{name}' must be a JSON object"),
             );
         };
-        match self.specs.iter().find(|s| s.name == name) {
-            Some(spec) => run_handler(spec, env, obj),
+        match self.position(name) {
+            Some(i) => run_handler(&self.entries[i], env, obj),
             None => ToolOutput::err(
                 ErrorClass::ToolUnknown,
                 format!("error: unknown tool '{name}'"),
@@ -368,11 +453,11 @@ impl ToolRegistry {
             }
             _ => {
                 let catalog: Vec<String> = self
-                    .specs
+                    .entries
                     .iter()
                     .zip(&self.active)
                     .filter(|(_, a)| !**a)
-                    .map(|(s, _)| format!("{} ({})", s.name, s.description))
+                    .map(|(e, _)| format!("{} ({})", e.name, e.description))
                     .collect();
                 ToolOutput::ok(format!(
                     "optional tools: {}",
@@ -388,13 +473,19 @@ impl ToolRegistry {
 }
 
 /// Call a handler, reporting a panic as an internal error.
-fn run_handler(spec: &ToolSpec, env: &ToolEnv<'_>, obj: &Map<String, Value>) -> ToolOutput {
-    let handler = spec.handler;
-    match catch_unwind(AssertUnwindSafe(|| handler(env, obj))) {
+fn run_handler(entry: &Entry, env: &ToolEnv<'_>, obj: &Map<String, Value>) -> ToolOutput {
+    let result = match &entry.kind {
+        Kind::Builtin(handler) => {
+            let handler = *handler;
+            catch_unwind(AssertUnwindSafe(|| handler(env, obj)))
+        }
+        Kind::External(tool) => catch_unwind(AssertUnwindSafe(|| tool.call(env, obj))),
+    };
+    match result {
         Ok(out) => out,
         Err(_) => ToolOutput::err(
             ErrorClass::Internal,
-            format!("error: internal error in tool '{}'", spec.name),
+            format!("error: internal error in tool '{}'", entry.name),
         ),
     }
 }

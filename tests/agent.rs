@@ -1285,8 +1285,211 @@ fn repetition_stops_the_run_without_executing_tool_calls() {
     assert!(last.tool_calls.is_empty());
 }
 
-/// Seen in the Stage 3 evaluation: llama.cpp answers HTTP 500 when the model's
-/// tool-call arguments are truncated JSON. The run should continue, not stop.
+fn request_tokens(req: &(Vec<whim::message::Message>, Vec<serde_json::Value>)) -> usize {
+    whim::context::estimate_messages_tokens(&req.0) + whim::context::estimate_schema_tokens(&req.1)
+}
+
+#[test]
+fn long_session_stays_within_the_context_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script: Vec<ModelResponse> = (0..40)
+        .map(|i| {
+            tool_response(vec![call(
+                &format!("c{i}"),
+                "write",
+                json!({"path": format!("f{i}.txt"), "content": format!("{i}\n").repeat(400)}),
+            )])
+        })
+        .collect();
+    script.push(text_response("all written"));
+    let p = ScriptedProvider::new(script);
+    let cfg = AgentConfig {
+        max_turns: 60,
+        persist: false,
+        budget: whim::context::ContextBudget {
+            max_tokens: 4_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
+    let r = a.run("write forty files");
+    assert_eq!(r.status, Status::Completed, "{}", r.stop_reason);
+    assert!(r.compactions > 0);
+    assert!(fs::read_to_string(dir.path().join("f39.txt")).is_ok());
+    let reqs = p.requests.lock().unwrap();
+    let largest = reqs.iter().map(request_tokens).max().unwrap();
+    assert!(largest <= 4_000, "largest request ~{largest} tokens");
+    // History was cut, but the task and a retrievable record remain.
+    let last = &reqs.last().unwrap().0;
+    assert_eq!(last[1].content.as_deref(), Some("write forty files"));
+    assert!(last.iter().any(|m| {
+        m.content
+            .as_deref()
+            .is_some_and(|c| c.starts_with(whim::context::ELIDED_MARKER))
+    }));
+    let tools = &reqs.last().unwrap().1;
+    assert!(tools.iter().any(|s| s["function"]["name"] == "read_obs"));
+    assert_tool_calls_answered(last);
+}
+
+#[test]
+fn context_overflow_error_compacts_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script: Vec<Result<ModelResponse, ProviderError>> = (0..6)
+        .map(|i| {
+            Ok(tool_response(vec![call(
+                &format!("c{i}"),
+                "write",
+                json!({"path": format!("f{i}.txt"), "content": "x".repeat(3000)}),
+            )]))
+        })
+        .collect();
+    script.push(Err(ProviderError::Http {
+        status: 400,
+        detail: r#"{"error":{"code":"context_length_exceeded","message":"maximum context length is 4096 tokens"}}"#.into(),
+    }));
+    script.push(Ok(text_response("done")));
+    let p = ScriptedProvider::with_results(script);
+    let cfg = AgentConfig {
+        persist: false,
+        budget: whim::context::ContextBudget {
+            max_tokens: 100_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
+    let n2 = notices.clone();
+    a.set_observer(Box::new(move |ev| {
+        if let UiEvent::Notice(n) = ev {
+            n2.lock().unwrap().push(n.to_string());
+        }
+    }));
+    let r = a.run("write files");
+    assert_eq!(r.status, Status::Completed, "{}", r.stop_reason);
+    assert_eq!(r.final_answer, "done");
+    let reqs = p.requests.lock().unwrap();
+    let rejected = request_tokens(&reqs[6]);
+    let retried = request_tokens(&reqs[7]);
+    assert!(retried * 10 < rejected * 7, "{rejected} -> {retried}");
+    assert_tool_calls_answered(&reqs[7].0);
+    // The session learned a smaller budget from the failure.
+    assert!(a.config.budget.max_tokens < 100_000);
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("too long"))
+    );
+}
+
+#[test]
+fn context_overflow_that_cannot_be_compacted_is_a_provider_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let overflow = || {
+        Err(ProviderError::Http {
+            status: 400,
+            detail: "the request exceeds the available context size".into(),
+        })
+    };
+    let p = ScriptedProvider::with_results(vec![overflow(), overflow(), overflow()]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    let r = a.run("hi");
+    assert_eq!(r.status, Status::ProviderError);
+    // Nothing to compact in a fresh session: no retry loop.
+    assert_eq!(p.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn summarize_history_replaces_the_conversation_and_keeps_a_record() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "read", json!({"path": "a.txt"}))]),
+        text_response("a.txt says alpha"),
+        text_response("- user asked what a.txt says\n- it says alpha"),
+        text_response("next answer"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    assert_eq!(a.run("what does a.txt say?").status, Status::Completed);
+    let before = a.messages().len();
+    let rep = a.summarize_history(Some("file contents")).unwrap();
+    assert_eq!(rep.elided_messages, before - 1);
+    {
+        let reqs = p.requests.lock().unwrap();
+        // The summary request offers no tools and ends with the summary ask.
+        assert!(reqs[2].1.is_empty());
+        let ask = reqs[2].0.last().unwrap().content.clone().unwrap();
+        assert!(
+            ask.contains("summary") && ask.contains("file contents"),
+            "{ask}"
+        );
+    }
+    assert_eq!(a.messages().len(), 2);
+    let summary = a.messages()[1].content.clone().unwrap();
+    assert!(summary.starts_with(whim::agent::SUMMARY_MARKER));
+    assert!(summary.contains("it says alpha") && summary.contains("read_obs id="));
+
+    // The next task joins the summary message so roles keep alternating.
+    assert_eq!(a.run("and now?").final_answer, "next answer");
+    let reqs = p.requests.lock().unwrap();
+    let last = &reqs[3].0;
+    assert_eq!(last.len(), 2);
+    assert_eq!(last[1].role, Role::User);
+    let joined = last[1].content.as_deref().unwrap();
+    assert!(joined.contains("it says alpha") && joined.ends_with("and now?"));
+    assert!(
+        reqs[3]
+            .1
+            .iter()
+            .any(|s| s["function"]["name"] == "read_obs")
+    );
+}
+
+#[test]
+fn reported_usage_calibrates_the_estimate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = tool_response(vec![call("c1", "find", json!({"pattern": "x"}))]);
+    first.usage = Usage {
+        prompt_tokens: 100_000,
+        ..Default::default()
+    };
+    let p = ScriptedProvider::new(vec![first, text_response("ok")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+    );
+    let raw = a.context_usage().estimated_tokens;
+    a.run("go");
+    let u = a.context_usage();
+    assert!(u.scale > 1.0, "{}", u.scale);
+    assert!(u.estimated_tokens > raw);
+}
+
 #[test]
 fn malformed_tool_call_from_server_is_retried_not_fatal() {
     let dir = tempfile::tempdir().unwrap();
