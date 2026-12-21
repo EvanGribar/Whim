@@ -23,7 +23,7 @@ use crate::fileio;
 use crate::loop_guard::{self, Action, LoopGuard};
 use crate::message::{Message, Role, ToolCall};
 use crate::permissions::PermissionPolicy;
-use crate::provider::{FINISH_REPETITION, Provider, ProviderError};
+use crate::provider::{FINISH_REPETITION, Progress, Provider, ProviderError, StreamEvent};
 use crate::redact::Redactor;
 use crate::repetition::{self, find_loop};
 use crate::text;
@@ -150,6 +150,11 @@ pub struct AgentResult {
 /// Progress notifications for interactive front ends.
 pub enum UiEvent<'a> {
     Text(&'a str),
+    /// The model is generating (or the server is still reading the prompt).
+    /// Carries only byte counts, never reasoning text.
+    Generating(Progress),
+    /// The model request for this turn has ended (successfully or not).
+    GenerationDone,
     ToolStart {
         name: &'a str,
         args: &'a Value,
@@ -682,17 +687,22 @@ impl Agent {
                 let sent_raw =
                     estimate_schema_tokens(&schemas) + estimate_messages_tokens(&self.messages);
                 let observer = &mut self.observer;
-                let mut on_text = |t: &str| {
+                let mut on_text = |ev: StreamEvent<'_>| {
                     if let Some(o) = observer.as_mut() {
-                        o(UiEvent::Text(t));
+                        match ev {
+                            StreamEvent::Text(t) => o(UiEvent::Text(t)),
+                            StreamEvent::Progress(p) => o(UiEvent::Generating(p)),
+                        }
                     }
                 };
-                let err = match self.provider.complete(
+                let result = self.provider.complete(
                     &self.messages,
                     &schemas,
                     &mut on_text,
                     Some(&self.cancel),
-                ) {
+                );
+                self.notify(UiEvent::GenerationDone);
+                let err = match result {
                     Ok(resp) => break (resp, sent_raw),
                     Err(e) => e,
                 };
@@ -959,14 +969,18 @@ impl Agent {
         // Same tool schemas as before, so a prompt cache on the server stays valid.
         let schemas = self.registry.active_schemas();
         let observer = &mut self.observer;
-        let mut on_text = |t: &str| {
+        let mut on_text = |ev: StreamEvent<'_>| {
             if let Some(o) = observer.as_mut() {
-                o(UiEvent::Text(t));
+                match ev {
+                    StreamEvent::Text(t) => o(UiEvent::Text(t)),
+                    StreamEvent::Progress(p) => o(UiEvent::Generating(p)),
+                }
             }
         };
         let outcome =
             self.provider
                 .complete(&self.messages, &schemas, &mut on_text, Some(&self.cancel));
+        self.notify(UiEvent::GenerationDone);
         let restated = match &outcome {
             Ok(resp) => {
                 r.prompt_tokens += resp.usage.prompt_tokens;
