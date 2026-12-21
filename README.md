@@ -39,8 +39,10 @@ Once a provider is set (on the command line or in the config file below), the re
 whim                                  # interactive session in the current directory
 whim run "fix the failing test in src/parser.rs"   # one task, then exit
 whim run --json "..."                 # machine-readable result
-whim sessions                         # list saved sessions
-whim resume <session-id>              # continue one
+whim sessions                         # list saved sessions, most recent last
+whim continue                         # pick up the most recent session (or: whim continue "next task")
+whim resume <session-id>              # continue a specific one (no id: the most recent)
+whim undo                             # revert the file changes of the last task (most recent session)
 whim inspect <session-id>             # tokens, cache hits, guard interventions, unfinished tools
 whim tools                            # tool schemas and static prompt size
 whim config                           # effective settings
@@ -105,8 +107,23 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
 - Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable. Context compaction rewrites old tool results to short stubs in infrequent batches and keeps the full text retrievable with `read_obs`.
 - Append-only JSONL event log and an atomically written transcript per session under `.whim/sessions/` (directory mode 0700, files 0600, `.whim/.gitignore` keeps them out of git). Known secret values are redacted from the event log, transcript, and tool output sent to the model.
-- Resume: tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
+- Resume: `whim continue` or `whim resume` reopens the most recent session (by last activity) with its full conversation; the interactive session then shows how many tasks it holds, the last task and the start of the last answer. `/sessions` lists saved sessions from inside a chat. Tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
 - No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
+
+**Undo**
+
+Before Whim's `edit` or `write` tool first changes a file in a task, the file's original content (or the fact that it did not exist) is saved in the session (`.whim/sessions/<id>/checkpoints/`, kept across resume). `/undo` in a chat, or `whim undo [SESSION]`, restores the files of the most recent task that changed files: edited files get their original content back and files the task created are removed. Run it again to step further back; `/checkpoints` lists what can be undone. The model is told about the undo with the next task, so it does not assume its edits are still there.
+- If a file changed after Whim last wrote it (you edited it, or a shell command did), undo changes nothing and names the file; `--force` restores it anyway.
+- Changes made by shell commands are not tracked or restored. Undo says how many commands ran during the task.
+- An edit is refused if its original cannot be saved, so every change Whim's file tools make can be undone.
+
+**Instruction files**
+
+Whim adds project instruction files to the system prompt, the same files other coding agents read:
+- `AGENTS.md` next to the user config file (your own preferences for every project), then
+- `AGENTS.md` and `CLAUDE.md` in each directory from the repository root (the nearest parent with `.git`) down to the workspace. Outside a repository only the workspace root is searched.
+
+Files are added in that order, so the most specific comes last. Duplicates (for example `CLAUDE.md` symlinked to `AGENTS.md`) are loaded once, and the total is capped at 32 KiB with a visible truncation marker. The loaded files are listed when a session starts and in `whim tools`, with their prompt size. They are model instructions only: they cannot change settings or permissions, and a repository file that resolves outside the repository (a symlink to a file elsewhere) is not loaded, so it cannot be sent to the model provider. Turn them off with `--no-instructions` or `"instructions": false`.
 
 **Verification report**
 
@@ -139,6 +156,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
 - No MCP, plugins or subagents yet.
+- Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands.
 
 ## Measurements so far
 
