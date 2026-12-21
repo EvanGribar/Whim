@@ -132,7 +132,7 @@ impl ToolCall {
     /// call's arguments are not valid JSON. The tool result already tells the
     /// model what was wrong.
     pub fn to_msg(&self) -> ToolCallMsg {
-        let arguments = if self.raw_arguments.is_empty() || self.parse_error.is_some() {
+        let arguments = if self.raw_arguments.trim().is_empty() || self.parse_error.is_some() {
             "{}".to_string()
         } else {
             self.raw_arguments.clone()
@@ -168,7 +168,14 @@ mod tests {
     fn unparseable_arguments_replay_as_empty_object() {
         let tc = ToolCall::from_raw("c1", "write", r#"{"path": "a", "content": "cut"#);
         assert!(tc.parse_error.is_some());
+        assert_eq!(tc.raw_arguments, r#"{"path": "a", "content": "cut"#);
         assert_eq!(tc.to_msg().function.arguments, "{}");
+
+        let ws = ToolCall::from_raw("c_ws", "read", "   \n\t  ");
+        assert!(ws.parse_error.is_none());
+        assert_eq!(ws.raw_arguments, "   \n\t  ");
+        assert_eq!(ws.to_msg().function.arguments, "{}");
+
         let ok = ToolCall::from_raw("c2", "read", r#"{"path": "a"}"#);
         assert_eq!(ok.to_msg().function.arguments, r#"{"path": "a"}"#);
     }

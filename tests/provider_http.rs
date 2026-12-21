@@ -530,3 +530,155 @@ fn cancel_before_request_does_not_connect() {
         "pre-cancelled request must not connect to the server"
     );
 }
+
+#[test]
+fn ollama_repeated_and_omitted_tool_call_indexes_assemble_distinct_calls() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_b\",\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"glob\\\":\\\"*.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", sse)]);
+    let mut p = provider(&base, true, None);
+    let r = ask(&mut p).0.unwrap();
+    assert_eq!(r.finish_reason, "tool_calls");
+    assert_eq!(r.tool_calls.len(), 3);
+    assert_eq!(r.tool_calls[0].name, "read");
+    assert_eq!(r.tool_calls[0].arguments, json!({"path": "src/lib.rs"}));
+    assert_eq!(r.tool_calls[1].name, "find");
+    assert_eq!(r.tool_calls[1].arguments, json!({"glob": "*.rs"}));
+    assert_eq!(r.tool_calls[2].name, "edit");
+    assert_eq!(r.tool_calls[2].arguments, json!({}));
+}
+
+#[test]
+fn multiline_sse_data_events_and_eof_flush() {
+    // Pretty-printed JSON split across consecutive `data:` lines, plus final
+    // event flushed at EOF without a trailing blank line.
+    let sse = concat!(
+        "event: message\n",
+        "data: {\n",
+        "data:   \"choices\": [{\n",
+        "data:     \"delta\": {\"content\": \"hello \"}\n",
+        "data:   }]\n",
+        "data: }\n",
+        "\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n",
+        "\n",
+        "data: [DONE]",
+    );
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", sse)]);
+    let mut p = provider(&base, true, None);
+    let (r, shown) = ask(&mut p);
+    let r = r.unwrap();
+    assert_eq!(shown, "hello world");
+    assert_eq!(r.content, "hello world");
+    assert_eq!(r.finish_reason, "stop");
+}
+
+#[test]
+fn openrouter_http_200_error_null_and_embedded_error_objects() {
+    let ok_json = json!({
+        "error": null,
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+    });
+    let err_json = json!({
+        "error": {
+            "code": 400,
+            "message": "The input token count (130000) exceeds the maximum number of tokens allowed (128000)."
+        }
+    });
+    let sse_ok_then_err = concat!(
+        "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n",
+        "data: {\"error\":{\"code\":429,\"message\":\"upstream rate limit exceeded\"}}\n\n",
+    );
+    let (base, _) = serve(vec![
+        http("200 OK", "application/json", &ok_json.to_string()),
+        http("200 OK", "application/json", &err_json.to_string()),
+        http("200 OK", "text/event-stream", sse_ok_then_err),
+    ]);
+
+    let mut p_non_stream = provider(&base, false, None);
+    assert_eq!(ask(&mut p_non_stream).0.unwrap().content, "ok");
+
+    match ask(&mut p_non_stream).0 {
+        Err(ProviderError::Http { status, detail }) => {
+            assert_eq!(status, 400);
+            assert!(
+                whim::context::is_context_overflow(status, &detail),
+                "embedded HTTP-200 overflow error must trigger compaction: {detail}"
+            );
+        }
+        other => panic!("expected ProviderError::Http, got {other:?}"),
+    }
+
+    let mut p_stream = provider(&base, true, None);
+    assert_eq!(
+        ask(&mut p_stream).0,
+        Err(ProviderError::Http {
+            status: 429,
+            detail: "upstream rate limit exceeded".into(),
+        })
+    );
+}
+
+#[test]
+fn vllm_lmstudio_trailing_empty_finish_reason_preserves_earlier_reason() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", sse)]);
+    let mut p = provider(&base, true, None);
+    let r = ask(&mut p).0.unwrap();
+    assert_eq!(r.content, "done");
+    assert_eq!(r.finish_reason, "stop");
+    assert_eq!(r.usage.prompt_tokens, 10);
+}
+
+#[test]
+fn premature_eof_fails_without_finish_reason_but_succeeds_with_finish_reason() {
+    let truncated = "data: {\"choices\":[{\"delta\":{\"content\":\"halfway\"}}]}\n\n";
+    let no_done_with_reason = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    let (base, _) = serve(vec![
+        http("200 OK", "text/event-stream", truncated),
+        http("200 OK", "text/event-stream", no_done_with_reason),
+    ]);
+    let mut p = provider(&base, true, None);
+    assert!(
+        matches!(ask(&mut p).0, Err(ProviderError::Connection(_))),
+        "EOF without [DONE] or finish_reason must fail as Connection"
+    );
+    let r = ask(&mut p).0.unwrap();
+    assert_eq!(r.content, "complete");
+    assert_eq!(r.finish_reason, "stop");
+}
+
+#[test]
+fn llamacpp_history_replays_sanitized_tool_arguments() {
+    let ok = json!({"choices": [{"message": {"content": "recovered"}, "finish_reason": "stop"}]});
+    let (base, seen) = serve(vec![http("200 OK", "application/json", &ok.to_string())]);
+    let mut p = provider(&base, false, None);
+    let bad = whim::message::ToolCall::from_raw("c1", "write", "{\"path\": \"a\"");
+    let ws = whim::message::ToolCall::from_raw("c2", "read", "   \n ");
+    let messages = vec![
+        Message::user("fix"),
+        Message::assistant(None, vec![bad.to_msg(), ws.to_msg()]),
+        Message::tool("c1", "error: invalid arguments"),
+        Message::tool("c2", "ok"),
+    ];
+    let r = p.complete(&messages, &[], &mut |_| {}, None).unwrap();
+    assert_eq!(r.content, "recovered");
+    let seen = seen.lock().unwrap();
+    let sent_calls = seen[0].body["messages"][1]["tool_calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sent_calls[0]["function"]["arguments"], "{}");
+    assert_eq!(sent_calls[1]["function"]["arguments"], "{}");
+}
