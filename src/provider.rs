@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -56,8 +56,29 @@ impl std::fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-/// Called with each text delta as it arrives (streaming providers only).
-pub type TextSink<'a> = &'a mut dyn FnMut(&str);
+/// How much a response has generated so far, without its content. Lets a
+/// front end show that the model is still working (thinking, or writing a
+/// tool call) without ever displaying raw reasoning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub reasoning_bytes: usize,
+    pub tool_bytes: usize,
+}
+
+/// What a provider reports while a request is in flight.
+#[derive(Debug, Clone, Copy)]
+pub enum StreamEvent<'a> {
+    /// Answer text to show as it arrives.
+    Text(&'a str),
+    /// Generation counters; also sent periodically while waiting, as a heartbeat.
+    Progress(Progress),
+}
+
+/// Receives stream events (streaming providers send text; all may send progress).
+pub type TextSink<'a> = &'a mut dyn FnMut(StreamEvent<'_>);
+
+/// Minimum interval between progress events sent to the sink.
+pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 pub trait Provider: Send {
     fn complete(
@@ -355,6 +376,18 @@ impl StreamAssembler {
         }
     }
 
+    /// Bytes of reasoning and tool-call data received so far.
+    pub fn progress(&self) -> Progress {
+        Progress {
+            reasoning_bytes: self.reasoning.len(),
+            tool_bytes: self
+                .calls
+                .values()
+                .map(|(_, name, args)| name.len() + args.len())
+                .sum(),
+        }
+    }
+
     /// A degenerate loop seen so far in the content, reasoning or tool-call arguments.
     pub fn repetition(&self) -> Option<Loop> {
         self.repeat_content
@@ -551,6 +584,7 @@ impl OpenAiProvider {
 
 enum WorkerMsg {
     Text(String),
+    Progress(Progress),
     Done(Result<ModelResponse, ProviderError>),
 }
 
@@ -614,6 +648,7 @@ fn http_exchange(
     let mut lines = BufReader::new(reader);
     let mut line = Vec::new();
     let mut saw_data = false;
+    let mut last_progress = Progress::default();
     loop {
         if stopped() {
             return Err(ProviderError::Interrupted);
@@ -658,6 +693,12 @@ fn http_exchange(
             && tx.send(WorkerMsg::Text(delta)).is_err()
         {
             return Err(ProviderError::Interrupted);
+        }
+        let progress = asm.progress();
+        if progress != last_progress {
+            last_progress = progress;
+            // Never block the stream on a slow consumer; drop if the queue is full.
+            let _ = tx.try_send(WorkerMsg::Progress(progress));
         }
         if asm.repetition().is_some() {
             // Closing the connection makes llama.cpp-style servers stop generating.
@@ -714,13 +755,22 @@ impl Provider for OpenAiProvider {
                 let _ = tx.send(WorkerMsg::Done(r));
             })
             .map_err(|e| ProviderError::Connection(format!("cannot start request thread: {e}")))?;
+        let mut progress = Progress::default();
+        on_text(StreamEvent::Progress(progress));
+        let mut last_emit = Instant::now();
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 stop.store(true, Ordering::SeqCst);
                 return Err(ProviderError::Interrupted);
             }
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                // Also a heartbeat while the server is still processing the prompt.
+                on_text(StreamEvent::Progress(progress));
+                last_emit = Instant::now();
+            }
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(WorkerMsg::Text(t)) => on_text(&t),
+                Ok(WorkerMsg::Text(t)) => on_text(StreamEvent::Text(&t)),
+                Ok(WorkerMsg::Progress(p)) => progress = p,
                 Ok(WorkerMsg::Done(r)) => {
                     let _ = worker.join();
                     return r;
@@ -791,7 +841,7 @@ impl Provider for ScriptedProvider {
             })
         })?;
         if !resp.content.is_empty() {
-            on_text(&resp.content);
+            on_text(StreamEvent::Text(&resp.content));
         }
         Ok(resp)
     }
@@ -883,6 +933,24 @@ mod tests {
                 completion_tokens: 9,
                 cache_n: 40,
                 prompt_n: 10
+            }
+        );
+    }
+
+    #[test]
+    fn stream_progress_counts_reasoning_and_tool_bytes_only() {
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"content": "hello"}}]}))
+            .unwrap();
+        assert_eq!(a.progress(), Progress::default());
+        a.feed(&json!({"choices": [{"delta": {"reasoning_content": "abcd"}}]}))
+            .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "read", "arguments": "{}"}}]}}]})).unwrap();
+        assert_eq!(
+            a.progress(),
+            Progress {
+                reasoning_bytes: 4,
+                tool_bytes: 6
             }
         );
     }

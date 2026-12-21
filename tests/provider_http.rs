@@ -7,7 +7,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 use whim::message::Message;
-use whim::provider::{OpenAiConfig, OpenAiProvider, Provider, ProviderError};
+use whim::provider::{OpenAiConfig, OpenAiProvider, Provider, ProviderError, StreamEvent};
 
 #[derive(Debug, Clone, Default)]
 struct Seen {
@@ -79,7 +79,11 @@ fn ask(p: &mut OpenAiProvider) -> (Result<whim::provider::ModelResponse, Provide
     let r = p.complete(
         &[Message::user("hi")],
         &tools,
-        &mut |t| shown.push_str(t),
+        &mut |ev| {
+            if let StreamEvent::Text(t) = ev {
+                shown.push_str(t)
+            }
+        },
         None,
     );
     (r, shown)
@@ -268,14 +272,20 @@ fn cancel_is_responsive_during_a_stalled_stream() {
     let mut p = provider(&base, true, None);
     let flag = cancel_after(300);
     let mut shown = String::new();
+    let mut beats = 0;
     let t = std::time::Instant::now();
     let r = p.complete(
         &[Message::user("hi")],
         &[],
-        &mut |s| shown.push_str(s),
+        &mut |ev| match ev {
+            StreamEvent::Text(s) => shown.push_str(s),
+            StreamEvent::Progress(_) => beats += 1,
+        },
         Some(&flag),
     );
     assert_eq!(r, Err(ProviderError::Interrupted));
+    // An initial event plus heartbeats while stalled, so a UI can show elapsed time.
+    assert!(beats >= 2, "{beats}");
     assert_eq!(
         shown, "partial",
         "text received before the stall is still delivered"
