@@ -185,7 +185,7 @@ pub struct ToolSpec {
     pub capability: Option<Capability>,
     /// Core tools are exposed from the first request; others via `load_tools`.
     pub core: bool,
-    handler: Handler,
+    pub(crate) handler: Handler,
 }
 
 impl ToolSpec {
@@ -238,6 +238,12 @@ pub struct ToolRegistry {
 }
 
 pub const LOAD_TOOLS: &str = "load_tools";
+
+/// Tools that only read workspace or session state, so independent calls can run
+/// concurrently. This is an explicit allow-list: a tool added later (including one
+/// from an external source) runs sequentially until it is reviewed and listed here.
+/// Tools with a permission capability are never parallel-safe, even if listed.
+pub const PARALLEL_SAFE: &[&str] = &["read", "find", "read_obs"];
 
 impl ToolRegistry {
     pub fn new(specs: Vec<ToolSpec>) -> Self {
@@ -381,21 +387,42 @@ impl ToolRegistry {
         }
         // A known-but-inactive tool called directly is activated for later turns.
         self.active[idx] = true;
-        let result = match &self.entries[idx].kind {
-            Kind::Builtin(handler) => {
-                let handler = *handler;
-                catch_unwind(AssertUnwindSafe(|| handler(env, obj)))
-            }
-            Kind::External(tool) => {
-                let tool = tool.clone();
-                catch_unwind(AssertUnwindSafe(|| tool.call(env, obj)))
-            }
-        };
-        match result {
-            Ok(out) => out,
-            Err(_) => ToolOutput::err(
+        run_handler(&self.entries[idx], env, obj)
+    }
+
+    /// True when `name` is a registered, read-only built-in tool that needs no
+    /// permission, so calls to it may run concurrently with each other.
+    /// External (MCP) tools never qualify.
+    pub fn is_parallel_safe(&self, name: &str) -> bool {
+        PARALLEL_SAFE.contains(&name)
+            && self.position(name).is_some_and(|i| {
+                let e = &self.entries[i];
+                e.capability.is_none() && matches!(e.kind, Kind::Builtin(_))
+            })
+    }
+
+    /// Run a parallel-safe tool through a shared reference, so several calls can
+    /// run at once on different threads. It does not activate the tool: call
+    /// [`ToolRegistry::activate`] afterwards on the owning thread. Any tool that is
+    /// not parallel-safe is refused here and must go through [`ToolRegistry::execute`].
+    pub fn execute_read_only(&self, env: &ToolEnv<'_>, name: &str, args: &Value) -> ToolOutput {
+        if !self.is_parallel_safe(name) {
+            return ToolOutput::err(
                 ErrorClass::Internal,
-                format!("error: internal error in tool '{name}'"),
+                format!("error: internal error: '{name}' cannot run concurrently"),
+            );
+        }
+        let Some(obj) = args.as_object() else {
+            return ToolOutput::err(
+                ErrorClass::InvalidArgs,
+                format!("error: arguments for '{name}' must be a JSON object"),
+            );
+        };
+        match self.position(name) {
+            Some(i) => run_handler(&self.entries[i], env, obj),
+            None => ToolOutput::err(
+                ErrorClass::ToolUnknown,
+                format!("error: unknown tool '{name}'"),
             ),
         }
     }
@@ -442,6 +469,24 @@ impl ToolRegistry {
                 ))
             }
         }
+    }
+}
+
+/// Call a handler, reporting a panic as an internal error.
+fn run_handler(entry: &Entry, env: &ToolEnv<'_>, obj: &Map<String, Value>) -> ToolOutput {
+    let result = match &entry.kind {
+        Kind::Builtin(handler) => {
+            let handler = *handler;
+            catch_unwind(AssertUnwindSafe(|| handler(env, obj)))
+        }
+        Kind::External(tool) => catch_unwind(AssertUnwindSafe(|| tool.call(env, obj))),
+    };
+    match result {
+        Ok(out) => out,
+        Err(_) => ToolOutput::err(
+            ErrorClass::Internal,
+            format!("error: internal error in tool '{}'", entry.name),
+        ),
     }
 }
 

@@ -88,6 +88,8 @@ pub struct FileConfig {
     /// MCP servers by name. `mcpServers` is accepted for pasted configs.
     #[serde(alias = "mcpServers")]
     pub mcp_servers: Option<BTreeMap<String, McpServerFile>>,
+    /// Ask once for a bare restatement when a "return only X" task gets an explained answer.
+    pub answer_format_retry: Option<bool>,
 }
 
 /// Resolved settings. `Debug` is safe to print: `api_key` is a redacted [`Secret`].
@@ -117,6 +119,8 @@ pub struct Settings {
     /// True when `--mcp` was given: it then overrides per-server modes.
     pub mcp_forced: bool,
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Default: on.
+    pub answer_format_retry: bool,
     pub config_path: Option<PathBuf>,
 }
 
@@ -143,6 +147,7 @@ impl Default for Settings {
             mcp: Mode::Ask,
             mcp_forced: false,
             mcp_servers: Vec::new(),
+            answer_format_retry: true,
             config_path: None,
         }
     }
@@ -170,6 +175,7 @@ pub struct Overrides {
     pub mcp: Option<Mode>,
     /// Do not start any MCP server.
     pub no_mcp: bool,
+    pub answer_format_retry: Option<bool>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -325,6 +331,10 @@ pub fn resolve(
         .reasoning_answer
         .or(f.reasoning_answer)
         .unwrap_or_else(|| is_loopback_url(&s.base_url));
+    s.answer_format_retry = o
+        .answer_format_retry
+        .or(f.answer_format_retry)
+        .unwrap_or(s.answer_format_retry);
     s.write = match (o.write, &f.write) {
         (Some(m), _) => m,
         (None, Some(m)) => m.parse()?,
