@@ -39,8 +39,9 @@ Once a provider is set (on the command line or in the config file below), the re
 whim                                  # interactive session in the current directory
 whim run "fix the failing test in src/parser.rs"   # one task, then exit
 whim run --json "..."                 # machine-readable result
-whim sessions                         # list saved sessions
-whim resume <session-id>              # continue one
+whim sessions                         # list saved sessions, most recent last
+whim continue                         # pick up the most recent session (or: whim continue "next task")
+whim resume <session-id>              # continue a specific one (no id: the most recent)
 whim inspect <session-id>             # tokens, cache hits, guard interventions, unfinished tools
 whim tools                            # tool schemas and static prompt size
 whim config                           # effective settings
@@ -103,7 +104,7 @@ API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_AP
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
 - Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable. Context compaction rewrites old tool results to short stubs in infrequent batches and keeps the full text retrievable with `read_obs`.
 - Append-only JSONL event log and an atomically written transcript per session under `.whim/sessions/` (directory mode 0700, files 0600, `.whim/.gitignore` keeps them out of git). Known secret values are redacted from the event log, transcript, and tool output sent to the model.
-- Resume: tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
+- Resume: `whim continue` or `whim resume` reopens the most recent session (by last activity) with its full conversation; the interactive session then shows how many tasks it holds, the last task and the start of the last answer. `/sessions` lists saved sessions from inside a chat. Tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
 - No redirects are followed and no environment proxy is used for loopback servers, so prompts and keys only go to the configured endpoint. Ctrl-C is honored within ~50 ms even while connecting or during a stalled stream. Streamed responses are bounded in total size, tool-call count, and id/name length.
 
 **Instruction files**

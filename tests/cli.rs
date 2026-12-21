@@ -201,3 +201,75 @@ fn instruction_files_reach_the_system_prompt_and_can_be_disabled() {
     let out = whim(dir.path(), &["tools"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("instructions  :"));
 }
+
+#[test]
+fn continue_and_resume_pick_the_most_recent_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = |t: &str| completion(json!({"role": "assistant", "content": t}));
+    let run = |task: &str, reply: &str, extra: &[&str]| -> Value {
+        let (url, seen) = fake_server_capturing(vec![answer(reply)]);
+        let mut args: Vec<&str> = extra.to_vec();
+        args.extend(["--base-url", url.as_str(), "--no-stream", "--json", task]);
+        let out = whim(dir.path(), &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["request"] = seen.lock().unwrap()[0].clone();
+        v
+    };
+    let none = whim(dir.path(), &["continue", "x"]);
+    assert_eq!(none.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no saved sessions"));
+
+    let first = run("first task", "one", &["run"]);
+    let second = run("second task", "two", &["run"]);
+    let (a, b) = (
+        first["session_id"].as_str().unwrap().to_string(),
+        second["session_id"].as_str().unwrap().to_string(),
+    );
+    // Make the order unambiguous on filesystems with coarse timestamps.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(
+            dir.path()
+                .join(".whim/sessions")
+                .join(&a)
+                .join("transcript.json"),
+        )
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    let cont = run("third task", "three", &["continue"]);
+    assert_eq!(cont["session_id"].as_str().unwrap(), b);
+    let msgs = cont["request"]["messages"].as_array().unwrap();
+    let texts: Vec<&str> = msgs.iter().filter_map(|m| m["content"].as_str()).collect();
+    assert!(texts.contains(&"second task") && texts.contains(&"two"));
+    assert!(!texts.contains(&"first task"));
+
+    let list = whim(dir.path(), &["sessions"]);
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    let lines: Vec<&str> = list.lines().collect();
+    assert_eq!(lines.len(), 2, "{list}");
+    assert!(lines[0].starts_with(&a) && lines[0].contains("1 task(s)"));
+    assert!(lines[1].starts_with(&b) && lines[1].contains("2 task(s)"));
+    assert!(lines[1].contains("third task"));
+
+    // Interactive resume with no id: stdin is closed, so it shows the recap and exits.
+    let out = whim(
+        dir.path(),
+        &["resume", "--base-url", "http://127.0.0.1:9/v1"],
+    );
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("resuming most recent session {b}")),
+        "{err}"
+    );
+    assert!(err.contains("resumed: 2 earlier task(s)"), "{err}");
+    assert!(err.contains("last task: third task") && err.contains("last answer: three"));
+}
