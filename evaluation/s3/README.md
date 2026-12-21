@@ -78,10 +78,43 @@ Paired by task and attempt: both passed 21, only Whim 4, only OpenCode 4, neithe
 
 Every `verified` attempt passed the hidden grader. Most `unverified` attempts are tasks that have no test suite, so there was nothing for the model to run; they passed anyway, which is why the label says "unverified" rather than "failed". `no_changes` covers the question-answering tasks.
 
-## Defects found in Whim
+## Run 2 (2026-12-21): after the fixes, with CPU time
 
-1. **A malformed tool call from the model ended the run.** In one attempt (`feature-01`), the model's tool-call arguments were cut off mid-string. llama.cpp answered with HTTP 500 ("Failed to parse tool call arguments as JSON"), and Whim stopped with `provider_error`. The work was already done, so the attempt passed, but an agent should recover: tell the model its last call was malformed and let it retry. Not fixed yet.
-2. **Wrong-directory search** (above): a draft fix makes an empty search in a subdirectory also report matches elsewhere in the workspace. Not built or measured yet.
+Same setup, tasks, seeds and baseline as run 1. Whim was at `cfe680e`, which adds PR #9 (answer-format restatement), PR #14 (progress indicator), the malformed-tool-call retry and the wrong-directory search hint. Raw data: [results/run2-qwen35-9b.jsonl](results/run2-qwen35-9b.jsonl).
+
+| | Whim | OpenCode 2.6.4 |
+|---|---:|---:|
+| Attempts passed | **30 / 30 (100%)** | 26 / 30 (87%) |
+| Tasks passed at least once | **15 / 15** | 15 / 15 |
+| Median wall time per attempt | **83 s** | 305 s |
+| Total wall time, all 30 attempts | **95 min** | 210 min |
+| Median tokens per attempt | **4,694** | 30,114 |
+| Total tokens, all attempts | **372,409** | 1,223,892 |
+| Tokens per passed attempt | **12,413** | 47,072 |
+| Prompt tokens evaluated by the server, total | **38,228** | 230,582 |
+| Output tokens, total | **17,106** | 19,880 |
+| Model calls, total | **185** | 191 |
+| Agent CPU time, median per attempt | **0.10 s** | 7.41 s |
+| Agent CPU time, total | **12.1 s** | 267.7 s |
+| Median peak memory of the agent process | **23 MiB** | 311 MiB |
+| Attempts that hit the 20-minute limit | **0** | 1 (failed) |
+
+Paired by task and attempt: both passed 26, only Whim 4, only OpenCode 0, neither 0. OpenCode's misses: wrong answers on explore-01, explore-02 and retrieve-01 (one attempt each) and a timeout on real-b.
+
+Whim's run-1 misses (explore-02 x2 and retrieve-01 from answer format, explore-01 x2 from searching the wrong folder) all passed this time. That fits the fixes, but at temperature 0.7 with two attempts per task it is not proof: OpenCode's pass rate also moved between runs (25 to 26) with no change to OpenCode.
+
+Agent CPU time is user plus system time of the agent process and the commands it waited for (`wait4()`), not the model server, which both agents share.
+
+**Excluded attempt.** The first try of Whim on retrieve-02 got HTTP 502 "timed out" from the recording proxy before its first model reply (180 s with no answer from llama.cpp; the cause was not found). Whim made no model call, so this says nothing about Whim. The attempt was rerun and passed in 32 s. The excluded line is kept in [results/run2-excluded-infra.jsonl](results/run2-excluded-infra.jsonl).
+
+**New defect found and fixed.** In real-b attempt 1, the model's output reached the 1,024-token limit in the middle of a `write` call. Whim replayed the cut-off arguments in the conversation history, and from then on llama.cpp rejected every request with HTTP 500 "Failed to parse tool call arguments as JSON". The new retry couldn't help, because the broken JSON was in Whim's own history, so Whim stopped with `provider_error` after two retries. The work was already done and the attempt passed. Run 1's `feature-01` failure had the same cause. The fix (after this run, unmeasured): arguments that don't parse are replayed as `{}`, and the tool result tells the model that its output hit the token limit and that it should send a smaller call.
+
+One label mismatch: Whim labelled real-b attempt 1 `failed` (the last test run it saw had failed) but it passed the hidden grader. That run ended on the error above before the model could re-run the tests.
+
+## Defects found in Whim (run 1)
+
+1. **A malformed tool call from the model ended the run.** In one attempt (`feature-01`), the model's tool-call arguments were cut off mid-string. llama.cpp answered with HTTP 500 ("Failed to parse tool call arguments as JSON"), and Whim stopped with `provider_error`. The work was already done, so the attempt passed, but an agent should recover: tell the model its last call was malformed and let it retry. Fixed after run 1 (retry), and the root cause fixed after run 2 (see above).
+2. **Wrong-directory search** (above): a draft fix makes an empty search in a subdirectory also report matches elsewhere in the workspace. Built after run 1; see run 2.
 3. Answer format: see PR #9.
 
 ## Caveats
@@ -94,6 +127,6 @@ Every `verified` attempt passed the hidden grader. Most `unverified` attempts ar
 
 ## Next
 
-- Fix defect 1 (recover from a malformed tool call), measure the wrong-directory hint, and rerun with PR #9 included.
-- Add harder tasks: the current set is mostly small, and both agents pass most of it.
-- Record agent CPU time, and add a second baseline (Pi or Aider) and a second model.
+- Measure the cut-off tool call fix (run 2's real-b).
+- Add harder tasks: both agents now pass most of this set, so it no longer separates them on success.
+- Add a second baseline (Pi or Aider) and a second model, and more attempts per task, before claiming any difference in success rate.
