@@ -5,7 +5,7 @@ use std::fs;
 use serde_json::{Value, json};
 use whim::context::ObservationStore;
 use whim::jobs::JobStore;
-use whim::permissions::{Mode, PermissionPolicy};
+use whim::permissions::{Approval, Mode, PermissionPolicy};
 use whim::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
 use whim::workspace::Workspace;
 
@@ -223,6 +223,72 @@ fn edit_can_replace_every_match() {
     assert_eq!(edit("abc", json!({"old": "b", "new": ""})).1, "ac");
     let (text, after) = edit("abc", json!({"old": "x", "new": ""}));
     assert!(text.contains("not found") && after == "abc", "{text}");
+}
+
+#[test]
+fn edit_size_limits_and_report_are_bounded() {
+    let mut fx = Fx::new();
+    // UTF-16 text can be longer as UTF-8 than the file: over the limit now,
+    // but not after the edit.
+    let n = 8 * 1024 * 1024 / 3;
+    let mut data = vec![0xff, 0xfe];
+    for u in "\u{754c}"
+        .repeat(n)
+        .encode_utf16()
+        .chain("END".encode_utf16())
+    {
+        data.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(fx.path("u16.txt"), &data).unwrap();
+    let r = fx.run("edit", json!({"path": "u16.txt", "old": "END", "new": ""}));
+    assert!(r.ok, "{}", r.text);
+
+    // Replacing every match may not multiply a small file without limit.
+    fs::write(fx.path("a.txt"), "a".repeat(500_000)).unwrap();
+    let r = fx.run(
+        "edit",
+        json!({"path": "a.txt", "old": "a", "new": "b".repeat(60_000), "all": true}),
+    );
+    assert_eq!(r.error_class, ErrorClass::TooLarge, "{}", r.text);
+
+    // One long line, many edits.
+    let line: String = (0..200)
+        .map(|i| format!("<{i}>{}", "x".repeat(5_000)))
+        .collect();
+    fs::write(fx.path("min.js"), line).unwrap();
+    let more: Vec<_> = (1..200)
+        .map(|i| json!({"old": format!("<{i}>"), "new": "<>"}))
+        .collect();
+    let r = fx.run(
+        "edit",
+        json!({"path": "min.js", "old": "<0>", "new": "<>", "more": more}),
+    );
+    assert!(r.ok && r.text.len() < 150_000, "{}", r.text.len());
+    assert!(r.text.contains("more edits not shown)"));
+}
+
+#[test]
+fn a_file_that_changes_during_approval_is_not_written() {
+    let mut fx = Fx::new();
+    let path = fx.path("a.txt");
+    for touched in [true, false] {
+        fs::write(&path, "x\n").unwrap();
+        let p = path.clone();
+        fx.perms =
+            PermissionPolicy::new(Mode::Deny, Mode::Ask).with_approver(Box::new(move |_, _, _| {
+                if touched {
+                    fs::write(&p, "x\nx\n").unwrap();
+                }
+                Approval::Once
+            }));
+        let r = fx.run(
+            "edit",
+            json!({"path": "a.txt", "old": "x", "new": "y", "all": true}),
+        );
+        assert_eq!(r.ok, !touched, "{}", r.text);
+        let expected = if touched { "x\nx\n" } else { "y\n" };
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
 }
 
 #[test]

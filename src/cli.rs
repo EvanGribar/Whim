@@ -1659,6 +1659,10 @@ mod tests {
             None
         );
         assert_eq!(show("write", json!({"path": "../a", "content": ""})), None);
+        // Refused by `edit` for its size, so it may not be built for a preview.
+        std::fs::write(dir.path().join("many.txt"), "a".repeat(500_000)).unwrap();
+        let args = json!({"path": "many.txt", "old": "a", "new": "b".repeat(60_000), "all": true});
+        assert_eq!(show("edit", args), None);
         std::fs::write(dir.path().join("bin"), b"\0\0\x01").unwrap();
         assert_eq!(show("write", json!({"path": "bin", "content": "x"})), None);
     }

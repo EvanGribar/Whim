@@ -381,13 +381,31 @@ impl ToolRegistry {
         if name == LOAD_TOOLS {
             return self.load_tools(obj);
         }
-        if let Some(cap) = self.entries[idx].capability
-            && let Err(reason) = perms.check(cap, name, args)
-        {
-            return ToolOutput::err(
-                ErrorClass::PermissionDenied,
-                format!("error: permission denied: {reason}"),
-            );
+        if let Some(cap) = self.entries[idx].capability {
+            // The user approves the change they are shown. If the file changes
+            // while they decide, that is no longer the change that would be made.
+            let target = obj.get("path").and_then(Value::as_str);
+            let target = target.filter(|_| cap == Capability::Write);
+            let state = || {
+                let meta = fs::metadata(env.ws.resolve(target?).ok()?).ok()?;
+                Some((meta.len(), meta.modified().ok()))
+            };
+            let before = state();
+            if let Err(reason) = perms.check(cap, name, args) {
+                return ToolOutput::err(
+                    ErrorClass::PermissionDenied,
+                    format!("error: permission denied: {reason}"),
+                );
+            }
+            if state() != before {
+                return ToolOutput::err(
+                    ErrorClass::Io,
+                    format!(
+                        "error: {} changed while the user was asked to approve this, so nothing was written. Read it again before retrying.",
+                        target.unwrap_or("the file")
+                    ),
+                );
+            }
         }
         // A known-but-inactive tool called directly is activated for later turns.
         self.active[idx] = true;
@@ -1119,8 +1137,9 @@ fn apply_changes(
         if l.hits.is_empty() || (l.hits.len() > 1 && !c.all) {
             return Err((i, edit_refused(rel, &body, c, &l.hits)));
         }
-        let grown = l.new.len().saturating_sub(l.old_len) as u64 * l.hits.len() as u64;
-        if body.len() as u64 + grown > max_bytes {
+        let count = l.hits.len() as u64;
+        let size = body.len() as u64 - count * l.old_len as u64 + count * l.new.len() as u64;
+        if size > max_bytes {
             return Err((
                 i,
                 ToolOutput::err(
@@ -1129,7 +1148,7 @@ fn apply_changes(
                 ),
             ));
         }
-        let mut updated = Vec::with_capacity(body.len() + grown as usize);
+        let mut updated = Vec::with_capacity(size as usize);
         let mut from = 0;
         for &pos in &l.hits {
             updated.extend_from_slice(&body[from..pos]);
@@ -1156,7 +1175,12 @@ fn apply_changes(
     Ok((body, applied))
 }
 
-/// The lines that `from..to` touches.
+/// Text kept from each side of a change for the report to the model.
+const MAX_REPORTED_LINES: usize = 16 * 1024;
+/// Size of a report after which further changes are only counted.
+const MAX_EDIT_REPORT: usize = 64 * 1024;
+
+/// The lines that `from..to` touches, cut when they are very long.
 fn whole_lines(buf: &[u8], from: usize, to: usize) -> String {
     let start = buf[..from]
         .iter()
@@ -1166,7 +1190,9 @@ fn whole_lines(buf: &[u8], from: usize, to: usize) -> String {
         .iter()
         .position(|&b| b == b'\n')
         .map_or(buf.len(), |i| to + i);
-    String::from_utf8_lossy(&buf[start..end]).replace('\r', "")
+    // Minified files have lines of megabytes, and this is only for the report.
+    let text = String::from_utf8_lossy(&buf[start..end.min(start + 2 * MAX_REPORTED_LINES)]);
+    text::clip(&text.replace('\r', ""), MAX_REPORTED_LINES)
 }
 
 /// Why `old` can't be replaced, and what to do about it.
@@ -1201,7 +1227,8 @@ fn edit_refused(rel: &str, body: &[u8], c: &Change<'_>, hits: &[usize]) -> ToolO
 /// written, or `None` when the edit would be refused.
 pub(crate) fn preview_edit(current: &str, args: &Value) -> Option<String> {
     let changes = requested_changes(args.as_object()?).ok()?;
-    let (body, _) = apply_changes("", current.as_bytes(), &changes, u64::MAX).ok()?;
+    let max = Limits::default().max_edit_bytes;
+    let (body, _) = apply_changes("", current.as_bytes(), &changes, max).ok()?;
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -1258,7 +1285,11 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     if applied.iter().any(|a| a.adjusted) {
         text.push_str(" (indentation adjusted to match the file)");
     }
-    for a in &applied {
+    for (i, a) in applied.iter().enumerate() {
+        if text.len() > MAX_EDIT_REPORT {
+            text.push_str(&format!("\n({} more edits not shown)", applied.len() - i));
+            break;
+        }
         let line = line_of(&tb.body, a.pos.min(tb.body.len()));
         text.push('\n');
         text.push_str(&edit_preview(&rel, line, &a.old_lines, &a.new_lines));
