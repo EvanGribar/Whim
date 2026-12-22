@@ -104,6 +104,14 @@ VERSIONS = {"opencode": "2.6.4", "pi": "1.10.0"}
 # ---------- task sets ----------
 
 
+def whim_version() -> str:
+    """Version, the commit named in WHIM_BUILD_COMMIT, and the binary's hash."""
+    binary = Path(os.environ.get("WHIM_BIN", s3.WHIM_BIN))
+    out = subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=True).stdout.strip()
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
+    return f"{out} @ {os.environ.get('WHIM_BUILD_COMMIT', 'unknown')} sha256:{digest}"
+
+
 def task_set(name: str) -> dict[str, dict[str, Any]]:
     if name == "s3":
         return {tid: dict(spec, id=tid, set="s3", max_turns=20) for tid, spec in s3.TASKS.items()}
@@ -191,7 +199,7 @@ def run(args: argparse.Namespace) -> None:
         p for d in ("tasks", "fixtures") for p in (HERE / d).rglob("*") if p.is_file() and "__pycache__" not in p.parts
     )
     task_rev = hashlib.sha256(b"".join(p.read_bytes() for p in task_files)).hexdigest()[:16]
-    versions = {h: (s3.harness_version("whim") if h == "whim" else VERSIONS[h]) for h in harnesses}
+    versions = {h: (whim_version() if h == "whim" else VERSIONS[h]) for h in harnesses}
 
     server = None
     upstream_port = args.upstream_port or s2._free_port()
@@ -224,7 +232,7 @@ def run(args: argparse.Namespace) -> None:
                         continue
                     spec = tasks[task_id]
                     max_turns = int(spec.get("max_turns", args.max_turns))
-                    if server is not None:
+                    if server is not None or args.exclusive:
                         _wait_idle(upstream_port)
                     proxy.state.reset(max_turns, args.max_tokens, rep)
                     with tempfile.TemporaryDirectory(prefix="whim4-") as td:
@@ -270,7 +278,7 @@ def run(args: argparse.Namespace) -> None:
                         "seed": rep,
                         "max_tokens": args.max_tokens,
                         "max_turns": max_turns,
-                        "shared_server": server is None,
+                        "shared_server": server is None and not args.exclusive,
                         "passed": passed,
                         "verify_detail": vdetail,
                         "terminated_cleanly": terminated_cleanly(harness, rstatus, rc, proxy.state.turn_limit_hit, extra),
@@ -326,6 +334,8 @@ def main() -> None:
     p.add_argument("--threads", type=int, default=os.cpu_count() or 4)
     p.add_argument("--upstream-port", type=int, default=0,
                    help="use an already running model server, shared with other runners; wall times are then not comparable")
+    p.add_argument("--exclusive", action="store_true",
+                   help="this runner is the only user of --upstream-port, so attempts are serial and wall times comparable")
     p.add_argument("--output", required=True)
     run(p.parse_args())
 
