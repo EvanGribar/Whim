@@ -334,6 +334,71 @@ fn write_does_not_use_predictable_temp_or_follow_planted_link() {
 }
 
 #[test]
+fn edit_miss_keeps_first_best_window_with_unicode_and_short_lines() {
+    let mut fx = Fx::new();
+    let body = "unrelated\n    \u{03b1}\n\n  abcde\nother\n\u{03b1}\n\nabcde\n";
+    fs::write(fx.path("w"), body).unwrap();
+    let out = fx.run(
+        "edit",
+        json!({"path":"w", "old":"\u{03b1}\n\nabcdf", "new":"x"}),
+    );
+    assert_eq!(out.error_class, ErrorClass::EditMiss);
+    assert!(out.text.contains("~91% similar) near L2:"), "{}", out.text);
+    assert_eq!(fs::read_to_string(fx.path("w")).unwrap(), body);
+}
+
+#[test]
+fn find_and_read_keep_lines_across_the_binary_probe() {
+    let mut fx = Fx::new();
+    let size = whim::fileio::BINARY_SNIFF_BYTES;
+    let mut data = b"\xef\xbb\xbffirst\r\n".to_vec();
+    data.resize(size - 1, b'x');
+    data.extend_from_slice("\u{00e9}nd\r\nlast\n".as_bytes());
+    fs::write(fx.path("w"), &data).unwrap();
+    let found = fx.run("find", json!({"pattern":"first|x\u{00e9}nd$|last"}));
+    assert!(found.text.starts_with("w:1:"), "{}", found.text);
+    assert!(found.text.contains("w:2:"), "{}", found.text);
+    assert!(
+        found.text.ends_with("x\u{00e9}nd\nw:3: last"),
+        "{}",
+        found.text
+    );
+    let read = fx.run("read", json!({"path":"w"}));
+    assert!(read.text.contains("1: first\n"), "{}", read.text);
+    assert!(read.text.contains("3: last"), "{}", read.text);
+    data[size - 1] = 0;
+    fs::write(fx.path("w"), data).unwrap();
+    let skipped = fx.run("find", json!({"pattern":"first"}));
+    assert_eq!(skipped.error_class, ErrorClass::EmptySearch);
+    assert!(skipped.text.contains("1 binary file(s) skipped"));
+}
+
+#[test]
+fn find_caps_fallback_hints_but_counts_normal_listings() {
+    let mut fx = Fx::new();
+    fs::create_dir(fx.path("empty")).unwrap();
+    for i in 0..9 {
+        fs::write(fx.path(&format!("{i}.txt")), "hit\n").unwrap();
+    }
+    for args in [
+        json!({"path":"empty","glob":"*.txt"}),
+        json!({"path":"empty","pattern":"hit"}),
+    ] {
+        let out = fx.run("find", args);
+        assert_eq!(out.error_class, ErrorClass::EmptySearch);
+        assert!(out.text.contains("elsewhere (first few)"), "{}", out.text);
+        assert!(out.text.contains("4.txt"));
+        assert!(!out.text.contains("5.txt"));
+    }
+    fx.limits.max_search_hits = 3;
+    let list = fx.run("find", json!({"glob":"*.txt"}));
+    assert_eq!(list.text, "0.txt\n1.txt\n2.txt\n...(6 more files)");
+    let hits = fx.run("find", json!({"pattern":"hit"}));
+    assert!(hits.text.contains("capped at 3 hits"));
+    assert!(!hits.text.contains("3.txt"));
+}
+
+#[test]
 fn find_glob_regex_gitignore_and_empty_hint() {
     let mut fx = Fx::new();
     fs::create_dir_all(fx.path("docs/migrations")).unwrap();
