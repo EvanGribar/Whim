@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::context::ObservationStore;
+use crate::context::{ObservationStore, valid_obs_id};
 use crate::fileio::{self, BoundedLines, Encoding, Newline, TextBody};
 use crate::permissions::{Capability, PermissionPolicy};
 use crate::process;
@@ -138,6 +138,8 @@ pub struct Limits {
     pub max_edit_bytes: u64,
     /// Default number of lines `read` returns.
     pub read_lines: usize,
+    /// Largest page `read` returns; it ends at a line boundary. The agent lowers
+    /// this to fit its context budget.
     pub max_read_output_bytes: usize,
     pub max_line_chars: usize,
     /// Files larger than this are counted but their total line count is not computed.
@@ -660,6 +662,31 @@ fn read_head(file: &mut fs::File, n: usize) -> std::io::Result<Vec<u8>> {
 
 // ---------- read ----------
 
+/// A page of a stored output, cut at a line boundary like any other file.
+fn read_stored(env: &ToolEnv<'_>, id: &str, start: Option<i64>, end: Option<i64>) -> ToolOutput {
+    let first = start.unwrap_or(1).max(1) as usize;
+    let last = end.map_or(first + env.limits.read_lines - 1, |e| e.max(1) as usize);
+    let mut out = env.obs.read_range(id, first, last);
+    let cap = env.limits.max_read_output_bytes;
+    if !out.ok || out.text.len() <= cap {
+        return out;
+    }
+    let ends: Vec<usize> = out.text.match_indices('\n').map(|(i, _)| i).collect();
+    // ends[0] closes the header, so ends[n] closes the nth line shown.
+    let shown = ends
+        .iter()
+        .filter(|&&i| i <= cap)
+        .count()
+        .saturating_sub(1)
+        .max(1);
+    if let Some(&cut) = ends.get(shown) {
+        out.text.truncate(cut);
+        out.text
+            .push_str(&format!("\n...(more lines; pass start={})", first + shown));
+    }
+    out
+}
+
 fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let raw = tri!(req_str(args, "path"));
     let start = tri!(opt_int(args, "start"));
@@ -669,6 +696,13 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         Err(e) => return path_err(e),
     };
     let rel = env.ws.rel(&real);
+
+    // Stored outputs read like files, so getting one back needs no extra tool.
+    // Adding a tool mid-task would change the start of every later prompt and
+    // cost the server its whole prefix cache.
+    if valid_obs_id(raw) && !real.exists() {
+        return read_stored(env, raw, start, end);
+    }
 
     if real.is_dir() {
         let (names, total) = list_dir_names(&real, 200);
@@ -752,7 +786,8 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
                 ""
             };
             let entry = format!("{total}: {}{marker}\n", line.text);
-            if out.len() + entry.len() > env.limits.max_read_output_bytes {
+            // Always show at least one line, so "pass start=N" makes progress.
+            if !out.is_empty() && out.len() + entry.len() > env.limits.max_read_output_bytes {
                 capped = true;
             } else {
                 out.push_str(&entry);
@@ -846,6 +881,93 @@ fn edit_preview(rel: &str, line: usize, old: &str, new: &str) -> String {
     out.join("\n")
 }
 
+/// Finds `old` in `body` when every line is indented by the same extra or
+/// missing whitespace, a common slip when a model copies code. Returns the
+/// position and length of the only match, and `new` shifted the same way.
+/// Anything less clear-cut is left to the caller as a miss.
+fn reindented_match(body: &[u8], old: &str, new: &str) -> Option<(usize, usize, String)> {
+    fn indent(l: &str) -> &str {
+        &l[..l.len() - l.trim_start_matches([' ', '\t']).len()]
+    }
+    // Deleting whole lines also takes their last line ending.
+    let delete_lines = new.is_empty() && old.ends_with('\n');
+    let (old, new) = match old.strip_suffix('\n') {
+        Some(o) => (
+            o,
+            if new.is_empty() {
+                ""
+            } else {
+                new.strip_suffix('\n')?
+            },
+        ),
+        None => (old, new),
+    };
+    let old_lines: Vec<&str> = old.lines().collect();
+    let first = old_lines.iter().position(|l| !l.trim().is_empty())?;
+
+    // Byte ranges of the file's lines, without their line endings.
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', body).chain([body.len()]) {
+        let cr = usize::from(end > start && body[end - 1] == b'\r');
+        lines.push((start, end - cr));
+        start = end + 1;
+    }
+
+    let mut found: Option<(usize, usize, String)> = None;
+    for window in lines.windows(old_lines.len()) {
+        let text = |i: usize| std::str::from_utf8(&body[window[i].0..window[i].1]).ok();
+        let Some(anchor) = text(first) else { continue };
+        let (have, want) = (indent(old_lines[first]), indent(anchor));
+        if have == want || anchor.trim_start() != old_lines[first].trim_start() {
+            continue;
+        }
+        // Either the file has `shift` in front of every line of `old`, or the reverse.
+        let (shift, add) = match (want.strip_suffix(have), have.strip_suffix(want)) {
+            (Some(p), _) => (p, true),
+            (_, Some(p)) => (p, false),
+            _ => continue,
+        };
+        let moved = |l: &str| -> Option<String> {
+            if l.trim().is_empty() {
+                Some(l.to_string())
+            } else if add {
+                Some(format!("{shift}{l}"))
+            } else {
+                l.strip_prefix(shift).map(str::to_string)
+            }
+        };
+        let same = old_lines.iter().enumerate().all(|(i, l)| {
+            text(i).is_some_and(|t| {
+                if l.trim().is_empty() {
+                    t.trim().is_empty()
+                } else {
+                    moved(l).as_deref() == Some(t)
+                }
+            })
+        });
+        if !same {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        // `new` may already be indented correctly; then the intent is unclear.
+        let new_first = new.lines().find(|l| !l.trim().is_empty());
+        if new_first.is_some_and(|l| indent(l) == want) {
+            return None;
+        }
+        let shifted: Option<Vec<String>> = new.split('\n').map(moved).collect();
+        let from = window[0].0;
+        let mut to = window[window.len() - 1].1;
+        if delete_lines {
+            to = memchr::memchr(b'\n', &body[to..]).map_or(body.len(), |i| to + i + 1);
+        }
+        found = Some((from, to - from, shifted?.join("\n")));
+    }
+    found
+}
+
 fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let raw = tri!(req_str(args, "path"));
     let old = tri!(req_str(args, "old"));
@@ -853,7 +975,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     if old.is_empty() {
         return ToolOutput::err(
             ErrorClass::InvalidArgs,
-            "error: non-empty 'old' string is required",
+            "error: 'old' must not be empty. To insert text, set 'old' to an existing line next to the spot and repeat that line in 'new'.",
         );
     }
     let real = match env.ws.resolve(raw) {
@@ -905,6 +1027,20 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         new_s = fileio::to_newline(new, Newline::CrLf);
     }
 
+    let mut note = "";
+    if hits.is_empty()
+        && let Some((pos, len, shifted)) = reindented_match(&tb.body, old, new)
+    {
+        old_b = tb.body[pos..pos + len].to_vec();
+        hits = vec![pos];
+        new_s = if nl == Newline::CrLf {
+            fileio::to_newline(&shifted, Newline::CrLf)
+        } else {
+            shifted
+        };
+        note = " (indentation adjusted to match the file)";
+    }
+
     if hits.is_empty() {
         let lossy = String::from_utf8_lossy(&tb.body);
         let mut msg = format!("error: 'old' not found in {rel}.");
@@ -926,7 +1062,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         return ToolOutput::err(
             ErrorClass::EditAmbiguous,
             format!(
-                "error: 'old' matched {} locations in {rel} ({}). Add surrounding context so it matches once.",
+                "error: 'old' matched {} locations in {rel} ({}). Add the line before or after it to both 'old' and 'new' so it matches once.",
                 hits.len(),
                 lines.join(", ")
             ),
@@ -970,7 +1106,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     }
     let line = line_of(&tb.body, pos);
     ToolOutput::ok(format!(
-        "edited {rel}\n{}",
+        "edited {rel}{note}\n{}",
         edit_preview(&rel, line, &old_lines, &new_lines)
     ))
     .mutated()
@@ -1044,7 +1180,9 @@ fn handle_write(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
 fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let pattern = tri!(opt_str(args, "pattern")).filter(|p| !p.is_empty());
     let glob_pat = tri!(opt_str(args, "glob")).filter(|g| !g.is_empty());
-    let raw_dir = tri!(opt_str(args, "path")).unwrap_or(".");
+    let raw_dir = tri!(opt_str(args, "path"))
+        .filter(|p| !p.is_empty())
+        .unwrap_or(".");
     let base = match env.ws.resolve(raw_dir) {
         Ok(p) => p,
         Err(e) => return path_err(e),
@@ -1356,7 +1494,7 @@ pub fn default_registry() -> ToolRegistry {
         },
         ToolSpec {
             name: "edit",
-            description: "Replace exact unique text in a file.",
+            description: "Replace exact unique text in a file. To insert, repeat an existing line in old and new.",
             parameters: path_obj(
                 json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}),
                 &["path", "old", "new"],

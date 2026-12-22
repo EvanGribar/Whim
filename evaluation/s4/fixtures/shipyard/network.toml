@@ -1,0 +1,37 @@
+# Line-haul lanes between depots. Lanes are bidirectional unless stated.
+[[lane]]
+from = "CHI"
+to = "NYC"
+hours = 13.5
+modes = ["road", "rail"]
+
+[[lane]]
+from = "CHI"
+to = "DAL"
+hours = 14.0
+
+[[lane]]
+from = "DAL"
+to = "LAX"
+hours = 20.5
+
+[[lane]]
+from = "CHI"
+to = "LAX"
+hours = 31.0
+modes = ["rail"]
+
+[[lane]]
+from = "CHI"
+to = "TOR"
+hours = 8.5
+
+[[lane]]
+from = "NYC"
+to = "TOR"
+hours = 9.0
+
+[[lane]]
+from = "DAL"
+to = "MEX"
+hours = 16.0

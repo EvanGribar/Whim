@@ -69,6 +69,9 @@ OPTIONS:
       --answer-format-retry <on|off>
                             When the task asks for only a value and the answer
                             explains it, ask the model once to restate it (default: on)
+      --verify-nudge <on|off>
+                            When the model finishes with changes that no test has
+                            covered, ask it once to run one (default: on)
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
       --force               (undo) Restore files even if they changed since Whim
@@ -163,6 +166,13 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                     "on" => true,
                     "off" => false,
                     v => return Err(format!("--answer-format-retry expects on or off (got {v:?})")),
+                })
+            }
+            "--verify-nudge" => {
+                cli.overrides.verify_nudge = Some(match value(&flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--verify-nudge expects on or off (got {v:?})")),
                 })
             }
             "--no-persist" => cli.no_persist = true,
@@ -441,6 +451,7 @@ fn build_agent(
         allow_insecure_http: s.allow_insecure_http,
         temperature: s.temperature,
         max_tokens: s.max_tokens,
+        raised_max_tokens: s.raised_max_tokens,
         seed: s.seed,
         cache_prompt: s.cache_prompt,
         stream: s.stream,
@@ -482,6 +493,7 @@ fn build_agent(
         test_commands: s.test_commands.clone(),
         reasoning_answer: s.reasoning_answer,
         answer_format_retry: s.answer_format_retry,
+        verify_nudge: s.verify_nudge,
         ..Default::default()
     };
     let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
@@ -1278,6 +1290,10 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     println!(
         "answer_format_retry: {}",
         if s.answer_format_retry { "on" } else { "off" }
+    );
+    println!(
+        "verify_nudge  : {}",
+        if s.verify_nudge { "on" } else { "off" }
     );
     println!(
         "presets       : {}",
