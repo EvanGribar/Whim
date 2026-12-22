@@ -116,7 +116,7 @@ Whim connects to MCP servers over stdio or Streamable HTTP (protocol 2026-07-28 
 }
 ```
 
-Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `load_tools` unless the server is marked `"eager": true`, and need approval by default (`mcp` permission: `ask`, settable per server or with `--mcp`). `whim mcp` starts the configured servers and lists their tools. Details, security notes and what is not supported yet: [docs/MCP.md](docs/MCP.md).
+Their tools appear as `mcp__<server>__<tool>` and need approval by default (`mcp` permission `ask`, settable per server or with `--mcp`). Whim normally connects at session start and loads schemas through `load_tools`. Set `"eager": true` for schemas in the first request. For occasional use, set `"defer": true` with a `tools` allowlist to [start a server on demand](docs/MCP.md#start-a-server-on-demand). Run `whim mcp` to connect to all configured servers and list their tools.
 
 ## What is implemented
 

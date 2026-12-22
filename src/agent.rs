@@ -23,6 +23,7 @@ use crate::events::{EventLog, new_session_id};
 use crate::fileio;
 use crate::jobs::JobStore;
 use crate::loop_guard::{self, Action, LoopGuard};
+use crate::mcp::{self, DeferredServer, config::McpServerConfig};
 use crate::message::{Message, Reasoning, Role, ToolCall};
 use crate::permissions::{Mode, PermissionPolicy};
 use crate::provider::{
@@ -33,8 +34,8 @@ use crate::repetition::{self, find_loop};
 use crate::syntax::SyntaxCheck;
 use crate::text;
 use crate::tools::{
-    ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
-    is_background,
+    ErrorClass, ExternalSpec, LOAD_TOOLS, Limits, ToolEnv, ToolOutput, ToolRegistry,
+    default_registry, is_background,
 };
 use crate::verify::{self, Verification, VerificationStatus, VerificationTracker};
 use crate::workspace::Workspace;
@@ -497,6 +498,45 @@ impl Agent {
 
     pub fn active_tools(&self) -> Vec<&str> {
         self.registry.names(true)
+    }
+
+    /// A transcript alone must never trigger a deferred connection.
+    pub fn defer_mcp(&mut self, cfg: McpServerConfig) {
+        self.registry.deferred.push(DeferredServer::new(cfg));
+    }
+
+    fn discover_mcp(&mut self, requested: Vec<McpServerConfig>) -> Vec<String> {
+        let mut failed = Vec::new();
+        for report in mcp::start_cancellable(requested, self.ws.root(), Some(&self.cancel)) {
+            let ms = report.elapsed.as_millis() as u64;
+            match report.result {
+                Ok(c) => {
+                    self.registry.deferred.retain(|s| s.cfg.name != report.name);
+                    // Only activate this request's selection, even after resume.
+                    let rejected = self.registry.add_external(c.specs());
+                    self.events.emit(
+                        "mcp_server",
+                        json!({
+                            "server": report.name, "ok": true, "deferred": true, "ms": ms,
+                            "protocol": c.protocol, "tools": c.tools.len() - rejected.len(),
+                            "skipped": c.skipped.len() + rejected.len()
+                        }),
+                    );
+                }
+                Err(e) => {
+                    self.events.emit(
+                        "mcp_server",
+                        json!({
+                            "server": report.name, "ok": false, "deferred": true, "ms": ms,
+                            "error": self.redactor.text(&e)
+                        }),
+                    );
+                    // Server diagnostics can contain local paths or credentials.
+                    failed.push(report.name);
+                }
+            }
+        }
+        failed
     }
 
     /// Register external (e.g. MCP) tools. Tools a resumed session had active
@@ -1525,19 +1565,24 @@ impl Agent {
         if tc.name == "exec" {
             self.note_background_changes();
         }
-        let limits = self.tool_limits();
-        let env = ToolEnv {
-            ws: &self.ws,
-            limits: &limits,
-            obs: &self.obs,
-            jobs: &self.jobs,
-            cancel: Some(&self.cancel),
-        };
         // Fingerprint the workspace around commands that might change files, so
         // verification can tell a real change from a read-only script run.
         // External tools that run on this machine (MCP stdio or loopback servers)
         // can change files too.
-        let local_external = self.registry.external_may_change(&tc.name) == Some(true);
+        let requested = if !self.registry.deferred.is_empty()
+            && (tc.name == LOAD_TOOLS || tc.name.starts_with("mcp__"))
+        {
+            self.registry
+                .deferred
+                .iter()
+                .filter(|s| s.requested(&tc.name, &tc.arguments))
+                .map(|s| s.cfg.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let local_external = self.registry.external_may_change(&tc.name) == Some(true)
+            || requested.iter().any(McpServerConfig::is_local);
         let fp_before = match (
             tc.name.as_str(),
             tc.arguments.get("cmd").and_then(Value::as_str),
@@ -1571,12 +1616,39 @@ impl Agent {
         let checkpoint_err = write_target
             .as_ref()
             .and_then(|real| self.checkpoints.before_write(&self.ws, real).err());
+        let discovering = !requested.is_empty();
+        let failed = if discovering {
+            self.discover_mcp(requested)
+        } else {
+            Vec::new()
+        };
+        let limits = self.tool_limits();
+        let env = ToolEnv {
+            ws: &self.ws,
+            limits: &limits,
+            obs: &self.obs,
+            jobs: &self.jobs,
+            cancel: Some(&self.cancel),
+        };
         let mut out = match checkpoint_err {
             Some(e) => ToolOutput::err(ErrorClass::Io, format!("error: {e}; file not changed")),
+            None if discovering && self.cancel.load(Ordering::SeqCst) => {
+                ToolOutput::err(ErrorClass::Interrupted, "interrupted during MCP discovery")
+            }
             None => self
                 .registry
                 .execute(&env, &mut self.permissions, &tc.name, &tc.arguments),
         };
+        if !failed.is_empty() && out.error_class != ErrorClass::Interrupted {
+            out = ToolOutput::err(
+                ErrorClass::ServerError,
+                format!(
+                    "{}; failed to connect to MCP server(s): {}",
+                    out.text,
+                    failed.join(", ")
+                ),
+            );
+        }
         if let Some(real) = &write_target {
             if out.mutated {
                 self.checkpoints.after_write(&self.ws, real);
@@ -1614,7 +1686,9 @@ impl Agent {
         }
         let mut fs_changed =
             fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
-        if local_external && fs_changed.is_none() && out.error_class != ErrorClass::PermissionDenied
+        if local_external
+            && fs_changed.is_none()
+            && (discovering || out.error_class != ErrorClass::PermissionDenied)
         {
             // The tree was too large to fingerprint: assume the call may have changed it.
             fs_changed = Some(true);

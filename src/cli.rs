@@ -719,8 +719,22 @@ fn build_agent(
 /// fails to start is reported and skipped; the session still runs.
 fn start_mcp(agent: &mut Agent, s: &Settings) {
     let style = Style::new();
-    let root = agent.workspace().root().to_path_buf();
-    for report in mcp::start_all(&s.mcp_servers, &root) {
+    let effective = |cfg: &mcp::config::McpServerConfig| {
+        if s.mcp_forced {
+            s.mcp
+        } else {
+            cfg.permission.unwrap_or(s.mcp)
+        }
+    };
+    let mut immediate = Vec::new();
+    for cfg in &s.mcp_servers {
+        if !cfg.defer {
+            immediate.push(cfg.clone());
+        } else if effective(cfg) != Mode::Deny {
+            agent.defer_mcp(cfg.clone());
+        }
+    }
+    for report in mcp::start_cancellable(immediate, agent.workspace().root(), None) {
         let ms = report.elapsed.as_millis() as u64;
         match report.result {
             Ok(c) => {
@@ -768,22 +782,7 @@ fn start_mcp(agent: &mut Agent, s: &Settings) {
             }
         }
     }
-    let effective = |name: &str| {
-        if s.mcp_forced {
-            s.mcp
-        } else {
-            s.mcp_servers
-                .iter()
-                .find(|c| c.name == name)
-                .and_then(|c| c.permission)
-                .unwrap_or(s.mcp)
-        }
-    };
-    if !approver_available()
-        && s.mcp_servers
-            .iter()
-            .any(|c| effective(&c.name) == Mode::Ask)
-    {
+    if !approver_available() && s.mcp_servers.iter().any(|c| effective(c) == Mode::Ask) {
         eprintln!(
             "note: MCP tools need approval but there is no terminal to ask; they will be refused (use --mcp allow or set \"permission\" per server)"
         );
@@ -1411,7 +1410,7 @@ fn cmd_mcp(cli: &Cli) -> Result<i32, String> {
             Ok(c) => out.push(json!({
                 "server": r.name, "ok": true, "target": cfg.describe(), "permission": perm.to_string(),
                 "protocol": c.protocol, "server_name": c.server_name, "server_version": c.server_version,
-                "ms": ms, "eager": cfg.eager,
+                "ms": ms, "eager": cfg.eager, "defer": cfg.defer,
                 "tools": c.tools.iter().map(|t| json!({"name": t.local_name, "remote_name": t.remote_name, "description": t.description})).collect::<Vec<_>>(),
                 "skipped": c.skipped.iter().map(|(n, w)| json!({"name": n, "reason": w})).collect::<Vec<_>>(),
                 "instructions": c.instructions,
@@ -1435,7 +1434,13 @@ fn cmd_mcp(cli: &Cli) -> Result<i32, String> {
                     v["protocol"].as_str().unwrap_or(""),
                     v["ms"],
                     v["permission"].as_str().unwrap_or(""),
-                    if v["eager"] == true { " · eager" } else { "" }
+                    if v["eager"] == true {
+                        " · eager"
+                    } else if v["defer"] == true {
+                        " · deferred"
+                    } else {
+                        ""
+                    }
                 );
                 for t in v["tools"].as_array().into_iter().flatten() {
                     println!(

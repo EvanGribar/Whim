@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use crate::text;
 use crate::tools::{ErrorClass, ToolOutput};
-use crate::walk::{WalkStats, walk_files};
+use crate::walk::{WalkStats, walk_entries};
 use crate::workspace::Workspace;
 
 const FINGERPRINT_MAX_FILES: usize = 20_000;
@@ -55,18 +55,25 @@ pub fn workspace_fingerprint(ws: &Workspace) -> Option<u64> {
     let mut h = DefaultHasher::new();
     let mut stats = WalkStats::default();
     let deadline = Instant::now() + FINGERPRINT_DEADLINE;
-    walk_files(
+    walk_entries(
         ws,
         ws.root(),
         FINGERPRINT_MAX_FILES,
         Some(deadline),
         &mut stats,
-        |f| {
+        |f, entry| {
             if is_cache_path(&f.rel) {
                 return true;
             }
             f.rel.hash(&mut h);
-            if let Ok(m) = std::fs::metadata(&f.real) {
+            // Windows directory enumeration already returned this metadata.
+            // Never reuse a link's metadata for its resolved target.
+            let metadata = if cfg!(windows) && !entry.path_is_symlink() {
+                entry.metadata().ok()
+            } else {
+                std::fs::metadata(&f.real).ok()
+            };
+            if let Some(m) = metadata {
                 m.len().hash(&mut h);
                 if let Ok(t) = m.modified() {
                     t.duration_since(UNIX_EPOCH)
@@ -214,7 +221,7 @@ impl VerificationTracker {
             "exec" => self.record_exec(args, out, fs_changed),
             // External tools (MCP): a change only when the workspace fingerprint
             // moved, or could not be taken for a local server.
-            t if t.starts_with("mcp__") && fs_changed == Some(true) => {
+            t if (t.starts_with("mcp__") || t == "load_tools") && fs_changed == Some(true) => {
                 self.change(format!("{t} (workspace files changed)"));
             }
             _ => {}
@@ -921,6 +928,14 @@ mod tests {
         assert_eq!(workspace_fingerprint(&ws), Some(before));
         std::fs::write(ws.root().join("a.py"), "x = 22\n").unwrap();
         assert_ne!(workspace_fingerprint(&ws), Some(before));
+        // A same-size change must still be visible on the next traversal.
+        let after = workspace_fingerprint(&ws).unwrap();
+        let mut file = std::fs::File::create(ws.root().join("a.py")).unwrap();
+        std::io::Write::write_all(&mut file, b"x = 33\n").unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+        drop(file);
+        assert_ne!(workspace_fingerprint(&ws), Some(after));
     }
 
     #[test]

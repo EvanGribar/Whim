@@ -154,11 +154,10 @@ fn modern_stdio_server_lists_paginated_tools_and_calls_them() {
 #[test]
 fn legacy_stdio_servers_use_initialize() {
     let ws = tempfile::tempdir().unwrap();
+    // Build the fake executable before timing the protocol handshake.
+    let cfg = stdio_cfg("old", &["--era", "legacy"], json!({}));
     let t0 = Instant::now();
-    let c = start(
-        &stdio_cfg("old", &["--era", "legacy"], json!({})),
-        ws.path(),
-    );
+    let c = start(&cfg, ws.path());
     assert_eq!(c.protocol, "2025-06-18");
     assert_eq!(c.server_name, "fake-legacy");
     assert!(
@@ -474,6 +473,146 @@ fn http_tools() -> Value {
             "region": {"type": "string", "x-mcp-header": "Region"}, "q": {"type": "string"}}}},
         {"name": "bad", "inputSchema": {"type": "object", "properties": {"n": {"type": "number", "x-mcp-header": "N"}}}}
     ])
+}
+
+#[test]
+fn deferred_discovery_is_selective_and_reuses_live_schemas() {
+    let (url, seen) = serve_http(Box::new(|r| {
+        let id = &r.body["id"];
+        match r.body["method"].as_str().unwrap() {
+            "server/discover" => json_reply(id, json!({"supportedVersions": ["2026-07-28"]})),
+            "tools/list" => json_reply(id, json!({"tools": http_tools()})),
+            "tools/call" => json_reply(id, json!({"content":[{"type":"text","text":"rows"}]})),
+            _ => panic!("unexpected request"),
+        }
+    }));
+    let ws = tempfile::tempdir().unwrap();
+    let load = |id, names: Value| {
+        tool_response(vec![ToolCall::new(
+            id,
+            "load_tools",
+            json!({"names": names}),
+        )])
+    };
+    let p = ScriptedProvider::new(vec![
+        load(
+            "1",
+            json!([
+                "mcp__docs__query",
+                "mcp__docs__bad",
+                "mcp__docs__absent",
+                "mcp__down__x"
+            ]),
+        ),
+        load("2", json!(["mcp__docs__query"])),
+        tool_response(vec![ToolCall::new(
+            "3",
+            "mcp__docs__query",
+            json!({"region":"us"}),
+        )]),
+        text_response("done"),
+    ]);
+    let mut a = Agent::new(
+        ws.path(),
+        Box::new(p.clone()),
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+        Redactor::default(),
+    )
+    .unwrap();
+    for cfg in configs(json!({
+        "docs":{"url":url,"defer":true,"tools":["query","bad","absent"]},
+        "other":{"url":url,"defer":true,"tools":["query"]},
+        "down":{"command":"whim-missing-executable","defer":true,"tools":["x"]}
+    })) {
+        a.defer_mcp(cfg);
+    }
+    assert_eq!(a.run("query").final_answer, "done");
+    let reqs = p.requests.lock().unwrap();
+    assert!(!json!(reqs[0].1).to_string().contains("x-mcp-header"));
+    let second = json!(reqs[1].1).to_string();
+    assert!(second.contains("x-mcp-header") && second.contains("mcp__other__query"));
+    assert!(!second.contains("mcp__docs__bad") && !second.contains("mcp__docs__absent"));
+    assert!(a.messages().iter().any(|m| {
+        m.content.as_deref().is_some_and(|s| {
+            s.contains("activated: mcp__docs__query")
+                && s.contains("failed to connect to MCP server(s): down")
+        })
+    }));
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|r| r.body["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["server/discover", "tools/list", "tools/call"]
+    );
+    assert_eq!(seen[2].header("Mcp-Param-Region"), Some("us"));
+}
+
+#[test]
+fn cancelling_deferred_start_does_not_activate_the_tool() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![tool_response(vec![ToolCall::new(
+        "1",
+        "load_tools",
+        json!({"names":["mcp__slow__query"]}),
+    )])]);
+    let mut a = Agent::new(
+        ws.path(),
+        Box::new(p),
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+        Redactor::default(),
+    )
+    .unwrap();
+    let cancel = a.cancel_handle();
+    let (url, _) = serve_http(Box::new(move |r| {
+        cancel.store(true, Ordering::SeqCst);
+        // Hold the probe open past the cancellation polling interval.
+        thread::sleep(Duration::from_millis(300));
+        json_reply(&r.body["id"], json!({"supportedVersions":["2026-07-28"]}))
+    }));
+    a.defer_mcp(configs(json!({"slow":{"url":url,"defer":true,"tools":["query"]}})).remove(0));
+    assert_eq!(a.run("query").status, whim::agent::Status::Interrupted);
+    assert!(!a.active_tools().contains(&"mcp__slow__query"));
+}
+
+#[test]
+fn deferred_direct_call_still_needs_permission() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![ToolCall::new(
+            "1",
+            "mcp__fs__touch",
+            json!({"path":"blocked.txt"}),
+        )]),
+        text_response("done"),
+    ]);
+    let mut a = Agent::new(
+        ws.path(),
+        Box::new(p),
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+        Redactor::default(),
+    )
+    .unwrap();
+    a.defer_mcp(stdio_cfg("fs", &[], json!({"defer":true,"tools":["touch"]})).remove(0));
+    a.run("touch");
+    assert!(!ws.path().join("blocked.txt").exists());
+    assert!(a.messages().iter().any(|m| {
+        m.content
+            .as_deref()
+            .is_some_and(|s| s.contains("permission denied"))
+    }));
 }
 
 #[test]

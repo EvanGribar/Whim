@@ -126,7 +126,9 @@ fn provider_failure_exits_nonzero_with_message() {
     let dir = tempfile::tempdir().unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", l.local_addr().unwrap());
-    drop(l);
+    // Close the connection without replying. Releasing the port before
+    // spawning Whim lets a concurrent test bind it and answer this request.
+    thread::spawn(move || drop(l.accept()));
     let out = whim(
         dir.path(),
         &["run", "--base-url", &base, "--no-persist", "hello"],
@@ -369,6 +371,63 @@ fn whim_with_config(
         cmd.env(k, v);
     }
     cmd.output().unwrap()
+}
+
+#[test]
+fn deferred_mcp_advertises_names_without_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    std::fs::write(
+        &config,
+        json!({"mcp_servers":{"docs":{
+            "url": format!("http://{}/mcp", endpoint.local_addr().unwrap()),
+            "defer": true, "tools": ["query", "private"], "exclude_tools": ["private"],
+            "startup_timeout_secs": 0.2
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    for mode in ["allow", "deny"] {
+        let (base, seen) = fake_server_capturing(vec![
+            completion(
+                json!({"tool_calls":[{"id":"1","type":"function","function":{
+                    "name":"load_tools","arguments":"{}"
+                }}]}),
+            ),
+            completion(json!({"content":"done"})),
+        ]);
+        let out = whim_with_config(
+            dir.path(),
+            &config,
+            &[],
+            &[
+                "run",
+                "--base-url",
+                &base,
+                "--no-stream",
+                "--mcp",
+                mode,
+                "list tools",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = seen.lock().unwrap();
+        for value in [&requests[0]["tools"], &requests[1]["messages"]] {
+            let text = value.to_string();
+            assert_eq!(text.contains("mcp__docs__query"), mode == "allow");
+            assert!(!text.contains("mcp__docs__private"));
+        }
+        assert_eq!(
+            endpoint.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]

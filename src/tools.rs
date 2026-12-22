@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::context::{ObservationStore, valid_obs_id};
 use crate::fileio::{self, BoundedLines, Encoding, Newline, TextBody};
 use crate::jobs::{JobInfo, JobOutput, JobState, JobStore};
+use crate::mcp::DeferredServer;
 use crate::permissions::{Capability, PermissionPolicy};
 use crate::process;
 use crate::text;
@@ -239,6 +240,7 @@ impl Entry {
 pub struct ToolRegistry {
     entries: Vec<Entry>,
     active: Vec<bool>,
+    pub(crate) deferred: Vec<DeferredServer>,
 }
 
 pub const LOAD_TOOLS: &str = "load_tools";
@@ -262,7 +264,11 @@ impl ToolRegistry {
                 kind: Kind::Builtin(s.handler),
             })
             .collect();
-        Self { entries, active }
+        Self {
+            entries,
+            active,
+            deferred: Vec::new(),
+        }
     }
 
     /// Register external tools. A name that is already taken is skipped and
@@ -291,12 +297,23 @@ impl ToolRegistry {
     }
 
     pub fn names(&self, active: bool) -> Vec<&str> {
-        self.entries
+        let mut names: Vec<_> = self
+            .entries
             .iter()
             .zip(&self.active)
             .filter(|(_, a)| **a == active)
             .map(|(e, _)| e.name.as_ref())
-            .collect()
+            .collect();
+        if !active {
+            names.extend(self.deferred_names());
+        }
+        names
+    }
+
+    fn deferred_names(&self) -> impl Iterator<Item = &str> {
+        self.deferred
+            .iter()
+            .flat_map(|s| s.names.iter().map(String::as_str))
     }
 
     pub fn is_active(&self, name: &str) -> bool {
@@ -462,6 +479,10 @@ impl ToolRegistry {
                     .zip(&self.active)
                     .filter(|(_, a)| !**a)
                     .map(|(e, _)| format!("{} ({})", e.name, e.description))
+                    .chain(
+                        self.deferred_names()
+                            .map(|name| format!("{name} (on demand)")),
+                    )
                     .collect();
                 ToolOutput::ok(format!(
                     "optional tools: {}",
