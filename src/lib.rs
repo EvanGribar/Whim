@@ -12,6 +12,7 @@ pub mod events;
 pub mod fileio;
 pub mod input;
 pub mod instructions;
+pub mod jobs;
 pub mod loop_guard;
 pub mod mcp;
 pub mod message;

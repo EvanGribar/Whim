@@ -762,7 +762,7 @@ fn pasted_lines_are_one_message_and_history_is_kept() {
     };
 
     let mut t = Tty::chat(dir.path(), &args);
-    t.wait_for("› ");
+    t.wait_for("\u{1b}[?2026l"); // prompt drawn
     t.send("\x1b[200~error:\n  at line 2 \\\nend\x1b[201~\r");
     t.wait_for("first answer");
     assert_eq!(last(0), "error:\n  at line 2 \\\nend");
@@ -770,7 +770,7 @@ fn pasted_lines_are_one_message_and_history_is_kept() {
 
     // Up brings the message back in a later session.
     let mut t = Tty::chat(dir.path(), &args);
-    t.wait_for("› ");
+    t.wait_for("\u{1b}[?2026l"); // prompt drawn
     t.send("\x1b[A\r");
     t.wait_for("second answer");
     assert_eq!(last(1), last(0));
