@@ -67,6 +67,11 @@ pub fn printable(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Keep the original allocation for valid UTF-8, including ordinary tool output.
+pub(crate) fn into_string_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Dice coefficient over character bigrams; 1.0 for identical strings.
 pub fn bigram_similarity(a: &str, b: &str) -> f64 {
     if a == b {
