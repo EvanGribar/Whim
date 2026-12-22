@@ -889,6 +889,8 @@ fn reindented_match(body: &[u8], old: &str, new: &str) -> Option<(usize, usize, 
     fn indent(l: &str) -> &str {
         &l[..l.len() - l.trim_start_matches([' ', '\t']).len()]
     }
+    // Deleting whole lines also takes their last line ending.
+    let delete_lines = new.is_empty() && old.ends_with('\n');
     let (old, new) = match old.strip_suffix('\n') {
         Some(o) => (
             o,
@@ -956,7 +958,11 @@ fn reindented_match(body: &[u8], old: &str, new: &str) -> Option<(usize, usize, 
             return None;
         }
         let shifted: Option<Vec<String>> = new.split('\n').map(moved).collect();
-        let (from, to) = (window[0].0, window[window.len() - 1].1);
+        let from = window[0].0;
+        let mut to = window[window.len() - 1].1;
+        if delete_lines {
+            to = memchr::memchr(b'\n', &body[to..]).map_or(body.len(), |i| to + i + 1);
+        }
         found = Some((from, to - from, shifted?.join("\n")));
     }
     found

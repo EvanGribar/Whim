@@ -188,6 +188,14 @@ fn edit_repairs_a_uniform_indentation_slip() {
     assert!(r.ok, "{}", r.text);
     assert_eq!(after, crlf.replace("return 2\r", "return 20\r"));
 
+    // Deleting whole lines leaves no empty line behind.
+    let (r, after) = edit(&crlf, "def f(self):\n    return 1\n", "");
+    assert!(r.ok, "{}", r.text);
+    assert_eq!(
+        after,
+        crlf.replace("    def f(self):\r\n        return 1\r\n", "")
+    );
+
     // Not a uniform shift, or `new` is already right: still a miss, file untouched.
     for (old, new) in [
         (
