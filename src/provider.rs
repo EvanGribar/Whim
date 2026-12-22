@@ -28,8 +28,10 @@ pub struct Usage {
 pub struct ModelResponse {
     pub content: String,
     /// Separate reasoning text (`reasoning_content` from llama.cpp/DeepSeek-style
-    /// servers, `reasoning` from vLLM/Ollama/OpenRouter). Not sent back to the model.
+    /// servers, `reasoning` from vLLM/Ollama/OpenRouter).
     pub reasoning: String,
+    /// The reasoning arrived in `reasoning` rather than `reasoning_content`.
+    pub plain_reasoning: bool,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub finish_reason: String,
@@ -139,6 +141,11 @@ fn content_text(v: Option<&Value>) -> String {
     }
 }
 
+fn is_plain_reasoning(v: &Value) -> bool {
+    content_text(v.get("reasoning_content")).is_empty()
+        && !content_text(v.get("reasoning")).is_empty()
+}
+
 /// Reasoning text from a message or delta, under either common field name.
 fn reasoning_text(v: &Value) -> String {
     let r = content_text(v.get("reasoning_content"));
@@ -209,6 +216,7 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
         .get("message")
         .map(reasoning_text)
         .unwrap_or_default();
+    let plain_reasoning = choice.get("message").is_some_and(is_plain_reasoning);
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         if calls.len() > MAX_TOOL_CALLS {
@@ -247,6 +255,7 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
     Ok(ModelResponse {
         content,
         reasoning,
+        plain_reasoning,
         tool_calls,
         usage: parse_usage(body),
         finish_reason: choice
@@ -273,6 +282,7 @@ pub struct StreamAssembler {
     pub max_bytes: usize,
     bytes: usize,
     repeat_content: RepetitionDetector,
+    plain_reasoning: bool,
     repeat_reasoning: RepetitionDetector,
     repeat_args: RepetitionDetector,
 }
@@ -325,6 +335,7 @@ impl StreamAssembler {
         self.bytes += reasoning.len();
         self.repeat_reasoning.push(&reasoning);
         self.reasoning.push_str(&reasoning);
+        self.plain_reasoning |= is_plain_reasoning(delta);
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for (pos, tc) in calls.iter().enumerate() {
                 let idx = tc
@@ -413,6 +424,7 @@ impl StreamAssembler {
         ModelResponse {
             content: self.content,
             reasoning: self.reasoning,
+            plain_reasoning: self.plain_reasoning,
             tool_calls,
             usage: self.usage,
             finish_reason: self.finish_reason.unwrap_or_else(|| "stop".into()),
@@ -888,6 +900,15 @@ pub fn text_response(text: &str) -> ModelResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_which_field_carried_the_reasoning() {
+        for (field, plain) in [("reasoning_content", false), ("reasoning", true)] {
+            let body = json!({"choices": [{"message": {"content": "", field: "why"}}]});
+            let r = parse_completion(&body).unwrap();
+            assert_eq!((r.reasoning.as_str(), r.plain_reasoning), ("why", plain));
+        }
+    }
 
     #[test]
     fn parse_completion_handles_malformed_shapes() {

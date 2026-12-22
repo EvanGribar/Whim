@@ -21,9 +21,11 @@ use crate::context::{
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
 use crate::loop_guard::{self, Action, LoopGuard};
-use crate::message::{Message, Role, ToolCall};
+use crate::message::{Message, Reasoning, Role, ToolCall};
 use crate::permissions::PermissionPolicy;
-use crate::provider::{FINISH_REPETITION, Progress, Provider, ProviderError, StreamEvent};
+use crate::provider::{
+    FINISH_REPETITION, ModelResponse, Progress, Provider, ProviderError, StreamEvent,
+};
 use crate::redact::Redactor;
 use crate::repetition::{self, find_loop};
 use crate::text;
@@ -263,6 +265,8 @@ pub struct Agent {
     calibration: Calibration,
     /// Bytes of `read` output kept whole in the current turn.
     inline_read_bytes: usize,
+    /// False once the provider has refused reasoning in the request.
+    return_reasoning: bool,
 }
 
 /// Estimated prompt size against the budget, for display.
@@ -385,6 +389,7 @@ impl Agent {
             restored_active: Vec::new(),
             calibration: Calibration::default(),
             inline_read_bytes: 0,
+            return_reasoning: true,
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
             config,
@@ -611,6 +616,7 @@ impl Agent {
                 "count": rep.count(),
                 "outputs": rep.outputs,
                 "arguments": rep.arguments,
+                "reasoning": rep.reasoning,
                 "elided_messages": rep.elided_messages,
                 "tokens_before": rep.tokens_before,
                 "tokens_after": rep.tokens_after,
@@ -652,6 +658,29 @@ impl Agent {
         Ok(())
     }
 
+    /// Reasoning models expect the thinking behind a tool call to come back with
+    /// its result; without it they start their reasoning over at every step.
+    fn reasoning_to_return(&self, resp: &ModelResponse) -> Option<Reasoning> {
+        if !self.return_reasoning || resp.reasoning.trim().is_empty() {
+            return None;
+        }
+        let text = self.redactor.text(&resp.reasoning);
+        Some(if resp.plain_reasoning {
+            Reasoning::Plain(text)
+        } else {
+            Reasoning::Content(text)
+        })
+    }
+
+    /// Remove reasoning from the history. Returns whether there was any.
+    fn drop_reasoning(&mut self) -> bool {
+        let mut any = false;
+        for m in &mut self.messages {
+            any |= m.reasoning.take().is_some();
+        }
+        any
+    }
+
     fn persist_transcript(&self) {
         let Some(dir) = &self.session_dir else { return };
         let messages: Vec<Message> = self
@@ -659,6 +688,10 @@ impl Agent {
             .iter()
             .map(|m| Message {
                 content: m.content.as_deref().map(|c| self.redactor.text(c)),
+                reasoning: m
+                    .reasoning
+                    .as_ref()
+                    .map(|r| r.map(|t| self.redactor.text(t))),
                 ..m.clone()
             })
             .collect();
@@ -686,6 +719,8 @@ impl Agent {
         self.cancel.store(false, Ordering::SeqCst);
         self.verify.reset();
         self.checkpoints.begin(task);
+        // Reasoning only helps within the task it belongs to.
+        self.drop_reasoning();
         let content = match self.pending_note.take() {
             Some(note) => format!("{note}\n\n{task}"),
             None => task.to_string(),
@@ -827,6 +862,19 @@ impl Agent {
                         self.notify(UiEvent::Notice(&msg));
                         continue;
                     }
+                }
+                if let ProviderError::Http { status, detail } = &err
+                    && matches!(status, 400 | 422)
+                    && detail.contains("reasoning")
+                    && self.drop_reasoning()
+                {
+                    // Some APIs return reasoning but do not accept it back.
+                    self.return_reasoning = false;
+                    self.events.emit(
+                        "reasoning_rejected",
+                        json!({"turn": turn, "status": status}),
+                    );
+                    continue;
                 }
                 if is_malformed_tool_call(&err) && malformed_retries < MAX_MALFORMED_RETRIES {
                     // The server could not parse the model's tool call (typically
@@ -1000,10 +1048,12 @@ impl Agent {
                     }
                 }
             }
-            self.messages.push(Message::assistant(
+            let mut step = Message::assistant(
                 content,
                 resp.tool_calls.iter().map(ToolCall::to_msg).collect(),
-            ));
+            );
+            step.reasoning = self.reasoning_to_return(&resp);
+            self.messages.push(step);
             // Persist before running tools so a crash mid-tool is detectable on resume.
             self.persist_transcript();
 

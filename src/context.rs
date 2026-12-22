@@ -20,6 +20,10 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
         .iter()
         .map(|m| {
             let mut t = 4 + m.content.as_deref().map_or(0, estimate_tokens);
+            t += m
+                .reasoning
+                .as_ref()
+                .map_or(0, |r| estimate_tokens(r.text()));
             for tc in &m.tool_calls {
                 t += 8
                     + estimate_tokens(&tc.function.name)
@@ -213,6 +217,8 @@ impl ObservationStore {
 /// What one compaction pass changed. All counts are zero when nothing was needed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactionReport {
+    /// Old reasoning dropped from tool-call messages.
+    pub reasoning: usize,
     /// Old tool results replaced by a stub that points at the stored full text.
     pub outputs: usize,
     /// Old tool-call arguments (e.g. whole-file writes) whose long strings were stubbed.
@@ -226,11 +232,11 @@ pub struct CompactionReport {
 
 impl CompactionReport {
     pub fn changed(&self) -> bool {
-        self.outputs + self.arguments + self.elided_messages > 0
+        self.count() > 0
     }
     /// Number of individual rewrites (for the per-run `compactions` counter).
     pub fn count(&self) -> usize {
-        self.outputs + self.arguments + self.elided_messages
+        self.reasoning + self.outputs + self.arguments + self.elided_messages
     }
 }
 
@@ -242,8 +248,9 @@ const COMPACTED_ARG: &str = "[compacted:";
 ///
 /// Compaction is deterministic, needs no extra model call, and is reversible by
 /// retrieval: everything removed is first written to the observation store and
-/// the stub that replaces it names the `read_obs` id. It runs in stages, each
-/// only while the estimate is still above the target:
+/// the stub that replaces it names the `read_obs` id. The exception is old
+/// reasoning, which is only the model's own scratch work and is dropped first.
+/// The stages below run only while the estimate is still above the target:
 ///
 /// 1. old tool results become one-line stubs;
 /// 2. long string arguments of old tool calls (whole-file writes, large edits)
@@ -415,6 +422,10 @@ impl ContextBudget {
             if raw <= target_raw {
                 break;
             }
+            report.reasoning += drop_reasoning(messages, cutoff, &mut raw, target_raw);
+            if raw <= target_raw {
+                break;
+            }
             report.outputs += compact_outputs(messages, cutoff, obs, &mut raw, target_raw);
             if raw <= target_raw {
                 break;
@@ -452,6 +463,25 @@ fn first_user(messages: &[Message]) -> usize {
         .iter()
         .position(|m| m.role == Role::User)
         .unwrap_or(0)
+}
+
+fn drop_reasoning(
+    messages: &mut [Message],
+    cutoff: usize,
+    raw: &mut usize,
+    target: usize,
+) -> usize {
+    let mut n = 0;
+    for msg in messages.iter_mut().take(cutoff) {
+        if *raw <= target {
+            break;
+        }
+        if let Some(r) = msg.reasoning.take() {
+            *raw = raw.saturating_sub(estimate_tokens(r.text()));
+            n += 1;
+        }
+    }
+    n
 }
 
 fn compact_outputs(
@@ -991,5 +1021,28 @@ mod tests {
         ));
         assert!(!is_context_overflow(400, "invalid model name"));
         assert!(!is_context_overflow(401, "context length"));
+    }
+
+    #[test]
+    fn old_reasoning_is_dropped_before_any_tool_result() {
+        let mut msgs = vec![Message::system("s"), Message::user("task")];
+        for i in 0..6 {
+            let call =
+                crate::message::ToolCall::new(format!("c{i}"), "read", serde_json::json!({}));
+            let mut step = Message::assistant(None, vec![call.to_msg()]);
+            step.reasoning = Some(crate::message::Reasoning::Content("think ".repeat(100)));
+            msgs.push(step);
+            msgs.push(Message::tool(format!("c{i}"), "result ".repeat(30)));
+        }
+        let budget = ContextBudget {
+            max_tokens: 1_500,
+            ..Default::default()
+        };
+        let mut store = ObservationStore::new(None, 4000);
+        let rep = budget.compact(&mut msgs, &[], &mut store, 1.0);
+        assert!(rep.reasoning > 0 && rep.outputs == 0, "{rep:?}");
+        assert!(msgs[2].reasoning.is_none());
+        assert!(msgs[12].reasoning.is_some());
+        assert_eq!(rep.tokens_after, estimate_messages_tokens(&msgs));
     }
 }

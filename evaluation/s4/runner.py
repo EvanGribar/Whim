@@ -208,8 +208,12 @@ def run(args: argparse.Namespace) -> None:
     try:
         if server is not None:
             s2._wait_ready(upstream_port, server, timeout_s=900)
-        elif not _health(upstream_port):
-            raise SystemExit("no healthy model server on --upstream-port")
+        else:
+            deadline = time.monotonic() + 900  # a cold 12 GB model takes minutes to load
+            while not _health(upstream_port):
+                if time.monotonic() > deadline:
+                    raise SystemExit("no healthy model server on --upstream-port")
+                time.sleep(2)
         print(f"[{args.model}] ready, set={args.set} versions={versions}", flush=True)
         with out_path.open("a", encoding="utf8") as out_f:
             for rep in range(args.repeats):

@@ -746,6 +746,72 @@ fn conversation_continues_across_runs() {
     );
 }
 
+fn thinking_call(id: &str, path: &str, thought: &str) -> ModelResponse {
+    ModelResponse {
+        reasoning: thought.into(),
+        ..tool_response(vec![call(id, "read", json!({"path": path}))])
+    }
+}
+
+fn reasoning_seen(p: &ScriptedProvider, request: usize) -> Vec<String> {
+    p.requests.lock().unwrap()[request]
+        .0
+        .iter()
+        .filter_map(|m| m.reasoning.as_ref().map(|r| r.text().to_string()))
+        .collect()
+}
+
+#[test]
+fn reasoning_returns_with_tool_results_until_the_task_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        thinking_call("c1", ".", "first the token sk-secret-123456"),
+        thinking_call("c2", ".", "then this"),
+        text_response("done"),
+        text_response("next"),
+    ]);
+    let mut a = Agent::new(
+        dir.path(),
+        Box::new(p.clone()),
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+        Redactor::new(vec!["sk-secret-123456".into()]),
+    )
+    .unwrap();
+    a.run("go");
+    let seen = reasoning_seen(&p, 2);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].starts_with("first the token") && !seen[0].contains("sk-secret"));
+    assert_eq!(seen[1], "then this");
+    // A new task starts without the old scratch work.
+    a.run("something else");
+    assert!(reasoning_seen(&p, 3).is_empty());
+}
+
+#[test]
+fn a_provider_that_refuses_reasoning_gets_the_request_again_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::with_results(vec![
+        Ok(thinking_call("c1", ".", "one")),
+        Err(ProviderError::Http {
+            status: 400,
+            detail: "unknown field: reasoning_content".into(),
+        }),
+        Ok(thinking_call("c2", ".", "two")),
+        Ok(text_response("done")),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    assert_eq!(a.run("go").status, Status::Completed);
+    assert_eq!(reasoning_seen(&p, 1), ["one"]);
+    assert!(reasoning_seen(&p, 2).is_empty());
+    assert!(reasoning_seen(&p, 3).is_empty());
+}
+
 fn reasoning_only(text: &str, finish: &str) -> ModelResponse {
     ModelResponse {
         reasoning: text.into(),
