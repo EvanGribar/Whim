@@ -156,6 +156,66 @@ fn edit_miss_and_ambiguous_are_actionable() {
 }
 
 #[test]
+fn edit_repairs_a_uniform_indentation_slip() {
+    let mut fx = Fx::new();
+    let src =
+        "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n        return 2\n";
+    let mut edit = |body: &str, old: &str, new: &str| {
+        fs::write(fx.path("a.py"), body).unwrap();
+        let r = fx.run("edit", json!({"path": "a.py", "old": old, "new": new}));
+        (r, fs::read_to_string(fx.path("a.py")).unwrap())
+    };
+
+    // Indentation missing from every line.
+    let (r, after) = edit(
+        src,
+        "def f(self):\n    return 1\n",
+        "def f(self):\n\n    return 10\n",
+    );
+    assert!(r.text.contains("indentation adjusted"), "{}", r.text);
+    assert_eq!(
+        after,
+        src.replace("        return 1\n", "\n        return 10\n")
+    );
+
+    // Extra indentation on every line, in a CRLF file.
+    let crlf = src.replace('\n', "\r\n");
+    let (r, after) = edit(
+        &crlf,
+        "        def g(self):\n            return 2",
+        "        def g(self):\n            return 20",
+    );
+    assert!(r.ok, "{}", r.text);
+    assert_eq!(after, crlf.replace("return 2\r", "return 20\r"));
+
+    // Not a uniform shift, or `new` is already right: still a miss, file untouched.
+    for (old, new) in [
+        (
+            "def f(self):\n      return 1",
+            "def f(self):\n      return 3",
+        ),
+        (
+            "def f(self):\n    return 1",
+            "    def f(self):\n        return 3",
+        ),
+        (
+            "        def g(self):\n            return 2",
+            "  def g(self):\n    return 3",
+        ),
+    ] {
+        let (r, after) = edit(src, old, new);
+        assert_eq!(r.error_class, ErrorClass::EditMiss, "{}", r.text);
+        assert_eq!(after, src);
+    }
+
+    // Two places would match once shifted.
+    let twice = "if a:\n    x()\n    y()\nif b:\n    x()\n    y()\n";
+    let (r, after) = edit(twice, "  x()\n  y()", "  z()");
+    assert_eq!(r.error_class, ErrorClass::EditMiss, "{}", r.text);
+    assert_eq!(after, twice);
+}
+
+#[test]
 fn edit_preserves_crlf_bom_invalid_bytes_and_unrelated_content() {
     let mut fx = Fx::new();
     // UTF-8 BOM + CRLF + an invalid byte far from the edit.

@@ -849,6 +849,87 @@ fn edit_preview(rel: &str, line: usize, old: &str, new: &str) -> String {
     out.join("\n")
 }
 
+/// Finds `old` in `body` when every line is indented by the same extra or
+/// missing whitespace, a common slip when a model copies code. Returns the
+/// position and length of the only match, and `new` shifted the same way.
+/// Anything less clear-cut is left to the caller as a miss.
+fn reindented_match(body: &[u8], old: &str, new: &str) -> Option<(usize, usize, String)> {
+    fn indent(l: &str) -> &str {
+        &l[..l.len() - l.trim_start_matches([' ', '\t']).len()]
+    }
+    let (old, new) = match old.strip_suffix('\n') {
+        Some(o) => (
+            o,
+            if new.is_empty() {
+                ""
+            } else {
+                new.strip_suffix('\n')?
+            },
+        ),
+        None => (old, new),
+    };
+    let old_lines: Vec<&str> = old.lines().collect();
+    let first = old_lines.iter().position(|l| !l.trim().is_empty())?;
+
+    // Byte ranges of the file's lines, without their line endings.
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', body).chain([body.len()]) {
+        let cr = usize::from(end > start && body[end - 1] == b'\r');
+        lines.push((start, end - cr));
+        start = end + 1;
+    }
+
+    let mut found: Option<(usize, usize, String)> = None;
+    for window in lines.windows(old_lines.len()) {
+        let text = |i: usize| std::str::from_utf8(&body[window[i].0..window[i].1]).ok();
+        let Some(anchor) = text(first) else { continue };
+        let (have, want) = (indent(old_lines[first]), indent(anchor));
+        if have == want || anchor.trim_start() != old_lines[first].trim_start() {
+            continue;
+        }
+        // Either the file has `shift` in front of every line of `old`, or the reverse.
+        let (shift, add) = match (want.strip_suffix(have), have.strip_suffix(want)) {
+            (Some(p), _) => (p, true),
+            (_, Some(p)) => (p, false),
+            _ => continue,
+        };
+        let moved = |l: &str| -> Option<String> {
+            if l.trim().is_empty() {
+                Some(l.to_string())
+            } else if add {
+                Some(format!("{shift}{l}"))
+            } else {
+                l.strip_prefix(shift).map(str::to_string)
+            }
+        };
+        let same = old_lines.iter().enumerate().all(|(i, l)| {
+            text(i).is_some_and(|t| {
+                if l.trim().is_empty() {
+                    t.trim().is_empty()
+                } else {
+                    moved(l).as_deref() == Some(t)
+                }
+            })
+        });
+        if !same {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        // `new` may already be indented correctly; then the intent is unclear.
+        let new_first = new.lines().find(|l| !l.trim().is_empty());
+        if new_first.is_some_and(|l| indent(l) == want) {
+            return None;
+        }
+        let shifted: Option<Vec<String>> = new.split('\n').map(moved).collect();
+        let (from, to) = (window[0].0, window[window.len() - 1].1);
+        found = Some((from, to - from, shifted?.join("\n")));
+    }
+    found
+}
+
 fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let raw = tri!(req_str(args, "path"));
     let old = tri!(req_str(args, "old"));
@@ -906,6 +987,20 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     }
     if nl == Newline::CrLf && (converted || !old.contains('\n')) && !new.contains("\r\n") {
         new_s = fileio::to_newline(new, Newline::CrLf);
+    }
+
+    let mut note = "";
+    if hits.is_empty()
+        && let Some((pos, len, shifted)) = reindented_match(&tb.body, old, new)
+    {
+        old_b = tb.body[pos..pos + len].to_vec();
+        hits = vec![pos];
+        new_s = if nl == Newline::CrLf {
+            fileio::to_newline(&shifted, Newline::CrLf)
+        } else {
+            shifted
+        };
+        note = " (indentation adjusted to match the file)";
     }
 
     if hits.is_empty() {
@@ -973,7 +1068,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     }
     let line = line_of(&tb.body, pos);
     ToolOutput::ok(format!(
-        "edited {rel}\n{}",
+        "edited {rel}{note}\n{}",
         edit_preview(&rel, line, &old_lines, &new_lines)
     ))
     .mutated()
