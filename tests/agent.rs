@@ -262,6 +262,18 @@ fn untested_changes_get_one_request_for_a_test_run() {
     assert_eq!(r.status, Status::Completed);
     assert_eq!(r.final_answer, "nothing to run");
 
+    // A provider failure on the extra request does not undo a finished task.
+    let (r, asked) = start(
+        vec![edit_a("e1", "old", "new"), text_response("done")],
+        true,
+        PermissionPolicy::allow_all(),
+    );
+    assert!(asked);
+    assert_eq!(
+        (r.status, r.final_answer.as_str()),
+        (Status::Completed, "done")
+    );
+
     // Not asked when switched off, or when commands are not permitted.
     for (nudge, perms) in [
         (false, PermissionPolicy::allow_all()),

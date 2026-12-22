@@ -768,7 +768,7 @@ impl Agent {
         let mut length_continuations = 0u32;
         // The answer given before Whim asked for a test run, kept in case the
         // check itself does not end in one.
-        let mut unchecked_answer: Option<String> = None;
+        let mut unchecked_answer: Option<(u32, String)> = None;
 
         'turns: for turn in 1..=self.config.max_turns {
             self.inline_read_bytes = 0;
@@ -891,6 +891,20 @@ impl Agent {
                     self.messages.push(Message::user(MALFORMED_TOOL_CALL_NOTE));
                     self.persist_transcript();
                     continue 'turns;
+                }
+                if !matches!(err, ProviderError::Interrupted)
+                    && unchecked_answer
+                        .as_ref()
+                        .is_some_and(|(t, _)| t + 1 == turn)
+                {
+                    // Only the request for a check failed. The task itself had
+                    // ended with an answer, so report that.
+                    self.events
+                        .emit("error", json!({"turn": turn, "error": err.to_string()}));
+                    self.messages.pop();
+                    r.status = Status::Completed;
+                    r.stop_reason = format!("stop (no check: {err})");
+                    break 'turns;
                 }
                 self.fail_provider(&mut r, turn, err);
                 break 'turns;
@@ -1032,7 +1046,7 @@ impl Agent {
                     ));
                     self.messages.push(Message::user(VERIFY_NOTE));
                     self.persist_transcript();
-                    unchecked_answer = Some(answer);
+                    unchecked_answer = Some((turn, answer));
                     continue 'turns;
                 }
                 r.final_answer = answer;
@@ -1126,7 +1140,7 @@ impl Agent {
         }
 
         if r.final_answer.is_empty()
-            && let Some(answer) = unchecked_answer
+            && let Some((_, answer)) = unchecked_answer
         {
             r.final_answer = answer;
         }
