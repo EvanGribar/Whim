@@ -182,6 +182,14 @@ Whim adds project instruction files to the system prompt, the same files other c
 
 Files are added in that order, so the most specific comes last. Duplicates (for example `CLAUDE.md` symlinked to `AGENTS.md`) are loaded once, and the total is capped at 32 KiB with a visible truncation marker. The loaded files are listed when a session starts and in `whim tools`, with their prompt size. They are model instructions only: they cannot change settings or permissions, and a repository file that resolves outside the repository (a symlink to a file elsewhere) is not loaded, so it cannot be sent to the model provider. Turn them off with `--no-instructions` or `"instructions": false`.
 
+**Syntax check after each change**
+
+After every `edit` or `write`, Whim parses the changed file. If the change broke it, the parser's message is added to the tool result, so the model can fix it in its next step. A file that already did not parse before the change is not reported.
+
+- JSON is parsed by Whim itself. Python, JavaScript, Rust, Go, Ruby, PHP and shell files use `python3`, `node --check`, `rustfmt`, `gofmt`, `ruby -c`, `php -l` and `bash -n` when they are installed; other files are not checked. TypeScript and JSX are not covered.
+- The file is only parsed, never run, and each parse is stopped after 3 seconds. These parsers run even with `exec=deny`. Turn the check off with `--syntax-check off` or `"syntax_check": false`.
+- It finds text that does not parse. It does not find type errors, missing names or wrong behaviour, and it does not affect the verification status.
+
 **Verification report**
 
 Every task ends with a verification status that is separate from the model's own answer. It records what Whim observed, not what the model claims:

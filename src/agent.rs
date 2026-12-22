@@ -30,6 +30,7 @@ use crate::provider::{
 };
 use crate::redact::Redactor;
 use crate::repetition::{self, find_loop};
+use crate::syntax::SyntaxCheck;
 use crate::text;
 use crate::tools::{
     ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
@@ -133,6 +134,9 @@ pub struct AgentConfig {
     /// When the model finishes with changes that no test has covered, ask it once
     /// to run one. Skipped when shell commands are not permitted.
     pub verify_nudge: bool,
+    /// Parse a file after `edit` or `write` changed it and tell the model when
+    /// the change broke it (see [`crate::syntax`]).
+    pub syntax_check: bool,
     /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
     /// response that run at the same time. 1 runs every call in order, one at a time.
     pub max_parallel_tools: usize,
@@ -151,6 +155,7 @@ impl Default for AgentConfig {
             reasoning_answer: false,
             answer_format_retry: true,
             verify_nudge: true,
+            syntax_check: true,
             max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
         }
     }
@@ -288,6 +293,7 @@ pub struct Agent {
     /// Workspace fingerprint after the last tool call, kept while a background
     /// command may change files at any time.
     background_fp: Option<u64>,
+    syntax: SyntaxCheck,
     calibration: Calibration,
     /// Bytes of `read` output kept whole in the current turn.
     inline_read_bytes: usize,
@@ -420,6 +426,7 @@ impl Agent {
             pending_note: None,
             jobs: JobStore::default(),
             background_fp: None,
+            syntax: SyntaxCheck::default(),
             config,
         };
         if resume.is_some() {
@@ -1533,10 +1540,14 @@ impl Agent {
         let old_text = shown
             .as_ref()
             .and_then(|real| fileio::display_text(&self.ws, real, MAX_DIFF_BYTES));
+        let unchanged = write_target
+            .as_ref()
+            .filter(|_| self.config.syntax_check)
+            .and_then(|real| self.syntax.before(&self.ws, real));
         let checkpoint_err = write_target
             .as_ref()
             .and_then(|real| self.checkpoints.before_write(&self.ws, real).err());
-        let out = match checkpoint_err {
+        let mut out = match checkpoint_err {
             Some(e) => ToolOutput::err(ErrorClass::Io, format!("error: {e}; file not changed")),
             None => self
                 .registry
@@ -1559,6 +1570,20 @@ impl Agent {
                 created: !existed,
                 diff: changed.as_ref(),
             });
+        }
+        if let (Some(real), Some(before), true) = (&write_target, &unchanged, out.mutated)
+            && let Some(note) = self
+                .syntax
+                .after(&self.ws, real, before, Some(&self.cancel))
+        {
+            let note = self.redactor.text(&note);
+            self.events.emit(
+                "syntax_check",
+                json!({"turn": turn, "path": self.ws.rel(real), "note": note}),
+            );
+            self.notify(UiEvent::Notice(note.trim_start_matches("[whim] ")));
+            out.text.push('\n');
+            out.text.push_str(&note);
         }
         if tc.name == "exec" && out.mutated {
             self.checkpoints.note_command(&self.ws);

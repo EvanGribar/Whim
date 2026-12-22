@@ -1452,6 +1452,50 @@ fn no_restatement_when_not_needed_or_disabled() {
 }
 
 #[test]
+fn an_edit_that_breaks_a_file_says_so_in_its_result() {
+    let edit = |id, old, new| {
+        tool_response(vec![call(
+            id,
+            "edit",
+            json!({"path": "a.json", "old": old, "new": new}),
+        )])
+    };
+    for on in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.json"), "{\"a\": 1}\n").unwrap();
+        let p = ScriptedProvider::new(vec![
+            edit("e1", "1}", "1,}"),
+            edit("e2", "1,}", "2}"),
+            text_response("done"),
+        ]);
+        let cfg = AgentConfig {
+            syntax_check: on,
+            verify_nudge: false,
+            ..Default::default()
+        };
+        let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
+        let r = a.run("set a to 2");
+        assert_eq!(r.status, Status::Completed);
+        // Parsing is not a test.
+        assert_eq!(r.verification.status, VerificationStatus::Unverified);
+        let reqs = p.requests.lock().unwrap();
+        let result = |i: usize| reqs[i].0.last().unwrap().content.clone().unwrap();
+        assert_eq!(
+            result(1).contains("does not parse now"),
+            on,
+            "{}",
+            result(1)
+        );
+        assert_eq!(result(2).contains("parses again"), on, "{}", result(2));
+        let logged = run_events(&r)
+            .iter()
+            .filter(|e| e["type"] == "syntax_check")
+            .count();
+        assert_eq!(logged, if on { 2 } else { 0 });
+    }
+}
+
+#[test]
 fn undo_covers_only_writes_that_happened_in_memory_sessions_too() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.txt"), "v0\n").unwrap();
