@@ -63,3 +63,20 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit
+
+  eval-tests:
+    name: evaluation tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Evaluation unit tests
+        run: python -B -m unittest discover -s evaluation -v
+      - name: Stage 0 run and replay
+        run: |
+          tmpdir="$(mktemp -d)"
+          python -B evaluation/stage0.py run "$tmpdir/stage0.jsonl"
+          python -B evaluation/stage0.py replay "$tmpdir/stage0.jsonl"
+          rm -rf "$tmpdir"
