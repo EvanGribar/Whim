@@ -377,7 +377,10 @@ mod tests {
             // An installed stand-in (such as a version manager without a
             // default) can't check anything; then nothing may be reported.
             let lang = language(Path::new(name)).unwrap();
-            if parse(&ws, lang, good.as_bytes(), None) != Some(Ok(())) {
+            // The first start of a program can exceed the time limit on a busy
+            // machine, which says nothing about later ones.
+            let works = || parse(&ws, lang, good.as_bytes(), None) == Some(Ok(()));
+            if !(0..3).any(|_| works()) {
                 assert_eq!(change(&mut c, &ws, name, Some(good), bad), None);
                 continue;
             }
