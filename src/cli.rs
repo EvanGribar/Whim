@@ -25,7 +25,7 @@ use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
 use crate::provider::{OpenAiConfig, OpenAiProvider, Progress};
 use crate::redact::Redactor;
 use crate::text;
-use crate::tools::{ToolOutput, default_registry, is_background};
+use crate::tools::{ToolOutput, default_registry, is_background, preview_edit};
 use crate::verify::{Verification, VerificationStatus};
 use crate::workspace::Workspace;
 
@@ -78,6 +78,9 @@ OPTIONS:
       --answer-format-retry <on|off>
                             When the task asks for only a value and the answer
                             explains it, ask the model once to restate it (default: on)
+      --verify-nudge <on|off>
+                            When the model finishes with changes that no test has
+                            covered, ask it once to run one (default: on)
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
       --force               (undo) Restore files even if they changed since Whim
@@ -192,6 +195,13 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                     "on" => true,
                     "off" => false,
                     v => return Err(format!("--answer-format-retry expects on or off (got {v:?})")),
+                })
+            }
+            "--verify-nudge" => {
+                cli.overrides.verify_nudge = Some(match value(&flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--verify-nudge expects on or off (got {v:?})")),
                 })
             }
             "--no-persist" => cli.no_persist = true,
@@ -400,12 +410,8 @@ fn proposed_diff(ws: &Workspace, tool: &str, args: &Value) -> Option<Diff> {
         "write" if current.is_none() && real.exists() => None,
         "write" => Some(diff(current.as_deref().unwrap_or(""), s("content")?)),
         "edit" => {
-            let (old, new) = (s("old")?, s("new")?);
-            let current = current?.replace("\r\n", "\n");
-            let old = old.replace("\r\n", "\n");
-            // An edit that won't match exactly once will be refused anyway.
-            (!old.is_empty() && current.matches(&old).count() == 1)
-                .then(|| diff(&current, &current.replacen(&old, new, 1)))
+            let current = current?;
+            preview_edit(&current, s("old")?, s("new")?).map(|new| diff(&current, &new))
         }
         _ => None,
     }
@@ -560,6 +566,7 @@ fn build_agent(
         allow_insecure_http: s.allow_insecure_http,
         temperature: s.temperature,
         max_tokens: s.max_tokens,
+        raised_max_tokens: s.raised_max_tokens,
         seed: s.seed,
         cache_prompt: s.cache_prompt,
         stream: s.stream,
@@ -609,6 +616,7 @@ fn build_agent(
         test_commands: s.test_commands.clone(),
         reasoning_answer: s.reasoning_answer,
         answer_format_retry: s.answer_format_retry,
+        verify_nudge: s.verify_nudge,
         ..Default::default()
     };
     let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
@@ -1506,6 +1514,10 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
         if s.answer_format_retry { "on" } else { "off" }
     );
     println!(
+        "verify_nudge  : {}",
+        if s.verify_nudge { "on" } else { "off" }
+    );
+    println!(
         "presets       : {}",
         PRESETS
             .iter()
@@ -1604,6 +1616,13 @@ mod tests {
             edit.unwrap(),
             "    1   one\n    2 - two\n    2 + 2\\u{1b}[2J\n"
         );
+        // The preview shows the same indentation repair that `edit` makes.
+        std::fs::write(dir.path().join("b.py"), "def f():\n    a()\n    b()\n").unwrap();
+        let edit = show(
+            "edit",
+            json!({"path": "b.py", "old": "a()\nb()", "new": "c()\nb()"}),
+        );
+        assert!(edit.unwrap().contains("+     c()"));
         let write = show("write", json!({"path": "new.txt", "content": "x\n"}));
         assert_eq!(write.unwrap(), "    1 + x\n");
         assert_eq!(

@@ -633,7 +633,11 @@ mod tests {
         ] {
             assert!(r.denied(no).is_some(), "{no}");
         }
-        for ok in ["git status", "git commit -m 'git push later'", "echo farm"] {
+        for ok in [
+            "git status",
+            "git commit -m \"git push later\"",
+            "echo farm",
+        ] {
             assert_eq!(r.denied(ok), None, "{ok}");
         }
     }

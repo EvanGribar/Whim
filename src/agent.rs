@@ -23,9 +23,11 @@ use crate::events::{EventLog, new_session_id};
 use crate::fileio;
 use crate::jobs::JobStore;
 use crate::loop_guard::{self, Action, LoopGuard};
-use crate::message::{Message, Role, ToolCall};
-use crate::permissions::PermissionPolicy;
-use crate::provider::{FINISH_REPETITION, Progress, Provider, ProviderError, StreamEvent};
+use crate::message::{Message, Reasoning, Role, ToolCall};
+use crate::permissions::{Mode, PermissionPolicy};
+use crate::provider::{
+    FINISH_REPETITION, ModelResponse, Progress, Provider, ProviderError, StreamEvent,
+};
 use crate::redact::Redactor;
 use crate::repetition::{self, find_loop};
 use crate::text;
@@ -33,7 +35,7 @@ use crate::tools::{
     ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
     is_background,
 };
-use crate::verify::{self, Verification, VerificationTracker};
+use crate::verify::{self, Verification, VerificationStatus, VerificationTracker};
 use crate::workspace::Workspace;
 
 pub const SYSTEM_PROMPT: &str = "You are Whim, a local coding agent. \
@@ -41,8 +43,35 @@ Use tools to inspect, edit, and verify in the workspace before answering. \
 Prefer exact minimal edits and check results. Be concise. \
 If the task asks for only a value or a specific format, your final reply must be exactly that, with no explanation.";
 
+/// Sent once when a task is about to end with changes that nothing has tested.
+const VERIFY_NOTE: &str = "[whim] You changed files, but no test ran after the last change. \
+Run the tests, or a command that exercises the change if there are none, and fix what fails. \
+Check that every part of the request is done. Then give your complete final answer.";
+
 /// Retries per task after the server rejects a malformed tool call.
 const MAX_MALFORMED_RETRIES: u32 = 2;
+
+/// Times per task the model is asked to continue a text reply that the output
+/// token limit cut off. Real-model runs ended tasks on such replies while the
+/// model was still explaining what it was about to do.
+const MAX_LENGTH_CONTINUATIONS: u32 = 3;
+
+fn length_continuation_note(completion_tokens: u64, only_reasoning: bool) -> String {
+    let after = if completion_tokens > 0 {
+        format!(" after {completion_tokens} tokens")
+    } else {
+        String::new()
+    };
+    if only_reasoning {
+        format!(
+            "[whim] Your reply was cut off by the output token limit{after} while you were still reasoning, before any answer or tool call. Think more briefly, then answer or call a tool."
+        )
+    } else {
+        format!(
+            "[whim] Your reply was cut off by the output token limit{after}. Continue from where it stopped without repeating it. Keep each reply short, and call a tool when you are ready to act."
+        )
+    }
+}
 
 const MALFORMED_TOOL_CALL_NOTE: &str = "[whim] Your last tool call was rejected before it ran: \
 its arguments were not valid JSON (they may have been cut off by the output token limit). \
@@ -74,6 +103,10 @@ files read or changed and what changed; commands run and their results (exact er
 that still matter); the current state; and the remaining next steps. Use short bullet points. \
 Do not call tools.";
 
+/// Bounds in bytes for one page of `read` output.
+const MIN_READ_PAGE: usize = 4_000;
+const MAX_READ_PAGE: usize = 16_000;
+
 const UNKNOWN_RESULT: &str = "[whim] result unknown: the session ended before this tool call finished. \
 Verify the workspace state before retrying it.";
 
@@ -97,6 +130,9 @@ pub struct AgentConfig {
     /// final reply looks like an explanation, ask the model once to restate its
     /// answer in the requested form. Costs at most one extra short turn.
     pub answer_format_retry: bool,
+    /// When the model finishes with changes that no test has covered, ask it once
+    /// to run one. Skipped when shell commands are not permitted.
+    pub verify_nudge: bool,
     /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
     /// response that run at the same time. 1 runs every call in order, one at a time.
     pub max_parallel_tools: usize,
@@ -114,6 +150,7 @@ impl Default for AgentConfig {
             test_commands: Vec::new(),
             reasoning_answer: false,
             answer_format_retry: true,
+            verify_nudge: true,
             max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
         }
     }
@@ -252,6 +289,10 @@ pub struct Agent {
     /// command may change files at any time.
     background_fp: Option<u64>,
     calibration: Calibration,
+    /// Bytes of `read` output kept whole in the current turn.
+    inline_read_bytes: usize,
+    /// False once the provider has refused reasoning in the request.
+    return_reasoning: bool,
 }
 
 /// Estimated prompt size against the budget, for display.
@@ -373,6 +414,8 @@ impl Agent {
             observer: None,
             restored_active: Vec::new(),
             calibration: Calibration::default(),
+            inline_read_bytes: 0,
+            return_reasoning: true,
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
             jobs: JobStore::default(),
@@ -509,7 +552,7 @@ impl Agent {
 
     /// Ask the model to summarize the conversation, then replace the history
     /// with that summary. The full earlier transcript is kept in the
-    /// observation store and the summary names its `read_obs` id. `focus` is
+    /// observation store and the summary names the id to `read`. `focus` is
     /// an optional instruction about what the summary should keep.
     pub fn summarize_history(&mut self, focus: Option<&str>) -> Result<CompactionReport, String> {
         if !self.messages.iter().any(|m| m.role == Role::Assistant) {
@@ -562,11 +605,12 @@ impl Agent {
         let reference = self
             .obs
             .store(&record)
-            .map(|id| format!(" (earlier messages were replaced by this summary; full record: read_obs id={id})"))
+            .map(|id| {
+                format!(
+                    " (earlier messages were replaced by this summary; full record: read path={id})"
+                )
+            })
             .unwrap_or_default();
-        if !reference.is_empty() && !self.registry.is_active("read_obs") {
-            self.registry.activate(&["read_obs".to_string()]);
-        }
         let removed = self.messages.len() - 1;
         self.messages.truncate(1);
         self.messages.push(Message::user(format!(
@@ -600,17 +644,6 @@ impl Agent {
         if !rep.changed() {
             return;
         }
-        if self.messages.iter().any(|m| {
-            m.content
-                .as_deref()
-                .is_some_and(|c| c.contains("read_obs id="))
-                || m.tool_calls
-                    .iter()
-                    .any(|t| t.function.arguments.contains("read_obs id="))
-        }) && !self.registry.is_active("read_obs")
-        {
-            self.registry.activate(&["read_obs".to_string()]);
-        }
         self.events.emit(
             "compaction",
             json!({
@@ -619,6 +652,7 @@ impl Agent {
                 "count": rep.count(),
                 "outputs": rep.outputs,
                 "arguments": rep.arguments,
+                "reasoning": rep.reasoning,
                 "elided_messages": rep.elided_messages,
                 "tokens_before": rep.tokens_before,
                 "tokens_after": rep.tokens_after,
@@ -660,6 +694,29 @@ impl Agent {
         Ok(())
     }
 
+    /// Reasoning models expect the thinking behind a tool call to come back with
+    /// its result; without it they start their reasoning over at every step.
+    fn reasoning_to_return(&self, resp: &ModelResponse) -> Option<Reasoning> {
+        if !self.return_reasoning || resp.reasoning.trim().is_empty() {
+            return None;
+        }
+        let text = self.redactor.text(&resp.reasoning);
+        Some(if resp.plain_reasoning {
+            Reasoning::Plain(text)
+        } else {
+            Reasoning::Content(text)
+        })
+    }
+
+    /// Remove reasoning from the history. Returns whether there was any.
+    fn drop_reasoning(&mut self) -> bool {
+        let mut any = false;
+        for m in &mut self.messages {
+            any |= m.reasoning.take().is_some();
+        }
+        any
+    }
+
     fn persist_transcript(&self) {
         let Some(dir) = &self.session_dir else { return };
         let messages: Vec<Message> = self
@@ -667,6 +724,10 @@ impl Agent {
             .iter()
             .map(|m| Message {
                 content: m.content.as_deref().map(|c| self.redactor.text(c)),
+                reasoning: m
+                    .reasoning
+                    .as_ref()
+                    .map(|r| r.map(|t| self.redactor.text(t))),
                 ..m.clone()
             })
             .collect();
@@ -697,6 +758,8 @@ impl Agent {
         self.background_fp = (self.jobs.running() > 0)
             .then(|| verify::workspace_fingerprint(&self.ws))
             .flatten();
+        // Reasoning only helps within the task it belongs to.
+        self.drop_reasoning();
         let content = match self.pending_note.take() {
             Some(note) => format!("{note}\n\n{task}"),
             None => task.to_string(),
@@ -742,8 +805,13 @@ impl Agent {
         };
         let guard_start = self.guard.interventions;
         let mut malformed_retries = 0u32;
+        let mut length_continuations = 0u32;
+        // The answer given before Whim asked for a test run, kept in case the
+        // check itself does not end in one.
+        let mut unchecked_answer: Option<(u32, String)> = None;
 
         'turns: for turn in 1..=self.config.max_turns {
+            self.inline_read_bytes = 0;
             r.turns = turn;
             if self.cancel.load(Ordering::SeqCst) {
                 r.status = Status::Interrupted;
@@ -761,8 +829,6 @@ impl Agent {
                 r.compactions += rep.count() as u32;
                 self.after_compaction(turn, &rep, "budget");
             }
-            // Compaction may have activated read_obs.
-            let schemas = self.registry.active_schemas();
             let tool_names: Vec<&str> = schemas
                 .iter()
                 .filter_map(|s| s["function"]["name"].as_str())
@@ -837,6 +903,19 @@ impl Agent {
                         continue;
                     }
                 }
+                if let ProviderError::Http { status, detail } = &err
+                    && matches!(status, 400 | 422)
+                    && detail.contains("reasoning")
+                    && self.drop_reasoning()
+                {
+                    // Some APIs return reasoning but do not accept it back.
+                    self.return_reasoning = false;
+                    self.events.emit(
+                        "reasoning_rejected",
+                        json!({"turn": turn, "status": status}),
+                    );
+                    continue;
+                }
                 if is_malformed_tool_call(&err) && malformed_retries < MAX_MALFORMED_RETRIES {
                     // The server could not parse the model's tool call (typically
                     // JSON cut off by max_tokens). Nothing ran; tell the model and
@@ -852,6 +931,20 @@ impl Agent {
                     self.messages.push(Message::user(MALFORMED_TOOL_CALL_NOTE));
                     self.persist_transcript();
                     continue 'turns;
+                }
+                if !matches!(err, ProviderError::Interrupted)
+                    && unchecked_answer
+                        .as_ref()
+                        .is_some_and(|(t, _)| t + 1 == turn)
+                {
+                    // Only the request for a check failed. The task itself had
+                    // ended with an answer, so report that.
+                    self.events
+                        .emit("error", json!({"turn": turn, "error": err.to_string()}));
+                    self.messages.pop();
+                    r.status = Status::Completed;
+                    r.stop_reason = format!("stop (no check: {err})");
+                    break 'turns;
                 }
                 self.fail_provider(&mut r, turn, err);
                 break 'turns;
@@ -904,6 +997,23 @@ impl Agent {
                 break;
             }
 
+            // A reply cut off by a limit the user did not choose is retried once
+            // with more room. The same prompt is sent, so its prefix stays cached.
+            if resp.finish_reason == "length"
+                && (resp.tool_calls.is_empty()
+                    || resp.tool_calls.iter().any(|tc| tc.parse_error.is_some()))
+                && turn < self.config.max_turns
+                && let Some(limit) = self.provider.raise_output_limit()
+            {
+                self.events.emit(
+                    "output_limit_raised",
+                    json!({"turn": turn, "max_tokens": limit}),
+                );
+                let notice = format!("the reply hit the output token limit; retrying with {limit}");
+                self.notify(UiEvent::Notice(&notice));
+                continue 'turns;
+            }
+
             let content = (!resp.content.is_empty()).then(|| resp.content.clone());
             if resp.tool_calls.is_empty() {
                 // Thinking models sometimes put their whole final answer in the
@@ -938,7 +1048,47 @@ impl Agent {
                     resp.content.trim().to_string()
                 };
                 let stored = (!answer.is_empty()).then(|| answer.clone()).or(content);
+                if resp.finish_reason == "length"
+                    && length_continuations < MAX_LENGTH_CONTINUATIONS
+                    && turn < self.config.max_turns
+                {
+                    // An unfinished reply is not an answer: keep what was
+                    // written and let the model carry on.
+                    length_continuations += 1;
+                    self.events.emit(
+                        "length_continue",
+                        json!({"turn": turn, "continuation": length_continuations, "only_reasoning": only_reasoning}),
+                    );
+                    self.notify(UiEvent::Notice(
+                        "the reply hit the output token limit; asking the model to continue",
+                    ));
+                    // Always an assistant turn, so roles keep alternating for
+                    // chat templates that require it.
+                    let kept = stored.unwrap_or_else(|| "[cut off]".to_string());
+                    self.messages.push(Message::assistant(Some(kept), vec![]));
+                    self.messages.push(Message::user(length_continuation_note(
+                        resp.usage.completion_tokens,
+                        only_reasoning,
+                    )));
+                    self.persist_transcript();
+                    continue 'turns;
+                }
                 self.messages.push(Message::assistant(stored, vec![]));
+                if resp.finish_reason != "length"
+                    && !answer.is_empty()
+                    && unchecked_answer.is_none()
+                    && turn + 1 < self.config.max_turns
+                    && self.should_ask_for_test()
+                {
+                    self.events.emit("verify_nudge", json!({"turn": turn}));
+                    self.notify(UiEvent::Notice(
+                        "files changed but nothing was tested; asking the model to check its work",
+                    ));
+                    self.messages.push(Message::user(VERIFY_NOTE));
+                    self.persist_transcript();
+                    unchecked_answer = Some((turn, answer));
+                    continue 'turns;
+                }
                 r.final_answer = answer;
                 if resp.finish_reason == "length" {
                     r.status = Status::Truncated;
@@ -967,10 +1117,12 @@ impl Agent {
                     }
                 }
             }
-            self.messages.push(Message::assistant(
+            let mut step = Message::assistant(
                 content,
                 resp.tool_calls.iter().map(ToolCall::to_msg).collect(),
-            ));
+            );
+            step.reasoning = self.reasoning_to_return(&resp);
+            self.messages.push(step);
             // Persist before running tools so a crash mid-tool is detectable on resume.
             self.persist_transcript();
 
@@ -1027,6 +1179,11 @@ impl Agent {
             }
         }
 
+        if r.final_answer.is_empty()
+            && let Some((_, answer)) = unchecked_answer
+        {
+            r.final_answer = answer;
+        }
         r.guard_interventions = self.guard.interventions - guard_start;
         r.wall_ms = t0.elapsed().as_millis() as u64;
         self.note_background_changes();
@@ -1060,6 +1217,21 @@ impl Agent {
             }),
         );
         r
+    }
+
+    fn should_ask_for_test(&mut self) -> bool {
+        self.note_background_changes();
+        let can_run = match self.permissions.exec {
+            Mode::Allow => true,
+            Mode::Ask => {
+                self.permissions.approver.is_some()
+                    || !self.permissions.rules().allow_rules().is_empty()
+            }
+            Mode::Deny => false,
+        };
+        self.config.verify_nudge
+            && can_run
+            && self.verify.report().status == VerificationStatus::Unverified
     }
 
     /// If the task asked for only a value and the final answer looks explained,
@@ -1200,9 +1372,10 @@ impl Agent {
 
         let mut outputs: Vec<Option<ToolOutput>> = vec![None; batch.len()];
         let workers = self.config.max_parallel_tools.min(runnable.len()).max(1);
+        let limits = self.tool_limits();
         let env = ToolEnv {
             ws: &self.ws,
-            limits: &self.config.limits,
+            limits: &limits,
             obs: &self.obs,
             jobs: &self.jobs,
             cancel: Some(&self.cancel),
@@ -1321,9 +1494,10 @@ impl Agent {
         if tc.name == "exec" {
             self.note_background_changes();
         }
+        let limits = self.tool_limits();
         let env = ToolEnv {
             ws: &self.ws,
-            limits: &self.config.limits,
+            limits: &limits,
             obs: &self.obs,
             jobs: &self.jobs,
             cancel: Some(&self.cancel),
@@ -1411,6 +1585,26 @@ impl Agent {
         self.finish_tool(turn, tc, out, fs_changed, halt)
     }
 
+    /// Tool limits, with `read` pages sized to about an eighth of the context
+    /// budget (at roughly 4 bytes per token).
+    fn tool_limits(&self) -> Limits {
+        let mut limits = self.config.limits.clone();
+        let page = (self.config.budget.max_tokens / 2).clamp(MIN_READ_PAGE, MAX_READ_PAGE);
+        limits.max_read_output_bytes = limits.max_read_output_bytes.min(page);
+        limits
+    }
+
+    /// `read` already returns a bounded page that says how to get the next one.
+    /// Cutting a hole in it makes the model fetch the same lines again, so pages
+    /// stay whole until one turn has read about a quarter of the context budget.
+    fn keep_read_whole(&mut self, tool: &str, text: &str) -> bool {
+        if tool != "read" || self.inline_read_bytes + text.len() > self.config.budget.max_tokens {
+            return false;
+        }
+        self.inline_read_bytes += text.len();
+        true
+    }
+
     /// Everything after a tool ran: redaction, verification, UI, spilling, loop
     /// guard and logging. Returns the text that goes back to the model.
     fn finish_tool(
@@ -1429,11 +1623,11 @@ impl Agent {
             output: &out,
         });
 
-        let (mut ctx_text, obs_id) = self.obs.maybe_spill(&out.text);
-        if obs_id.is_some() && !self.registry.is_active("read_obs") {
-            // Make the retrieval tool visible from the next request onward.
-            self.registry.activate(&["read_obs".to_string()]);
-        }
+        let (mut ctx_text, obs_id) = if self.keep_read_whole(&tc.name, &out.text) {
+            (out.text.clone(), None)
+        } else {
+            self.obs.maybe_spill(&out.text)
+        };
         // Once the run is stopping, later results in a parallel batch are still
         // returned (the calls did run) but no longer count toward the loop guard.
         if halt.is_none() {
