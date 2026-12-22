@@ -178,8 +178,12 @@ impl Checkpoints {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
-        fileio::atomic_write(ws, &dir.join(NEXT_ID_FILE), self.next_id.to_string().as_bytes())
-            .map_err(|e| format!("cannot save checkpoint sequence: {e}"))
+        fileio::atomic_write(
+            ws,
+            &dir.join(NEXT_ID_FILE),
+            self.next_id.to_string().as_bytes(),
+        )
+        .map_err(|e| format!("cannot save checkpoint sequence: {e}"))
     }
 
     /// Checkpoints that can be undone, oldest first.
@@ -656,8 +660,13 @@ mod tests {
         reopened.begin("third");
         write(&mut reopened, &ws, "c.txt", "3");
         let third_id = reopened.list().last().unwrap().id;
-        assert!(third_id > second_id, "expected id > {second_id}, got {third_id}");
-        let err = reopened.restore(&ws, false, None, Some(second_id)).unwrap_err();
+        assert!(
+            third_id > second_id,
+            "expected id > {second_id}, got {third_id}"
+        );
+        let err = reopened
+            .restore(&ws, false, None, Some(second_id))
+            .unwrap_err();
         assert!(err.contains("no checkpoint"), "{err}");
     }
 

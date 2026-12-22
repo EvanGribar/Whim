@@ -305,11 +305,7 @@ impl StdioTransport {
     }
 }
 
-fn write_loop(
-    stdin: &mut ChildStdin,
-    rx: std::sync::mpsc::Receiver<WriteJob>,
-    shared: &Shared,
-) {
+fn write_loop(stdin: &mut ChildStdin, rx: std::sync::mpsc::Receiver<WriteJob>, shared: &Shared) {
     while let Ok(job) = rx.recv() {
         shared.writer_busy.store(true, Ordering::SeqCst);
         let res = stdin

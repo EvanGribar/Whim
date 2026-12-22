@@ -55,9 +55,9 @@ impl Connection {
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, McpError> {
         self.next += 1;
-        let pending = self
-            .rpc
-            .start_with_deadline(self.next, method, params, Some(deadline), cancel)?;
+        let pending =
+            self.rpc
+                .start_with_deadline(self.next, method, params, Some(deadline), cancel)?;
         match pending.wait(deadline, cancel) {
             Ok(Reply::Result(v)) => Ok(v),
             Ok(Reply::Error { message, .. }) => Err(McpError::Protocol(message)),
