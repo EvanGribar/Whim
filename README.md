@@ -120,7 +120,7 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 
 ## What is implemented
 
-**Tools** (core set, about 1.7 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, `job`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and can be loaded by the model with `load_tools`. Whim does not change the tool list on its own during a task, because that would discard the server's cached prompt.
+**Tools** (core set, about 2 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, `job`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and can be loaded by the model with `load_tools`. Whim does not change the tool list on its own during a task, because that would discard the server's cached prompt.
 
 **File safety and fidelity**
 - Every path is canonicalized (symlinks, junctions) and must stay inside the workspace; this includes each file `find` discovers. Directory symlinks are never followed during search; file symlinks are only read when their target is inside the workspace.
@@ -146,6 +146,7 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 - Repetition stop: if the newest streamed output (answer text, reasoning, or tool-call arguments) is one block repeated back to back at least 4 times and at least 1,536 bytes in total, Whim closes the stream, keeps one copy of the text, runs none of that response's tool calls, and ends with status `repetition`. The check is exact (KMP over the last 4 KB, every 128 bytes), so near-repeats such as an incrementing counter are not caught, and a file the model writes that legitimately ends in many identical lines would be stopped too. Non-streamed responses are checked after they arrive.
 - Reasoning models get the reasoning behind each tool call back with its result, under the same field name the server used, until the task ends. It is redacted like other text, dropped first when the context is compacted, and no longer sent if the server refuses it. It is stored in the session transcript but never displayed.
 - `edit` matches exactly first. If that fails and `old` differs from exactly one place only by the same indentation on every line, the edit is applied with `new` shifted the same way, and the result says so.
+- One `edit` call can change several places in a file: `more` lists further `old`/`new` pairs, applied in order, and `all: true` replaces every match. If one pair does not fit, none is applied and the error says which one.
 - `read` returns whole lines in pages of up to 200 lines, sized to the context budget (4 to 16 KB), and names the line to continue from. One turn keeps up to about a quarter of the budget in full pages; reads past that are spilled like other outputs.
 - Other large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable.
 
