@@ -5,7 +5,7 @@ use std::fs;
 use serde_json::{Value, json};
 use whim::context::ObservationStore;
 use whim::jobs::JobStore;
-use whim::permissions::{Mode, PermissionPolicy};
+use whim::permissions::{Approval, Mode, PermissionPolicy};
 use whim::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
 use whim::workspace::Workspace;
 
@@ -156,7 +156,139 @@ fn edit_miss_and_ambiguous_are_actionable() {
         json!({"path": "dup.py", "old": "x = 1", "new": "x = 2"}),
     );
     assert_eq!(a.error_class, ErrorClass::EditAmbiguous);
-    assert!(a.text.contains("L1") && a.text.contains("L3"));
+    assert!(a.text.contains("L1") && a.text.contains("L3") && a.text.contains("all: true"));
+}
+
+#[test]
+fn several_edits_to_a_file_are_made_together_or_not_at_all() {
+    let mut fx = Fx::new();
+    let body = "import a\n\ndef f():\n    return a.x\n\ndef g():\n    return a.x\n";
+    fs::write(fx.path("m.py"), body).unwrap();
+    let r = fx.run(
+        "edit",
+        json!({"path": "m.py", "old": "def g():\n    return a.x", "new": "def g():\n    return b.y", "more": [
+            {"old": "import a\n", "new": "import a\nimport b\n"},
+            // Matches only because the first edit changed the other one.
+            {"old": "return a.x", "new": "return a.z"},
+        ]}),
+    );
+    assert!(r.ok && r.mutated, "{}", r.text);
+    assert!(r.text.starts_with("edited m.py (3 edits)\n"), "{}", r.text);
+    // Lines are those of the finished file: the import moved g down.
+    assert!(r.text.contains("@@ m.py L7 @@\n-def g():"), "{}", r.text);
+    let edited = "import a\nimport b\n\ndef f():\n    return a.z\n\ndef g():\n    return b.y\n";
+    assert_eq!(fs::read_to_string(fx.path("m.py")).unwrap(), edited);
+
+    let r = fx.run(
+        "edit",
+        json!({"path": "m.py", "old": "import b\n", "new": "", "more": [{"old": "nope()", "new": ""}]}),
+    );
+    assert_eq!(r.error_class, ErrorClass::EditMiss);
+    assert!(
+        r.text
+            .starts_with("error: edit 2 of 2 failed, so none was made: 'old' not found"),
+        "{}",
+        r.text
+    );
+    for more in [
+        json!("x"),
+        json!(["x"]),
+        json!([{"old": "import a"}]),
+        json!([{"old": "", "new": "x"}]),
+    ] {
+        let args = json!({"path": "m.py", "old": "import b\n", "new": "", "more": more});
+        let r = fx.run("edit", args);
+        assert_eq!(r.error_class, ErrorClass::InvalidArgs, "{}", r.text);
+    }
+    assert_eq!(fs::read_to_string(fx.path("m.py")).unwrap(), edited);
+}
+
+#[test]
+fn edit_can_replace_every_match() {
+    let mut fx = Fx::new();
+    let mut edit = |body: &str, args: serde_json::Value| {
+        fs::write(fx.path("a.txt"), body).unwrap();
+        let mut full = json!({"path": "a.txt", "all": true});
+        full.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let r = fx.run("edit", full);
+        (r.text, fs::read_to_string(fx.path("a.txt")).unwrap())
+    };
+    let (text, after) = edit("n = 1\r\nm = n\r\n", json!({"old": "n", "new": "num"}));
+    assert_eq!(after, "num = 1\r\nm = num\r\n");
+    assert!(text.contains("(and 1 more like this)"), "{text}");
+    // Matches that could overlap, and a single match.
+    assert_eq!(edit("aaaaa", json!({"old": "aa", "new": "b"})).1, "bba");
+    assert_eq!(edit("abc", json!({"old": "b", "new": ""})).1, "ac");
+    let (text, after) = edit("abc", json!({"old": "x", "new": ""}));
+    assert!(text.contains("not found") && after == "abc", "{text}");
+}
+
+#[test]
+fn edit_size_limits_and_report_are_bounded() {
+    let mut fx = Fx::new();
+    // UTF-16 text can be longer as UTF-8 than the file: over the limit now,
+    // but not after the edit.
+    let n = 8 * 1024 * 1024 / 3;
+    let mut data = vec![0xff, 0xfe];
+    for u in "\u{754c}"
+        .repeat(n)
+        .encode_utf16()
+        .chain("END".encode_utf16())
+    {
+        data.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(fx.path("u16.txt"), &data).unwrap();
+    let r = fx.run("edit", json!({"path": "u16.txt", "old": "END", "new": ""}));
+    assert!(r.ok, "{}", r.text);
+
+    // Replacing every match may not multiply a small file without limit.
+    fs::write(fx.path("a.txt"), "a".repeat(500_000)).unwrap();
+    let r = fx.run(
+        "edit",
+        json!({"path": "a.txt", "old": "a", "new": "b".repeat(60_000), "all": true}),
+    );
+    assert_eq!(r.error_class, ErrorClass::TooLarge, "{}", r.text);
+
+    // One long line, many edits.
+    let line: String = (0..200)
+        .map(|i| format!("<{i}>{}", "x".repeat(5_000)))
+        .collect();
+    fs::write(fx.path("min.js"), line).unwrap();
+    let more: Vec<_> = (1..200)
+        .map(|i| json!({"old": format!("<{i}>"), "new": "<>"}))
+        .collect();
+    let r = fx.run(
+        "edit",
+        json!({"path": "min.js", "old": "<0>", "new": "<>", "more": more}),
+    );
+    assert!(r.ok && r.text.len() < 150_000, "{}", r.text.len());
+    assert!(r.text.contains("more edits not shown)"));
+}
+
+#[test]
+fn a_file_that_changes_during_approval_is_not_written() {
+    let mut fx = Fx::new();
+    let path = fx.path("a.txt");
+    for touched in [true, false] {
+        fs::write(&path, "x\n").unwrap();
+        let p = path.clone();
+        fx.perms =
+            PermissionPolicy::new(Mode::Deny, Mode::Ask).with_approver(Box::new(move |_, _, _| {
+                if touched {
+                    fs::write(&p, "x\nx\n").unwrap();
+                }
+                Approval::Once
+            }));
+        let r = fx.run(
+            "edit",
+            json!({"path": "a.txt", "old": "x", "new": "y", "all": true}),
+        );
+        assert_eq!(r.ok, !touched, "{}", r.text);
+        let expected = if touched { "x\nx\n" } else { "y\n" };
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
 }
 
 #[test]
@@ -331,6 +463,71 @@ fn write_does_not_use_predictable_temp_or_follow_planted_link() {
     );
     assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
     assert_eq!(fs::read_to_string(fx.path("target.txt")).unwrap(), "new");
+}
+
+#[test]
+fn edit_miss_keeps_first_best_window_with_unicode_and_short_lines() {
+    let mut fx = Fx::new();
+    let body = "unrelated\n    \u{03b1}\n\n  abcde\nother\n\u{03b1}\n\nabcde\n";
+    fs::write(fx.path("w"), body).unwrap();
+    let out = fx.run(
+        "edit",
+        json!({"path":"w", "old":"\u{03b1}\n\nabcdf", "new":"x"}),
+    );
+    assert_eq!(out.error_class, ErrorClass::EditMiss);
+    assert!(out.text.contains("~91% similar) near L2:"), "{}", out.text);
+    assert_eq!(fs::read_to_string(fx.path("w")).unwrap(), body);
+}
+
+#[test]
+fn find_and_read_keep_lines_across_the_binary_probe() {
+    let mut fx = Fx::new();
+    let size = whim::fileio::BINARY_SNIFF_BYTES;
+    let mut data = b"\xef\xbb\xbffirst\r\n".to_vec();
+    data.resize(size - 1, b'x');
+    data.extend_from_slice("\u{00e9}nd\r\nlast\n".as_bytes());
+    fs::write(fx.path("w"), &data).unwrap();
+    let found = fx.run("find", json!({"pattern":"first|x\u{00e9}nd$|last"}));
+    assert!(found.text.starts_with("w:1:"), "{}", found.text);
+    assert!(found.text.contains("w:2:"), "{}", found.text);
+    assert!(
+        found.text.ends_with("x\u{00e9}nd\nw:3: last"),
+        "{}",
+        found.text
+    );
+    let read = fx.run("read", json!({"path":"w"}));
+    assert!(read.text.contains("1: first\n"), "{}", read.text);
+    assert!(read.text.contains("3: last"), "{}", read.text);
+    data[size - 1] = 0;
+    fs::write(fx.path("w"), data).unwrap();
+    let skipped = fx.run("find", json!({"pattern":"first"}));
+    assert_eq!(skipped.error_class, ErrorClass::EmptySearch);
+    assert!(skipped.text.contains("1 binary file(s) skipped"));
+}
+
+#[test]
+fn find_caps_fallback_hints_but_counts_normal_listings() {
+    let mut fx = Fx::new();
+    fs::create_dir(fx.path("empty")).unwrap();
+    for i in 0..9 {
+        fs::write(fx.path(&format!("{i}.txt")), "hit\n").unwrap();
+    }
+    for args in [
+        json!({"path":"empty","glob":"*.txt"}),
+        json!({"path":"empty","pattern":"hit"}),
+    ] {
+        let out = fx.run("find", args);
+        assert_eq!(out.error_class, ErrorClass::EmptySearch);
+        assert!(out.text.contains("elsewhere (first few)"), "{}", out.text);
+        assert!(out.text.contains("4.txt"));
+        assert!(!out.text.contains("5.txt"));
+    }
+    fx.limits.max_search_hits = 3;
+    let list = fx.run("find", json!({"glob":"*.txt"}));
+    assert_eq!(list.text, "0.txt\n1.txt\n2.txt\n...(6 more files)");
+    let hits = fx.run("find", json!({"pattern":"hit"}));
+    assert!(hits.text.contains("capped at 3 hits"));
+    assert!(!hits.text.contains("3.txt"));
 }
 
 #[test]

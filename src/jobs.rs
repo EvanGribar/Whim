@@ -4,7 +4,7 @@
 //! A background command gets its own process group (Unix) or Job Object
 //! (Windows), like every other command, and never outlives the session: all of
 //! them are killed when the [`JobStore`] is dropped, when Whim exits on Ctrl-C,
-//! and when Whim is ended by SIGTERM or SIGHUP. Only SIGKILL (Unix) or a process
+//! and when Whim is ended by SIGTERM, SIGHUP or SIGQUIT. Only SIGKILL (Unix) or a process
 //! that moves itself to another session can leave something behind.
 
 use std::collections::VecDeque;
@@ -54,13 +54,22 @@ impl Tail {
         self.buf.extend(chunk);
     }
 
-    /// Output after byte `from`, and how much of that is no longer kept.
-    fn since(&self, from: u64) -> (String, u64) {
+    /// Output after byte `from`, how much of that is no longer kept, and where
+    /// to continue: a character that has only partly arrived is left for later.
+    fn since(&self, from: u64) -> (String, u64, u64) {
         let start = self.total - self.buf.len() as u64;
         let skip = from.saturating_sub(start) as usize;
-        let bytes: Vec<u8> = self.buf.iter().skip(skip).copied().collect();
+        let mut bytes: Vec<u8> = self.buf.iter().skip(skip).copied().collect();
+        if !self.closed {
+            let cut = (1..=bytes.len().min(3)).find(|n| {
+                std::str::from_utf8(&bytes[bytes.len() - n..])
+                    .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+            });
+            bytes.truncate(bytes.len() - cut.unwrap_or(0));
+        }
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        (text, start.saturating_sub(from))
+        let end = start + (skip + bytes.len()) as u64;
+        (text, start.saturating_sub(from), end)
     }
 
     fn contains(&mut self, needle: &str) -> bool {
@@ -298,8 +307,8 @@ impl JobStore {
             if matched || cancelled || (!running && drained) || (running && now >= deadline) {
                 return self.with(id, |j| {
                     let t = lock(&j.tail);
-                    let (text, omitted) = t.since(j.read_to);
-                    j.read_to = t.total;
+                    let (text, omitted, end) = t.since(j.read_to);
+                    j.read_to = end;
                     drop(t);
                     JobOutput {
                         info: j.info(),
@@ -414,12 +423,12 @@ mod live {
         }
     }
 
-    /// Handle SIGTERM and SIGHUP from now on, unless something else already does
+    /// Handle SIGTERM, SIGHUP and SIGQUIT (Ctrl-\) from now on, unless something else already does
     /// (or `nohup` made Whim ignore them).
     pub(super) fn install() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            for sig in [libc::SIGTERM, libc::SIGHUP] {
+            for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
                 // SAFETY: plain sigaction calls with zeroed, valid structs.
                 unsafe {
                     let mut old: libc::sigaction = std::mem::zeroed();
@@ -448,11 +457,20 @@ mod tests {
         let mut t = Tail::default();
         t.feed(b"hello ");
         t.feed(b"world");
-        assert_eq!(t.since(0), ("hello world".into(), 0));
-        assert_eq!(t.since(6), ("world".into(), 0));
-        assert_eq!(t.since(11), (String::new(), 0));
+        assert_eq!(t.since(0), ("hello world".into(), 0, 11));
+        assert_eq!(t.since(6), ("world".into(), 0, 11));
+        assert_eq!(t.since(11), (String::new(), 0, 11));
+        t.feed(&[b'!', 0xe2, 0x9c]);
+        assert_eq!(t.since(11), ("!".into(), 0, 12));
+        t.feed(&[0x93]);
+        assert_eq!(t.since(12), ("✓".into(), 0, 15));
+        t.feed(&[0xe2]);
+        t.closed = true;
+        assert_eq!(t.since(15), ("\u{fffd}".into(), 0, 16));
+        let mut t = Tail::default();
+        t.feed(b"hello world");
         t.feed(&vec![b'x'; BUFFER_BYTES]);
-        let (text, omitted) = t.since(6);
+        let (text, omitted, _) = t.since(6);
         assert_eq!((text.len(), omitted), (BUFFER_BYTES, 5));
         t.feed(&vec![b'y'; 3 * BUFFER_BYTES]);
         assert!(t.buf.len() == BUFFER_BYTES && !t.contains("x"));

@@ -256,7 +256,7 @@ impl<R: BufRead> Iterator for BoundedLines<R> {
             buf.pop();
         }
         Some(Ok(Line {
-            text: String::from_utf8_lossy(&buf).into_owned(),
+            text: crate::text::into_string_lossy(buf),
             truncated,
         }))
     }

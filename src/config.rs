@@ -99,6 +99,8 @@ pub struct FileConfig {
     pub answer_format_retry: Option<bool>,
     /// Ask once for a test run when a task ends with untested changes (default: true).
     pub verify_nudge: Option<bool>,
+    /// Parse a file after each change to it and report new syntax errors (default: true).
+    pub syntax_check: Option<bool>,
 }
 
 /// Resolved settings. `Debug` is safe to print: `api_key` is a redacted [`Secret`].
@@ -142,6 +144,8 @@ pub struct Settings {
     pub answer_format_retry: bool,
     /// Default: on.
     pub verify_nudge: bool,
+    /// Default: on.
+    pub syntax_check: bool,
     pub config_path: Option<PathBuf>,
 }
 
@@ -176,6 +180,7 @@ impl Default for Settings {
             instructions: true,
             answer_format_retry: true,
             verify_nudge: true,
+            syntax_check: true,
             config_path: None,
         }
     }
@@ -234,6 +239,7 @@ pub struct Overrides {
     pub no_instructions: bool,
     pub answer_format_retry: Option<bool>,
     pub verify_nudge: Option<bool>,
+    pub syntax_check: Option<bool>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -403,6 +409,7 @@ pub fn resolve(
         .or(f.reasoning_answer)
         .unwrap_or_else(|| is_loopback_url(&s.base_url));
     s.instructions = !o.no_instructions && f.instructions.unwrap_or(true);
+    s.syntax_check = o.syntax_check.or(f.syntax_check).unwrap_or(s.syntax_check);
     s.verify_nudge = o.verify_nudge.or(f.verify_nudge).unwrap_or(s.verify_nudge);
     s.answer_format_retry = o
         .answer_format_retry

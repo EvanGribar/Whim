@@ -23,6 +23,7 @@ use crate::events::{EventLog, new_session_id};
 use crate::fileio;
 use crate::jobs::JobStore;
 use crate::loop_guard::{self, Action, LoopGuard};
+use crate::mcp::{self, DeferredServer, config::McpServerConfig};
 use crate::message::{Message, Reasoning, Role, ToolCall};
 use crate::permissions::{Mode, PermissionPolicy};
 use crate::provider::{
@@ -30,10 +31,11 @@ use crate::provider::{
 };
 use crate::redact::Redactor;
 use crate::repetition::{self, find_loop};
+use crate::syntax::SyntaxCheck;
 use crate::text;
 use crate::tools::{
-    ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
-    is_background,
+    ErrorClass, ExternalSpec, LOAD_TOOLS, Limits, ToolEnv, ToolOutput, ToolRegistry,
+    default_registry, is_background,
 };
 use crate::verify::{self, Verification, VerificationStatus, VerificationTracker};
 use crate::workspace::Workspace;
@@ -133,6 +135,9 @@ pub struct AgentConfig {
     /// When the model finishes with changes that no test has covered, ask it once
     /// to run one. Skipped when shell commands are not permitted.
     pub verify_nudge: bool,
+    /// Parse a file after `edit` or `write` changed it and tell the model when
+    /// the change broke it (see [`crate::syntax`]).
+    pub syntax_check: bool,
     /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
     /// response that run at the same time. 1 runs every call in order, one at a time.
     pub max_parallel_tools: usize,
@@ -151,6 +156,7 @@ impl Default for AgentConfig {
             reasoning_answer: false,
             answer_format_retry: true,
             verify_nudge: true,
+            syntax_check: true,
             max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
         }
     }
@@ -264,11 +270,26 @@ pub fn valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The workspace while a background command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Snapshot {
+    /// Its fingerprint.
+    Known(u64),
+    TooLarge,
+}
+
+impl Snapshot {
+    fn take(ws: &Workspace) -> Self {
+        verify::workspace_fingerprint(ws).map_or(Self::TooLarge, Self::Known)
+    }
+}
+
 pub struct Agent {
     ws: Workspace,
     provider: Box<dyn Provider>,
     pub config: AgentConfig,
     registry: ToolRegistry,
+    planning: bool,
     pub permissions: PermissionPolicy,
     obs: ObservationStore,
     guard: LoopGuard,
@@ -285,9 +306,10 @@ pub struct Agent {
     checkpoints: Checkpoints,
     pending_note: Option<String>,
     jobs: JobStore,
-    /// Workspace fingerprint after the last tool call, kept while a background
+    /// The workspace after the last tool call, kept while a background
     /// command may change files at any time.
-    background_fp: Option<u64>,
+    background: Option<Snapshot>,
+    syntax: SyntaxCheck,
     calibration: Calibration,
     /// Bytes of `read` output kept whole in the current turn.
     inline_read_bytes: usize,
@@ -305,8 +327,13 @@ pub struct ContextUsage {
     pub scale: f64,
 }
 
-fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
+pub(crate) fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
     let dir = ws.root().join(".whim");
+    fs::create_dir_all(&dir)?;
+    let real = fs::canonicalize(&dir)?;
+    if !ws.contains(&real) {
+        return Err(io::Error::other(".whim escapes the workspace"));
+    }
     fs::create_dir_all(dir.join("sessions"))?;
     #[cfg(unix)]
     {
@@ -316,11 +343,10 @@ fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
     // Keep session data (prompts, tool output) out of version control.
     let gi = dir.join(".gitignore");
     if !gi.exists() {
-        let _ = fs::write(gi, "*\n");
-    }
-    let real = fs::canonicalize(&dir)?;
-    if !ws.contains(&real) {
-        return Err(io::Error::other(".whim escapes the workspace"));
+        use std::io::Write;
+        if let Ok(mut file) = fs::File::create_new(gi) {
+            let _ = file.write_all(b"*\n");
+        }
     }
     Ok(dir)
 }
@@ -402,6 +428,7 @@ impl Agent {
             ws,
             provider,
             registry: default_registry(),
+            planning: false,
             permissions,
             obs,
             guard: LoopGuard::default(),
@@ -419,7 +446,8 @@ impl Agent {
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
             jobs: JobStore::default(),
-            background_fp: None,
+            background: None,
+            syntax: SyntaxCheck::default(),
             config,
         };
         if resume.is_some() {
@@ -457,18 +485,64 @@ impl Agent {
     /// Record file changes a background command made since the last look, so a
     /// test run from before them does not count as verification.
     fn note_background_changes(&mut self) {
-        let Some(before) = self.background_fp else {
+        let Some(before) = self.background else {
             return;
         };
-        let now = verify::workspace_fingerprint(&self.ws);
-        if now != Some(before) {
-            self.verify.background_change();
+        // Asked first: a command may change a file and end while we look.
+        let running = self.jobs.running() > 0;
+        let now = match before {
+            Snapshot::Known(_) => Snapshot::take(&self.ws),
+            Snapshot::TooLarge => Snapshot::TooLarge,
+        };
+        match now {
+            Snapshot::TooLarge => self.verify.background_unknown(),
+            Snapshot::Known(_) if now != before => self.verify.background_change(),
+            Snapshot::Known(_) => {}
         }
-        self.background_fp = now.filter(|_| self.jobs.running() > 0);
+        self.background = running.then_some(now);
     }
 
     pub fn active_tools(&self) -> Vec<&str> {
         self.registry.names(true)
+    }
+
+    /// A transcript alone must never trigger a deferred connection.
+    pub fn defer_mcp(&mut self, cfg: McpServerConfig) {
+        self.registry.deferred.push(DeferredServer::new(cfg));
+    }
+
+    fn discover_mcp(&mut self, requested: Vec<McpServerConfig>) -> Vec<String> {
+        let mut failed = Vec::new();
+        for report in mcp::start_cancellable(requested, self.ws.root(), Some(&self.cancel)) {
+            let ms = report.elapsed.as_millis() as u64;
+            match report.result {
+                Ok(c) => {
+                    self.registry.deferred.retain(|s| s.cfg.name != report.name);
+                    // Only activate this request's selection, even after resume.
+                    let rejected = self.registry.add_external(c.specs());
+                    self.events.emit(
+                        "mcp_server",
+                        json!({
+                            "server": report.name, "ok": true, "deferred": true, "ms": ms,
+                            "protocol": c.protocol, "tools": c.tools.len() - rejected.len(),
+                            "skipped": c.skipped.len() + rejected.len()
+                        }),
+                    );
+                }
+                Err(e) => {
+                    self.events.emit(
+                        "mcp_server",
+                        json!({
+                            "server": report.name, "ok": false, "deferred": true, "ms": ms,
+                            "error": self.redactor.text(&e)
+                        }),
+                    );
+                    // Server diagnostics can contain local paths or credentials.
+                    failed.push(report.name);
+                }
+            }
+        }
+        failed
     }
 
     /// Register external (e.g. MCP) tools. Tools a resumed session had active
@@ -497,10 +571,19 @@ impl Agent {
     /// Revert the file changes Whim's `edit`/`write` tools made in the most
     /// recent task that changed files. The model is told with the next task.
     pub fn undo(&mut self, force: bool) -> Result<UndoReport, String> {
-        let r = self.checkpoints.undo(&self.ws, force)?;
+        self.restore(force, None, None)
+    }
+
+    pub fn restore(
+        &mut self,
+        force: bool,
+        file: Option<&str>,
+        through: Option<u32>,
+    ) -> Result<UndoReport, String> {
+        let r = self.checkpoints.restore(&self.ws, force, file, through)?;
         self.events.emit(
             "undo",
-            json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force}),
+            json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force, "warnings": r.warnings}),
         );
         let note = r.model_note();
         self.pending_note = Some(match self.pending_note.take() {
@@ -748,6 +831,19 @@ impl Agent {
         }
     }
 
+    /// Use a separate allowlisted registry, so even guessed tool names fail.
+    pub fn plan(&mut self, task: &str) -> AgentResult {
+        let saved = std::mem::replace(&mut self.registry, ToolRegistry::planning());
+        let previous_guard = std::mem::take(&mut self.guard);
+        self.planning = true;
+        let result = self.run(&format!("Plan only. Inspect with read and find. Propose steps, affected files, risks and verification. Do not implement changes.\n\n{task}"));
+        self.registry = saved;
+        self.guard = previous_guard;
+        self.planning = false;
+        self.persist_transcript();
+        result
+    }
+
     /// Run one user task to completion (or a stop condition). Can be called
     /// repeatedly; the conversation continues across calls.
     pub fn run(&mut self, task: &str) -> AgentResult {
@@ -755,9 +851,7 @@ impl Agent {
         self.cancel.store(false, Ordering::SeqCst);
         self.verify.reset();
         self.checkpoints.begin(task);
-        self.background_fp = (self.jobs.running() > 0)
-            .then(|| verify::workspace_fingerprint(&self.ws))
-            .flatten();
+        self.background = (self.jobs.running() > 0).then(|| Snapshot::take(&self.ws));
         // Reasoning only helps within the task it belongs to.
         self.drop_reasoning();
         let content = match self.pending_note.take() {
@@ -1229,8 +1323,13 @@ impl Agent {
             }
             Mode::Deny => false,
         };
+        // Another test run can't settle what a background command does in a
+        // workspace that is too large to compare.
+        let pointless =
+            self.background == Some(Snapshot::TooLarge) && self.verify.report().test_runs > 0;
         self.config.verify_nudge
             && can_run
+            && !pointless
             && self.verify.report().status == VerificationStatus::Unverified
     }
 
@@ -1490,23 +1589,41 @@ impl Agent {
             name: &tc.name,
             args: &tc.arguments,
         });
+        // In plan mode reject guesses before checkpoint, syntax or job handling.
+        if self.planning && !self.registry.is_active(&tc.name) && tc.name != "read_obs" {
+            return self.finish_tool(
+                turn,
+                tc,
+                ToolOutput::err(
+                    ErrorClass::PermissionDenied,
+                    "unavailable in read-only plan mode",
+                ),
+                None,
+                halt,
+            );
+        }
         let starts_job = tc.name == "exec" && is_background(&tc.arguments);
         if tc.name == "exec" {
             self.note_background_changes();
         }
-        let limits = self.tool_limits();
-        let env = ToolEnv {
-            ws: &self.ws,
-            limits: &limits,
-            obs: &self.obs,
-            jobs: &self.jobs,
-            cancel: Some(&self.cancel),
-        };
         // Fingerprint the workspace around commands that might change files, so
         // verification can tell a real change from a read-only script run.
         // External tools that run on this machine (MCP stdio or loopback servers)
         // can change files too.
-        let local_external = self.registry.external_may_change(&tc.name) == Some(true);
+        let requested = if !self.registry.deferred.is_empty()
+            && (tc.name == LOAD_TOOLS || tc.name.starts_with("mcp__"))
+        {
+            self.registry
+                .deferred
+                .iter()
+                .filter(|s| s.requested(&tc.name, &tc.arguments))
+                .map(|s| s.cfg.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let local_external = self.registry.external_may_change(&tc.name) == Some(true)
+            || requested.iter().any(McpServerConfig::is_local);
         let fp_before = match (
             tc.name.as_str(),
             tc.arguments.get("cmd").and_then(Value::as_str),
@@ -1533,15 +1650,46 @@ impl Agent {
         let old_text = shown
             .as_ref()
             .and_then(|real| fileio::display_text(&self.ws, real, MAX_DIFF_BYTES));
+        let unchanged = write_target
+            .as_ref()
+            .filter(|_| self.config.syntax_check)
+            .and_then(|real| self.syntax.before(&self.ws, real));
         let checkpoint_err = write_target
             .as_ref()
             .and_then(|real| self.checkpoints.before_write(&self.ws, real).err());
-        let out = match checkpoint_err {
+        let discovering = !requested.is_empty();
+        let failed = if discovering {
+            self.discover_mcp(requested)
+        } else {
+            Vec::new()
+        };
+        let limits = self.tool_limits();
+        let env = ToolEnv {
+            ws: &self.ws,
+            limits: &limits,
+            obs: &self.obs,
+            jobs: &self.jobs,
+            cancel: Some(&self.cancel),
+        };
+        let mut out = match checkpoint_err {
             Some(e) => ToolOutput::err(ErrorClass::Io, format!("error: {e}; file not changed")),
+            None if discovering && self.cancel.load(Ordering::SeqCst) => {
+                ToolOutput::err(ErrorClass::Interrupted, "interrupted during MCP discovery")
+            }
             None => self
                 .registry
                 .execute(&env, &mut self.permissions, &tc.name, &tc.arguments),
         };
+        if !failed.is_empty() && out.error_class != ErrorClass::Interrupted {
+            out = ToolOutput::err(
+                ErrorClass::ServerError,
+                format!(
+                    "{}; failed to connect to MCP server(s): {}",
+                    out.text,
+                    failed.join(", ")
+                ),
+            );
+        }
         if let Some(real) = &write_target {
             if out.mutated {
                 self.checkpoints.after_write(&self.ws, real);
@@ -1560,12 +1708,28 @@ impl Agent {
                 diff: changed.as_ref(),
             });
         }
+        if let (Some(real), Some(before), true) = (&write_target, &unchanged, out.mutated)
+            && let Some(note) = self
+                .syntax
+                .after(&self.ws, real, before, Some(&self.cancel))
+        {
+            let note = self.redactor.text(&note);
+            self.events.emit(
+                "syntax_check",
+                json!({"turn": turn, "path": self.ws.rel(real), "note": note}),
+            );
+            self.notify(UiEvent::Notice(note.trim_start_matches("[whim] ")));
+            out.text.push('\n');
+            out.text.push_str(&note);
+        }
         if tc.name == "exec" && out.mutated {
             self.checkpoints.note_command(&self.ws);
         }
         let mut fs_changed =
             fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
-        if local_external && fs_changed.is_none() && out.error_class != ErrorClass::PermissionDenied
+        if local_external
+            && fs_changed.is_none()
+            && (discovering || out.error_class != ErrorClass::PermissionDenied)
         {
             // The tree was too large to fingerprint: assume the call may have changed it.
             fs_changed = Some(true);
@@ -1573,16 +1737,32 @@ impl Agent {
         if starts_job && out.mutated {
             match fp_before {
                 // Compared with the state before it started from here on.
-                Some(fp) => self.background_fp = Some(fp),
+                Some(fp) => self.background = Some(Snapshot::Known(fp)),
                 // Too large to compare: assume it changes files.
-                None => self.verify.background_change(),
+                None => {
+                    self.verify.background_change();
+                    self.background = Some(Snapshot::TooLarge);
+                }
             }
             self.note_background_changes();
-        } else if self.background_fp.is_some() && (out.mutated || local_external) {
-            // This call's own changes are recorded with the call.
-            self.background_fp = verify::workspace_fingerprint(&self.ws);
         }
-        self.finish_tool(turn, tc, out, fs_changed, halt)
+        let mut moved = false;
+        if let Some(before @ Snapshot::Known(_)) = self.background
+            && !starts_job
+            && (out.mutated || local_external)
+        {
+            let now = Snapshot::take(&self.ws);
+            moved = now != before;
+            self.background = Some(now);
+        }
+        let changes = self.verify.changes();
+        let text = self.finish_tool(turn, tc, out, fs_changed, halt);
+        // Files changed during a call that doesn't account for it, such as a
+        // test run: the tests may not have seen the final files.
+        if moved && self.verify.changes() == changes {
+            self.verify.background_change();
+        }
+        text
     }
 
     /// Tool limits, with `read` pages sized to about an eighth of the context
@@ -1654,6 +1834,64 @@ impl Agent {
         );
         ctx_text
     }
+}
+
+/// Branch the conversation without inheriting the ability to undo the
+/// parent's edits. Copy observation files before publishing the transcript.
+pub fn fork_session(ws: &Workspace, source: &str) -> io::Result<String> {
+    if !valid_session_id(source) {
+        return Err(io::Error::other("invalid session id"));
+    }
+    let sessions = prepare_whim_dir(ws)?.join("sessions");
+    let parent = sessions.join(source);
+    for dir in [&sessions, &parent] {
+        if fs::canonicalize(dir)? != *dir {
+            return Err(io::Error::other("unexpected session symlink"));
+        }
+    }
+    let (file, _) = ws
+        .open_file(&parent.join("transcript.json"))
+        .map_err(io::Error::other)?;
+    let mut t: Transcript = serde_json::from_reader(io::BufReader::new(file))?;
+    if t.session_id != source {
+        return Err(io::Error::other("session id mismatch"));
+    }
+    let id = new_session_id();
+    let dest = sessions.join(&id);
+    fs::create_dir(&dest)?;
+    let obs = parent.join("obs");
+    if obs.try_exists()? {
+        if fs::canonicalize(&obs)? != obs {
+            return Err(io::Error::other("unexpected observation symlink"));
+        }
+        fs::create_dir(dest.join("obs"))?;
+        for entry in fs::read_dir(obs)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".txt"))
+                .is_some_and(crate::context::valid_obs_id)
+                && entry.file_type()?.is_file()
+            {
+                fs::copy(entry.path(), dest.join("obs").join(name))?;
+            }
+        }
+    }
+    t.session_id = id.clone();
+    t.pending_note = Some(format!(
+        "{}\n[whim] Forked from {source}. The workspace is shared. Re-read files before editing.",
+        t.pending_note.unwrap_or_default()
+    ));
+    let mut log = EventLog::new(
+        id.clone(),
+        Some(dest.join("events.jsonl")),
+        Redactor::default(),
+    )?;
+    log.emit("fork", json!({"parent":source}));
+    fileio::atomic_write(ws, &dest.join("transcript.json"), &serde_json::to_vec(&t)?)
+        .map_err(io::Error::other)?;
+    Ok(id)
 }
 
 /// Insert "unknown result" tool messages for any tool call without a result,

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::context::{ObservationStore, valid_obs_id};
 use crate::fileio::{self, BoundedLines, Encoding, Newline, TextBody};
 use crate::jobs::{JobInfo, JobOutput, JobState, JobStore};
+use crate::mcp::DeferredServer;
 use crate::permissions::{Capability, PermissionPolicy};
 use crate::process;
 use crate::text;
@@ -239,6 +240,7 @@ impl Entry {
 pub struct ToolRegistry {
     entries: Vec<Entry>,
     active: Vec<bool>,
+    pub(crate) deferred: Vec<DeferredServer>,
 }
 
 pub const LOAD_TOOLS: &str = "load_tools";
@@ -250,6 +252,19 @@ pub const LOAD_TOOLS: &str = "load_tools";
 pub const PARALLEL_SAFE: &[&str] = &["read", "find", "read_obs"];
 
 impl ToolRegistry {
+    pub(crate) fn planning() -> Self {
+        let mut registry = default_registry();
+        registry
+            .entries
+            .retain(|e| PARALLEL_SAFE.contains(&e.name.as_ref()) || e.name == LOAD_TOOLS);
+        registry.active = registry
+            .entries
+            .iter()
+            .map(|e| e.name != "read_obs")
+            .collect();
+        registry
+    }
+
     pub fn new(specs: Vec<ToolSpec>) -> Self {
         let active = specs.iter().map(|s| s.core).collect();
         let entries = specs
@@ -262,7 +277,11 @@ impl ToolRegistry {
                 kind: Kind::Builtin(s.handler),
             })
             .collect();
-        Self { entries, active }
+        Self {
+            entries,
+            active,
+            deferred: Vec::new(),
+        }
     }
 
     /// Register external tools. A name that is already taken is skipped and
@@ -291,12 +310,23 @@ impl ToolRegistry {
     }
 
     pub fn names(&self, active: bool) -> Vec<&str> {
-        self.entries
+        let mut names: Vec<_> = self
+            .entries
             .iter()
             .zip(&self.active)
             .filter(|(_, a)| **a == active)
             .map(|(e, _)| e.name.as_ref())
-            .collect()
+            .collect();
+        if !active {
+            names.extend(self.deferred_names());
+        }
+        names
+    }
+
+    fn deferred_names(&self) -> impl Iterator<Item = &str> {
+        self.deferred
+            .iter()
+            .flat_map(|s| s.names.iter().map(String::as_str))
     }
 
     pub fn is_active(&self, name: &str) -> bool {
@@ -381,13 +411,31 @@ impl ToolRegistry {
         if name == LOAD_TOOLS {
             return self.load_tools(obj);
         }
-        if let Some(cap) = self.entries[idx].capability
-            && let Err(reason) = perms.check(cap, name, args)
-        {
-            return ToolOutput::err(
-                ErrorClass::PermissionDenied,
-                format!("error: permission denied: {reason}"),
-            );
+        if let Some(cap) = self.entries[idx].capability {
+            // The user approves the change they are shown. If the file changes
+            // while they decide, that is no longer the change that would be made.
+            let target = obj.get("path").and_then(Value::as_str);
+            let target = target.filter(|_| cap == Capability::Write);
+            let state = || {
+                let meta = fs::metadata(env.ws.resolve(target?).ok()?).ok()?;
+                Some((meta.len(), meta.modified().ok()))
+            };
+            let before = state();
+            if let Err(reason) = perms.check(cap, name, args) {
+                return ToolOutput::err(
+                    ErrorClass::PermissionDenied,
+                    format!("error: permission denied: {reason}"),
+                );
+            }
+            if state() != before {
+                return ToolOutput::err(
+                    ErrorClass::Io,
+                    format!(
+                        "error: {} changed while the user was asked to approve this, so nothing was written. Read it again before retrying.",
+                        target.unwrap_or("the file")
+                    ),
+                );
+            }
         }
         // A known-but-inactive tool called directly is activated for later turns.
         self.active[idx] = true;
@@ -462,6 +510,10 @@ impl ToolRegistry {
                     .zip(&self.active)
                     .filter(|(_, a)| !**a)
                     .map(|(e, _)| format!("{} ({})", e.name, e.description))
+                    .chain(
+                        self.deferred_names()
+                            .map(|name| format!("{name} (on demand)")),
+                    )
                     .collect();
                 ToolOutput::ok(format!(
                     "optional tools: {}",
@@ -674,10 +726,10 @@ fn open_existing(
     }
 }
 
+/// Consume the sniffing prefix once. Callers reading the body chain it back on.
 fn read_head(file: &mut fs::File, n: usize) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(n);
     file.by_ref().take(n as u64).read_to_end(&mut head)?;
-    file.seek(SeekFrom::Start(0))?;
     Ok(head)
 }
 
@@ -767,7 +819,8 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     // UTF-16 files are transcoded in memory (bounded by max_edit_bytes).
     let lines: Box<dyn Iterator<Item = std::io::Result<fileio::Line>>> =
         if Encoding::sniff(&head).is_utf16() {
-            let data = match fileio::read_limited(&mut file, env.limits.max_edit_bytes) {
+            let mut input = head.as_slice().chain(file);
+            let data = match fileio::read_limited(&mut input, env.limits.max_edit_bytes) {
                 Ok(d) => d,
                 Err(e) => return ToolOutput::err(ErrorClass::TooLarge, format!("error: {e}")),
             };
@@ -781,11 +834,12 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
                     .into_iter(),
             )
         } else {
-            if head.starts_with(Encoding::Utf8Bom.bom()) {
-                let _ = file.seek(SeekFrom::Start(3));
+            let mut prefix = Cursor::new(head);
+            if prefix.get_ref().starts_with(Encoding::Utf8Bom.bom()) {
+                prefix.set_position(3);
             }
             Box::new(BoundedLines::new(
-                BufReader::new(file),
+                prefix.chain(BufReader::new(file)),
                 env.limits.max_line_chars,
             ))
         };
@@ -857,6 +911,7 @@ fn best_edit_match(content: &str, old: &str) -> Option<(usize, String, f64)> {
         return None;
     }
     let window = old_lines.len();
+    let old_lengths: Vec<_> = old_lines.iter().map(|s| s.chars().count()).collect();
     let max_start = lines.len().saturating_sub(window);
     let step = if max_start <= 2000 {
         1
@@ -864,18 +919,40 @@ fn best_edit_match(content: &str, old: &str) -> Option<(usize, String, f64)> {
         max_start / 2000
     };
     let mut best = (0.0f64, 0usize);
-    let mut i = 0;
-    while i <= max_start {
-        let score: f64 = old_lines
+    for i in (0..=max_start).step_by(step) {
+        let candidate = &lines[i..(i + window).min(lines.len())];
+        // At most the shorter line's bigrams can match. Sum in the same
+        // order as the real score, including zero for missing lines.
+        let upper = old_lengths
             .iter()
-            .zip(&lines[i..(i + window).min(lines.len())])
+            .zip(candidate)
+            .map(|(&a, b)| {
+                let b = b.trim().chars().count();
+                if a == b {
+                    1.0
+                } else if a < 2 || b < 2 {
+                    0.0
+                } else {
+                    2.0 * (a.min(b) - 1) as f64 / (a + b - 2) as f64
+                }
+            })
+            .sum::<f64>()
+            / window as f64;
+        if upper < 0.35 || upper <= best.0 {
+            continue;
+        }
+        let score = old_lines
+            .iter()
+            .zip(candidate)
             .map(|(a, b)| text::bigram_similarity(a, b.trim()))
             .sum::<f64>()
             / window as f64;
         if score > best.0 {
             best = (score, i);
+            if score == 1.0 {
+                break;
+            }
         }
-        i += step;
     }
     if best.0 < 0.35 {
         return None;
@@ -1040,30 +1117,183 @@ fn locate_edit(body: &[u8], old: &str, new: &str) -> Located {
     }
 }
 
-/// `current` after an edit, exactly as `edit` would write it, or `None` when
-/// `edit` would refuse.
-pub(crate) fn preview_edit(current: &str, old: &str, new: &str) -> Option<String> {
-    if old.is_empty() {
-        return None;
+/// One replacement asked of `edit`.
+struct Change<'a> {
+    old: &'a str,
+    new: &'a str,
+    /// Replace every match instead of requiring exactly one.
+    all: bool,
+}
+
+/// The replacements in the arguments of one `edit` call, in order.
+fn requested_changes(args: &Map<String, Value>) -> Result<Vec<Change<'_>>, ToolOutput> {
+    let bad = |m: String| ToolOutput::err(ErrorClass::InvalidArgs, format!("error: {m}"));
+    let mut objects = vec![args];
+    match args.get("more") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                objects.push(item.as_object().ok_or_else(|| {
+                    bad("each entry of 'more' must be an object with 'old' and 'new'".into())
+                })?);
+            }
+        }
+        Some(_) => {
+            return Err(bad(
+                "'more' must be a list of objects with 'old' and 'new'".into()
+            ));
+        }
     }
-    let l = locate_edit(current.as_bytes(), old, new);
-    let [pos] = l.hits[..] else { return None };
-    let mut out = current.as_bytes()[..pos].to_vec();
-    out.extend_from_slice(l.new.as_bytes());
-    out.extend_from_slice(&current.as_bytes()[pos + l.old_len..]);
-    Some(String::from_utf8_lossy(&out).into_owned())
+    let count = objects.len();
+    let mut changes = Vec::with_capacity(count);
+    for (i, o) in objects.into_iter().enumerate() {
+        let change = req_str(o, "old").and_then(|old| {
+            let (new, all) = (req_str(o, "new")?, opt_bool(o, "all")?);
+            if old.is_empty() {
+                return Err(bad("'old' must not be empty. To insert text, set 'old' to an existing line next to the spot and repeat that line in 'new'.".into()));
+            }
+            Ok(Change { old, new, all })
+        });
+        changes.push(change.map_err(|e| in_edit(e, i, count))?);
+    }
+    Ok(changes)
+}
+
+/// Say which of several edits an error is about, and that none was made.
+fn in_edit(mut e: ToolOutput, index: usize, count: usize) -> ToolOutput {
+    if count > 1 {
+        let text = e.text.trim_start_matches("error: ");
+        e.text = format!(
+            "error: edit {} of {count} failed, so none was made: {text}",
+            index + 1
+        );
+    }
+    e
+}
+
+/// A change that was applied, for the report to the model.
+struct Applied {
+    /// Where the (first) replacement starts in the text as it is now.
+    pos: usize,
+    count: usize,
+    old_lines: String,
+    new_lines: String,
+    adjusted: bool,
+}
+
+/// Apply `changes` one after the other, each to the result of the previous one.
+/// The first that doesn't fit ends it, with its index and an error.
+fn apply_changes(
+    rel: &str,
+    body: &[u8],
+    changes: &[Change<'_>],
+    max_bytes: u64,
+) -> Result<(Vec<u8>, Vec<Applied>), (usize, ToolOutput)> {
+    let mut body = body.to_vec();
+    let mut applied: Vec<Applied> = Vec::with_capacity(changes.len());
+    for (i, c) in changes.iter().enumerate() {
+        let l = locate_edit(&body, c.old, c.new);
+        if l.hits.is_empty() || (l.hits.len() > 1 && !c.all) {
+            return Err((i, edit_refused(rel, &body, c, &l.hits)));
+        }
+        let count = l.hits.len() as u64;
+        let size = body.len() as u64 - count * l.old_len as u64 + count * l.new.len() as u64;
+        if size > max_bytes {
+            return Err((
+                i,
+                ToolOutput::err(
+                    ErrorClass::TooLarge,
+                    format!("error: edited {rel} would exceed the size limit"),
+                ),
+            ));
+        }
+        let mut updated = Vec::with_capacity(size as usize);
+        let mut from = 0;
+        for &pos in &l.hits {
+            updated.extend_from_slice(&body[from..pos]);
+            updated.extend_from_slice(l.new.as_bytes());
+            from = pos + l.old_len;
+        }
+        updated.extend_from_slice(&body[from..]);
+
+        // Earlier changes further down have moved.
+        for a in &mut applied {
+            let before = l.hits.iter().filter(|&&p| p < a.pos).count();
+            a.pos = (a.pos + before * l.new.len()).saturating_sub(before * l.old_len);
+        }
+        let pos = l.hits[0];
+        applied.push(Applied {
+            pos,
+            count: l.hits.len(),
+            old_lines: whole_lines(&body, pos, pos + l.old_len),
+            new_lines: whole_lines(&updated, pos, pos + l.new.len()),
+            adjusted: l.adjusted,
+        });
+        body = updated;
+    }
+    Ok((body, applied))
+}
+
+/// Text kept from each side of a change for the report to the model.
+const MAX_REPORTED_LINES: usize = 16 * 1024;
+/// Size of a report after which further changes are only counted.
+const MAX_EDIT_REPORT: usize = 64 * 1024;
+
+/// The lines that `from..to` touches, cut when they are very long.
+fn whole_lines(buf: &[u8], from: usize, to: usize) -> String {
+    let start = buf[..from]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let end = buf[to..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(buf.len(), |i| to + i);
+    // Minified files have lines of megabytes, and this is only for the report.
+    let text = String::from_utf8_lossy(&buf[start..end.min(start + 2 * MAX_REPORTED_LINES)]);
+    text::clip(&text.replace('\r', ""), MAX_REPORTED_LINES)
+}
+
+/// Why `old` can't be replaced, and what to do about it.
+fn edit_refused(rel: &str, body: &[u8], c: &Change<'_>, hits: &[usize]) -> ToolOutput {
+    if hits.is_empty() {
+        let mut msg = format!("error: 'old' not found in {rel}.");
+        match best_edit_match(&String::from_utf8_lossy(body), c.old) {
+            Some((line, snippet, ratio)) => msg.push_str(&format!(
+                " Closest region (~{}% similar) near L{line}:\n{snippet}\nCopy the exact text (including indentation) and retry.",
+                (ratio * 100.0) as u32
+            )),
+            None => msg.push_str(" Read the file to verify the exact lines before retrying."),
+        }
+        return ToolOutput::err(ErrorClass::EditMiss, msg);
+    }
+    let lines: Vec<String> = hits
+        .iter()
+        .take(5)
+        .map(|&p| format!("L{}", line_of(body, p)))
+        .collect();
+    ToolOutput::err(
+        ErrorClass::EditAmbiguous,
+        format!(
+            "error: 'old' matched {} locations in {rel} ({}). Add the line before or after it to both 'old' and 'new' so it matches once, or set all: true to replace every one.",
+            hits.len(),
+            lines.join(", ")
+        ),
+    )
+}
+
+/// `current` after an `edit` with these arguments, exactly as it would be
+/// written, or `None` when the edit would be refused.
+pub(crate) fn preview_edit(current: &str, args: &Value) -> Option<String> {
+    let changes = requested_changes(args.as_object()?).ok()?;
+    let max = Limits::default().max_edit_bytes;
+    let (body, _) = apply_changes("", current.as_bytes(), &changes, max).ok()?;
+    Some(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let raw = tri!(req_str(args, "path"));
-    let old = tri!(req_str(args, "old"));
-    let new = tri!(req_str(args, "new"));
-    if old.is_empty() {
-        return ToolOutput::err(
-            ErrorClass::InvalidArgs,
-            "error: 'old' must not be empty. To insert text, set 'old' to an existing line next to the spot and repeat that line in 'new'.",
-        );
-    }
+    let changes = tri!(requested_changes(args));
     let real = match env.ws.resolve(raw) {
         Ok(p) => p,
         Err(e) => return path_err(e),
@@ -1093,74 +1323,13 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         Ok(tb) => tb,
         Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: cannot edit {rel}: {e}")),
     };
-    let Located {
-        hits,
-        old_len,
-        new: new_s,
-        adjusted,
-    } = locate_edit(&tb.body, old, new);
-    let note = if adjusted {
-        " (indentation adjusted to match the file)"
-    } else {
-        ""
-    };
-
-    if hits.is_empty() {
-        let lossy = String::from_utf8_lossy(&tb.body);
-        let mut msg = format!("error: 'old' not found in {rel}.");
-        match best_edit_match(&lossy, old) {
-            Some((line, snippet, ratio)) => msg.push_str(&format!(
-                " Closest region (~{}% similar) near L{line}:\n{snippet}\nCopy the exact text (including indentation) and retry.",
-                (ratio * 100.0) as u32
-            )),
-            None => msg.push_str(" Read the file to verify the exact lines before retrying."),
+    let applied = match apply_changes(&rel, &tb.body, &changes, env.limits.max_edit_bytes) {
+        Ok((body, applied)) => {
+            tb.body = body;
+            applied
         }
-        return ToolOutput::err(ErrorClass::EditMiss, msg);
-    }
-    if hits.len() > 1 {
-        let lines: Vec<String> = hits
-            .iter()
-            .take(5)
-            .map(|&p| format!("L{}", line_of(&tb.body, p)))
-            .collect();
-        return ToolOutput::err(
-            ErrorClass::EditAmbiguous,
-            format!(
-                "error: 'old' matched {} locations in {rel} ({}). Add the line before or after it to both 'old' and 'new' so it matches once.",
-                hits.len(),
-                lines.join(", ")
-            ),
-        );
-    }
-
-    let pos = hits[0];
-    let line_start = tb.body[..pos]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1);
-    let line_end = |buf: &[u8], from: usize| {
-        buf[from..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(buf.len(), |i| from + i)
+        Err((i, e)) => return in_edit(e, i, changes.len()),
     };
-    let old_lines =
-        String::from_utf8_lossy(&tb.body[line_start..line_end(&tb.body, pos + old_len)])
-            .replace('\r', "");
-    let mut updated = Vec::with_capacity(tb.body.len() + new_s.len());
-    updated.extend_from_slice(&tb.body[..pos]);
-    updated.extend_from_slice(new_s.as_bytes());
-    updated.extend_from_slice(&tb.body[pos + old_len..]);
-    if updated.len() as u64 > env.limits.max_edit_bytes {
-        return ToolOutput::err(
-            ErrorClass::TooLarge,
-            format!("error: edited {rel} would exceed the size limit"),
-        );
-    }
-    let new_lines =
-        String::from_utf8_lossy(&updated[line_start..line_end(&updated, pos + new_s.len())])
-            .replace('\r', "");
-    tb.body = updated;
     let bytes = match tb.encode() {
         Ok(b) => b,
         Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: {e}")),
@@ -1168,12 +1337,26 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     if let Err(e) = fileio::atomic_write(env.ws, &real, &bytes) {
         return path_err(e);
     }
-    let line = line_of(&tb.body, pos);
-    ToolOutput::ok(format!(
-        "edited {rel}{note}\n{}",
-        edit_preview(&rel, line, &old_lines, &new_lines)
-    ))
-    .mutated()
+    let mut text = format!("edited {rel}");
+    if applied.len() > 1 {
+        text.push_str(&format!(" ({} edits)", applied.len()));
+    }
+    if applied.iter().any(|a| a.adjusted) {
+        text.push_str(" (indentation adjusted to match the file)");
+    }
+    for (i, a) in applied.iter().enumerate() {
+        if text.len() > MAX_EDIT_REPORT {
+            text.push_str(&format!("\n({} more edits not shown)", applied.len() - i));
+            break;
+        }
+        let line = line_of(&tb.body, a.pos.min(tb.body.len()));
+        text.push('\n');
+        text.push_str(&edit_preview(&rel, line, &a.old_lines, &a.new_lines));
+        if a.count > 1 {
+            text.push_str(&format!("\n(and {} more like this)", a.count - 1));
+        }
+    }
+    ToolOutput::ok(text).mutated()
 }
 
 // ---------- write ----------
@@ -1283,19 +1466,83 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         }
     };
 
+    let SearchResult {
+        hits,
+        considered,
+        sample,
+        note,
+        hit_cap,
+    } = search(env, &base, glob.as_ref(), regex.as_ref(), false);
+    if hits.is_empty() {
+        let what = match pattern {
+            Some(p) => format!("no matches for {p:?} across {considered} file(s)"),
+            None => format!("no files matched glob={:?}", glob_pat.unwrap_or("*")),
+        };
+        let samples = if sample.is_empty() {
+            "(none)".to_string()
+        } else {
+            sample.join(", ")
+        };
+        let elsewhere = if base != env.ws.root() {
+            let hints = search(env, env.ws.root(), glob.as_ref(), regex.as_ref(), true);
+            matches_elsewhere(&hints.hits)
+        } else {
+            String::new()
+        };
+        return ToolOutput::empty(
+            ErrorClass::EmptySearch,
+            format!("{what} under {raw_dir:?}. Sample files: {samples}{elsewhere}{note}"),
+        );
+    }
+    let mut out = hits.join("\n");
+    if regex.is_none() && considered > hits.len() {
+        out.push_str(&format!("\n...({} more files)", considered - hits.len()));
+    }
+    if hit_cap {
+        out.push_str(&format!(
+            "\n...(capped at {} hits; narrow path or glob)",
+            env.limits.max_search_hits
+        ));
+    }
+    out.push_str(&note);
+    ToolOutput::ok(out)
+}
+
+const SHOW_HINTS: usize = 5;
+
+struct SearchResult {
+    hits: Vec<String>,
+    considered: usize,
+    sample: Vec<String>,
+    note: String,
+    hit_cap: bool,
+}
+
+/// A fallback search needs only the first few matches and one more to
+/// distinguish a partial list. Normal glob listings keep their exact count.
+fn search(
+    env: &ToolEnv<'_>,
+    base: &Path,
+    glob: Option<&globset::GlobMatcher>,
+    regex: Option<&regex::Regex>,
+    hint_only: bool,
+) -> SearchResult {
     let deadline = Instant::now() + env.limits.search_deadline;
-    let max_hits = env.limits.max_search_hits;
+    let max_hits = if hint_only {
+        env.limits.max_search_hits.min(SHOW_HINTS + 1)
+    } else {
+        env.limits.max_search_hits
+    };
     let mut stats = WalkStats::default();
     let mut considered = 0usize;
     let mut sample: Vec<String> = Vec::new();
     let mut hits: Vec<String> = Vec::new();
-    let mut file_hits = 0usize;
     let mut skipped_large = 0usize;
     let mut skipped_binary = 0usize;
     let mut hit_cap = false;
 
     let mut visit = |real: &Path, rel: String| -> bool {
-        if let Some(g) = &glob {
+        if let Some(g) = glob {
             let name = rel.rsplit('/').next().unwrap_or(&rel);
             if !g.is_match(&rel) && !g.is_match(name) {
                 return true;
@@ -1305,12 +1552,11 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         if sample.len() < 10 {
             sample.push(rel.clone());
         }
-        let Some(rx) = &regex else {
-            file_hits += 1;
+        let Some(rx) = regex else {
             if hits.len() < max_hits {
                 hits.push(rel);
             }
-            return true;
+            return !hint_only || hits.len() < max_hits;
         };
         if fs::metadata(real).map(|m| m.len()).unwrap_or(0) > env.limits.max_search_file_bytes {
             skipped_large += 1;
@@ -1326,7 +1572,8 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
             skipped_binary += 1;
             return true;
         }
-        for (n, line) in BoundedLines::new(BufReader::new(f), 64 * 1024).enumerate() {
+        let input = head.as_slice().chain(BufReader::new(f));
+        for (n, line) in BoundedLines::new(input, 64 * 1024).enumerate() {
             let Ok(line) = line else { break };
             if let Some(m) = rx.find(&line.text) {
                 let t = line.text.trim();
@@ -1350,12 +1597,12 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     };
 
     if base.is_file() {
-        let rel = env.ws.rel(&base);
-        visit(&base, rel);
+        let rel = env.ws.rel(base);
+        visit(base, rel);
     } else {
         walk::walk_files(
             env.ws,
-            &base,
+            base,
             env.limits.max_walk_files,
             Some(deadline),
             &mut stats,
@@ -1379,64 +1626,28 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         format!("\n[{}]", notes.join("; "))
     };
 
-    if hits.is_empty() {
-        let what = match pattern {
-            Some(p) => format!("no matches for {p:?} across {considered} file(s)"),
-            None => format!("no files matched glob={:?}", glob_pat.unwrap_or("*")),
-        };
-        let samples = if sample.is_empty() {
-            "(none)".to_string()
-        } else {
-            sample.join(", ")
-        };
-        let elsewhere = if base != env.ws.root() {
-            matches_elsewhere(env, args)
-        } else {
-            String::new()
-        };
-        return ToolOutput::empty(
-            ErrorClass::EmptySearch,
-            format!("{what} under {raw_dir:?}. Sample files: {samples}{elsewhere}{note}"),
-        );
+    SearchResult {
+        hits,
+        considered,
+        sample,
+        note,
+        hit_cap,
     }
-    let mut out = hits.join("\n");
-    if regex.is_none() && file_hits > hits.len() {
-        out.push_str(&format!("\n...({} more files)", file_hits - hits.len()));
-    }
-    if hit_cap {
-        out.push_str(&format!(
-            "\n...(capped at {max_hits} hits; narrow path or glob)"
-        ));
-    }
-    out.push_str(&note);
-    ToolOutput::ok(out)
 }
 
-/// After an empty search in a subdirectory, run the same search from the
-/// workspace root and name up to a few places where it does match. Small
-/// models often guess the wrong directory and conclude the thing doesn't exist.
-fn matches_elsewhere(env: &ToolEnv<'_>, args: &Map<String, Value>) -> String {
-    const SHOW: usize = 5;
-    let mut root_args = args.clone();
-    root_args.insert("path".into(), Value::String(".".into()));
-    let out = handle_find(env, &root_args);
-    if !out.ok || out.error_class == ErrorClass::EmptySearch {
+fn matches_elsewhere(lines: &[String]) -> String {
+    if lines.is_empty() {
         return String::new();
     }
-    let lines: Vec<&str> = out
-        .text
-        .lines()
-        .filter(|l| !l.starts_with("...") && !l.starts_with('['))
-        .collect();
     let mut s = format!(
         "\nThe same search from the workspace root matches {}:",
-        if lines.len() > SHOW {
+        if lines.len() > SHOW_HINTS {
             "elsewhere (first few)"
         } else {
             "elsewhere"
         }
     );
-    for l in lines.iter().take(SHOW) {
+    for l in lines.iter().take(SHOW_HINTS) {
         s.push_str("\n  ");
         s.push_str(l);
     }
@@ -1650,9 +1861,9 @@ pub fn default_registry() -> ToolRegistry {
         },
         ToolSpec {
             name: "edit",
-            description: "Replace exact unique text in a file. To insert, repeat an existing line in old and new.",
+            description: "Replace exact unique text in a file. To insert, repeat an existing line in old and new. all: replace every match. more: further edits to the same file.",
             parameters: path_obj(
-                json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}),
+                json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "all": {"type": "boolean"}, "more": {"type": "array", "items": path_obj(json!({"old": {"type": "string"}, "new": {"type": "string"}}), &["old", "new"])}}),
                 &["path", "old", "new"],
             ),
             capability: Some(Capability::Write),

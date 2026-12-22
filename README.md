@@ -39,6 +39,13 @@ Once a provider is set (on the command line or in the config file below), the re
 whim                                  # interactive session in the current directory
 whim run "fix the failing test in src/parser.rs"   # one task, then exit
 whim run --json "..."                 # machine-readable result
+whim plan "where should retries go?"  # one read-only task
+whim map retry                       # local source outline, no model
+whim tests src/provider.rs           # suggest related tests
+whim run --map --skill review "review retries"  # add only requested context
+whim fork                            # copy the latest conversation
+whim profile                         # inspect repeated reads and tool costs
+whim delegate retry "draft the fix"  # separate agent and Git worktree
 whim sessions                         # list saved sessions, most recent last
 whim continue                         # pick up the most recent session (or: whim continue "next task")
 whim resume <session-id>              # continue a specific one (no id: the most recent)
@@ -52,6 +59,8 @@ whim config                           # effective settings
 In the interactive session, assistant text streams as it is generated and each tool call is shown on one line. The first Ctrl-C interrupts the running turn (killing any running command); a second Ctrl-C exits. `/help` lists the slash commands.
 
 On a terminal the prompt is a line editor. Up and Down recall earlier messages (kept per workspace in `.whim/history`, with known secret values removed), Ctrl-R searches them, and Tab completes `/commands` and `@paths`. Text pasted over several lines stays one message; Alt-Enter or a trailing `\` starts a new line. Every file change is shown as a diff, and with `--write ask` the diff comes before the question.
+
+See [On-demand workflows](docs/WORKFLOWS.md) for language server navigation, model routing, user skills, selective undo, worktrees and the costs of each option. Normal tasks have no mandatory planning step.
 
 ## Configuration
 
@@ -116,11 +125,11 @@ Whim connects to MCP servers over stdio or Streamable HTTP (protocol 2026-07-28 
 }
 ```
 
-Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `load_tools` unless the server is marked `"eager": true`, and need approval by default (`mcp` permission: `ask`, settable per server or with `--mcp`). `whim mcp` starts the configured servers and lists their tools. Details, security notes and what is not supported yet: [docs/MCP.md](docs/MCP.md).
+Their tools appear as `mcp__<server>__<tool>` and need approval by default (`mcp` permission `ask`, settable per server or with `--mcp`). Whim normally connects at session start and loads schemas through `load_tools`. Set `"eager": true` for schemas in the first request. For occasional use, set `"defer": true` with a `tools` allowlist to [start a server on demand](docs/MCP.md#start-a-server-on-demand). Run `whim mcp` to connect to all configured servers and list their tools.
 
 ## What is implemented
 
-**Tools** (core set, about 1.7 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, `job`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and can be loaded by the model with `load_tools`. Whim does not change the tool list on its own during a task, because that would discard the server's cached prompt.
+**Tools** (core set, about 2 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, `job`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and can be loaded by the model with `load_tools`. Whim does not change the tool list on its own during a task, because that would discard the server's cached prompt.
 
 **File safety and fidelity**
 - Every path is canonicalized (symlinks, junctions) and must stay inside the workspace; this includes each file `find` discovers. Directory symlinks are never followed during search; file symlinks are only read when their target is inside the workspace.
@@ -134,7 +143,7 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 - Explicit permission policy per capability: `exec` (shell) and `write` (file changes), each `allow`, `ask`, or `deny`. Defaults: `exec=ask`, `write=allow`. With no terminal to ask, `ask` means refuse.
 - stdout and stderr are drained while the command runs into bounded head+tail buffers, so memory stays bounded however much a command prints.
 - Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call; use a background command for that). Unix uses `poll(2)` with no helper threads.
-- Background commands: `exec` with `background: true` starts a dev server, watcher or other long-running program and returns after a second with its first output, or with the error if it failed at once. The `job` tool returns new output, can wait for a text such as `listening on`, and stops it. Up to 8 run at a time, and the newest 64 KB of output is kept for each. `/jobs` lists them and `/jobs stop <id>` ends one. They need the same approval as any command and all end with the session: on exit, Ctrl-C, SIGTERM and a closed terminal. If one changes files after the last test run, the task is reported as `unverified`.
+- Background commands: `exec` with `background: true` starts a dev server, watcher or other long-running program and returns after a second with its first output, or with the error if it failed at once. The `job` tool returns new output, can wait for a text such as `listening on`, and stops it. Up to 8 run at a time, and the newest 64 KB of output is kept for each. `/jobs` lists them and `/jobs stop <id>` ends one. They need the same approval as any command and all end with the session: on exit, Ctrl-C, Ctrl-\, SIGTERM and a closed terminal. If files change during or after the last test run while one is running, the task is reported as `unverified`, and also when the workspace is too large to compare (over 20,000 files).
 - Environment variables whose names look like credentials are removed from child processes.
 
 **Runtime**
@@ -146,6 +155,7 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 - Repetition stop: if the newest streamed output (answer text, reasoning, or tool-call arguments) is one block repeated back to back at least 4 times and at least 1,536 bytes in total, Whim closes the stream, keeps one copy of the text, runs none of that response's tool calls, and ends with status `repetition`. The check is exact (KMP over the last 4 KB, every 128 bytes), so near-repeats such as an incrementing counter are not caught, and a file the model writes that legitimately ends in many identical lines would be stopped too. Non-streamed responses are checked after they arrive.
 - Reasoning models get the reasoning behind each tool call back with its result, under the same field name the server used, until the task ends. It is redacted like other text, dropped first when the context is compacted, and no longer sent if the server refuses it. It is stored in the session transcript but never displayed.
 - `edit` matches exactly first. If that fails and `old` differs from exactly one place only by the same indentation on every line, the edit is applied with `new` shifted the same way, and the result says so.
+- One `edit` call can change several places in a file: `more` lists further `old`/`new` pairs, applied in order, and `all: true` replaces every match. If one pair does not fit, none is applied and the error says which one.
 - `read` returns whole lines in pages of up to 200 lines, sized to the context budget (4 to 16 KB), and names the line to continue from. One turn keeps up to about a quarter of the budget in full pages; reads past that are spilled like other outputs.
 - Other large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable.
 
@@ -182,6 +192,14 @@ Whim adds project instruction files to the system prompt, the same files other c
 
 Files are added in that order, so the most specific comes last. Duplicates (for example `CLAUDE.md` symlinked to `AGENTS.md`) are loaded once, and the total is capped at 32 KiB with a visible truncation marker. The loaded files are listed when a session starts and in `whim tools`, with their prompt size. They are model instructions only: they cannot change settings or permissions, and a repository file that resolves outside the repository (a symlink to a file elsewhere) is not loaded, so it cannot be sent to the model provider. Turn them off with `--no-instructions` or `"instructions": false`.
 
+**Syntax check after each change**
+
+After every `edit` or `write`, Whim parses the changed file. If the change broke it, the parser's message is added to the tool result, so the model can fix it in its next step. A file that already did not parse before the change is not reported.
+
+- JSON is parsed by Whim itself. Python, JavaScript, Rust, Go, Ruby, PHP and shell files use `python3`, `node --check`, `rustfmt`, `gofmt`, `ruby -c`, `php -l` and `bash -n` when they are installed; other files are not checked. TypeScript and JSX are not covered.
+- The file is only parsed, never run, and each parse is stopped after 3 seconds. These parsers run even with `exec=deny`. Turn the check off with `--syntax-check off` or `"syntax_check": false`.
+- It finds text that does not parse. It does not find type errors, missing names or wrong behaviour, and it does not affect the verification status.
+
 **Verification report**
 
 Every task ends with a verification status that is separate from the model's own answer. It records what Whim observed, not what the model claims:
@@ -217,7 +235,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Raw reasoning text from thinking models is never displayed. Interactive terminals show a self-erasing progress line (phase, estimated token count, and elapsed time) while waiting or thinking; non-interactive stderr, `--json` mode, and `TERM=dumb` omit it.
-- No plugins or subagents yet. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation); see [docs/MCP.md](docs/MCP.md).
+- Delegation is explicit and runs one task at a time. A worktree shares Git metadata and offers no OS sandbox. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation). See [docs/MCP.md](docs/MCP.md).
 - Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands or MCP tools.
 
 ## Measurements so far
