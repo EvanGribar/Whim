@@ -773,5 +773,8 @@ fn pasted_lines_are_one_message_and_history_is_kept() {
     t.wait_for("\u{1b}[?2026l"); // prompt drawn
     t.send("\x1b[A\r");
     t.wait_for("second answer");
+    // Typed before the prompt is back, Enter still sends.
+    t.send("/session\r");
+    t.wait_for("resume with");
     assert_eq!(last(1), last(0));
 }

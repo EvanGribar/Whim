@@ -109,7 +109,7 @@ pub(crate) const CHAT_HELP: &str = "\
 /jobs [stop <id>|stop all]  list or stop background commands
 /allow [prefix]  run commands starting with prefix without asking; alone, list the rules
 Up and Down recall earlier messages, Ctrl-R searches them. Tab completes /commands
-and @paths. Alt-Enter, Ctrl-J or a trailing \\ starts a new line; pasted text stays
+and @paths. Alt-Enter or a trailing \\ starts a new line; pasted text stays
 one message. Ctrl-C interrupts a running turn.";
 
 #[derive(Debug, Default, Clone)]

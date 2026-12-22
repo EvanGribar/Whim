@@ -51,6 +51,8 @@ whim config                           # effective settings
 
 In the interactive session, assistant text streams as it is generated and each tool call is shown on one line. The first Ctrl-C interrupts the running turn (killing any running command); a second Ctrl-C exits. `/help` lists the slash commands.
 
+On a terminal the prompt is a line editor. Up and Down recall earlier messages (kept per workspace in `.whim/history`, with known secret values removed), Ctrl-R searches them, and Tab completes `/commands` and `@paths`. Text pasted over several lines stays one message; Alt-Enter or a trailing `\` starts a new line. Every file change is shown as a diff, and with `--write ask` the diff comes before the question.
+
 ## Configuration
 
 Settings are resolved as: built-in defaults, then the user config file, then `WHIM_*` environment variables, then command-line flags. **Files inside the workspace never change settings**, so a cloned repository cannot redirect your prompts to another server or grant itself shell access.
@@ -83,6 +85,24 @@ Some built-in defaults still date from the research phase, which used small loca
 
 API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file and never accepted on the command line. A preset's variable is only used for that preset's exact origin: `--provider openai --base-url https://other.example/v1` does **not** send `OPENAI_API_KEY`, and it is never sent to a local server. Any key is refused over plain `http://` to a non-loopback host unless you pass `--allow-insecure-http`.
 
+### Command rules
+
+With `exec` set to `ask` (the default), commands you use all the time can run without a question:
+
+```json
+{
+  "allow_commands": ["cargo test", "cargo clippy", "git status", "git diff"],
+  "deny_commands": ["git push"]
+}
+```
+
+- The same rules are available as `--allow-cmd PREFIX` and `--deny-cmd PREFIX` (repeatable), and as `/allow PREFIX` during a chat. An approval question also offers a matching prefix (`[p] always `cargo test …``) next to "this exact command". Rules added in a chat last for that session.
+- A rule matches whole words from the start of a command. A command runs unasked only if every part of it is covered, so `cargo test && rm -rf x` still asks. Anything Whim can't judge from the words also asks: `$(...)`, variables, subshells, `&`, `VAR=x cmd`, and redirection to a file. `cd` into a subdirectory, `2>&1`, `/dev/null`, and piping into `head`, `tail`, `grep` or `wc` need no rule.
+- A rule trusts the program with any arguments. `cargo test` runs the project's own code, and `git` includes `git push`, so keep prefixes narrow.
+- `deny_commands` wins over everything, including `--exec allow`. It prevents mistakes; it is not a security boundary, because a command can be spelled in ways a prefix does not recognise.
+- With no terminal to ask (CI, scripts), allowed commands run and all others are refused, and the model is told which ones it may use.
+- Instead of `y` or `n` you can type what to do instead, and the model gets that as the reason.
+
 ### MCP servers
 
 Whim connects to MCP servers over stdio or Streamable HTTP (protocol 2026-07-28 and the earlier `initialize`-based revisions). Configure them in the user config file under `mcp_servers` (or `mcpServers`):
@@ -100,7 +120,7 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 
 ## What is implemented
 
-**Tools** (core set, about 1.4 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and are activated automatically when needed (a spilled observation activates `read_obs`).
+**Tools** (core set, about 1.8 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, `job`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and are activated automatically when needed (a spilled observation activates `read_obs`).
 
 **File safety and fidelity**
 - Every path is canonicalized (symlinks, junctions) and must stay inside the workspace; this includes each file `find` discovers. Directory symlinks are never followed during search; file symlinks are only read when their target is inside the workspace.
@@ -113,7 +133,8 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 - Parallel read-only tools: when one model response asks for several `read`, `find` or `read_obs` calls in a row, they run at the same time (up to 8 at once). Edits, writes, shell commands and `load_tools` always run alone, in the order the model gave, after everything before them has finished. Results go back to the model, the event log and the terminal in call order, and the loop guard sees them in that order too; a repeated identical call waits for the first one's result. New tools run one at a time until they are added to an explicit allow-list.
 - Explicit permission policy per capability: `exec` (shell) and `write` (file changes), each `allow`, `ask`, or `deny`. Defaults: `exec=ask`, `write=allow`. With no terminal to ask, `ask` means refuse.
 - stdout and stderr are drained while the command runs into bounded head+tail buffers, so memory stays bounded however much a command prints.
-- Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call). Unix uses `poll(2)` with no helper threads.
+- Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call; use a background command for that). Unix uses `poll(2)` with no helper threads.
+- Background commands: `exec` with `background: true` starts a dev server, watcher or other long-running program and returns after a second with its first output, or with the error if it failed at once. The `job` tool returns new output, can wait for a text such as `listening on`, and stops it. Up to 8 run at a time, and the newest 64 KB of output is kept for each. `/jobs` lists them and `/jobs stop <id>` ends one. They need the same approval as any command and all end with the session: on exit, Ctrl-C, SIGTERM and a closed terminal. If one changes files after the last test run, the task is reported as `unverified`.
 - Environment variables whose names look like credentials are removed from child processes.
 
 **Runtime**
@@ -186,6 +207,8 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - Automatic compaction is deterministic and drops detail: the stub or note is all the model sees of an old step unless it calls `read_obs`. Model-written summaries only happen on `/compact`. Whether either helps task completion has not been measured.
 - Automated tests use a scripted provider and in-process HTTP servers. No specific provider, hosted or local, has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
+- If Whim itself is killed with SIGKILL on Unix, its background commands keep running.
+- In the Windows console a multi-line paste is recognised by its speed, which is not covered by an automated test.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.

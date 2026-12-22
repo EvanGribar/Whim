@@ -14,7 +14,7 @@ ignore = "0.4"
 memchr = "2.7"
 regex = "1.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustyline = { version = "19", default-features = false, features = ["custom-bindings"] }
+rustyline = { version = "18", default-features = false, features = ["custom-bindings"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.27"

@@ -235,12 +235,8 @@ impl LineInput {
             Editor::with_history(config, history).ok()?
         };
         ed.set_helper(Some(Assist { ws: ws.clone() }));
-        for key in [
-            KeyEvent(KeyCode::Enter, Modifiers::ALT),
-            KeyEvent(KeyCode::Char('J'), Modifiers::CTRL),
-        ] {
-            ed.bind_sequence(key, Cmd::Newline);
-        }
+        // Not Ctrl-J: Enter pressed while a task is still running arrives as one.
+        ed.bind_sequence(KeyEvent(KeyCode::Enter, Modifiers::ALT), Cmd::Newline);
         ed.bind_sequence(
             KeyEvent(KeyCode::Enter, Modifiers::NONE),
             EventHandler::Conditional(Box::new(typed.clone())),
