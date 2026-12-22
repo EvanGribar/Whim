@@ -11,17 +11,24 @@ use serde_json::{Value, json};
 use crate::agent::{
     Agent, AgentConfig, AgentResult, SYSTEM_PROMPT, Status, UiEvent, valid_session_id,
 };
+use crate::command_rules::{CommandRules, parse_rule};
 use crate::config::{self, Overrides, PRESETS, Settings};
 use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
+use crate::diff::{Diff, LineKind, diff};
 use crate::events::{load_events, summarize};
+use crate::fileio;
+use crate::input::{Input, LineInput};
 use crate::instructions::{self, Instructions};
+use crate::jobs::{self, JobState};
 use crate::mcp;
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
 use crate::provider::{OpenAiConfig, OpenAiProvider, Progress};
 use crate::redact::Redactor;
 use crate::text;
-use crate::tools::{ToolOutput, default_registry};
+use crate::tools::{ToolOutput, default_registry, is_background, preview_edit};
 use crate::verify::{Verification, VerificationStatus};
+use crate::workspace::Workspace;
+use crate::{catalog::Catalog, workflows};
 
 const USAGE: &str = "\
 whim - compact, local-first coding agent
@@ -29,6 +36,14 @@ whim - compact, local-first coding agent
 USAGE:
   whim [chat] [OPTIONS]            Interactive session (default on a terminal)
   whim run [OPTIONS] <TASK>...     Run one task and exit (TASK '-' reads stdin)
+  whim plan <TASK>                 Read-only investigation and implementation plan
+  whim fork [SESSION]              Copy conversation to a new session
+  whim profile [SESSION]           Offline per-tool statistics and repeated reads
+  whim map [QUERY]                 Ranked source outline
+  whim tests <PATH>...             Suggest affected tests without executing them
+  whim nav ACTION FILE LINE COL    Query definition, references, hover or callers
+  whim worktree <NAME>             Create a sibling worktree at HEAD
+  whim delegate <NAME> <TASK>      Run a bounded agent in a new worktree
   whim resume [SESSION] [TASK]     Continue a saved session (chat if no TASK);
                                    without SESSION, the most recent one
   whim continue [TASK]             Continue the most recent session
@@ -41,12 +56,22 @@ USAGE:
   whim config                      Show effective settings
 
 OPTIONS:
+      --skill NAME          Load user skills/NAME/SKILL.md for a task
+      --route MODE          fast | strong | auto (uses WHIM_FAST_MODEL on same endpoint)
+      --map                 Attach a ranked outline to a task
+      --lsp-server PATH     Absolute language server executable for nav or agent tools
+      --lsp-arg ARG         Argument for the server, repeatable
+      --file PATH           Undo only this file
+      --checkpoint ID       Undo through this checkpoint, inclusive
   -w, --workspace <DIR>     Workspace root (default: .)
       --provider <NAME>     llamacpp | ollama | lmstudio | vllm | openai | openrouter | custom
       --base-url <URL>      OpenAI-compatible base URL (overrides the preset)
   -m, --model <NAME>        Model name sent to the server
       --api-key-env <VAR>   Read the API key from this environment variable
       --exec <MODE>         Shell commands: ask | allow | deny (default: ask)
+      --allow-cmd <PREFIX>  Run commands starting with PREFIX, such as \"cargo test\",
+                            without asking when --exec is ask (repeatable)
+      --deny-cmd <PREFIX>   Always refuse commands starting with PREFIX (repeatable)
       --write <MODE>        File edits: allow | ask | deny (default: allow)
       --mcp <MODE>          MCP server tools: ask | allow | deny (default: ask;
                             overrides per-server settings when given)
@@ -69,6 +94,12 @@ OPTIONS:
       --answer-format-retry <on|off>
                             When the task asks for only a value and the answer
                             explains it, ask the model once to restate it (default: on)
+      --verify-nudge <on|off>
+                            When the model finishes with changes that no test has
+                            covered, ask it once to run one (default: on)
+      --syntax-check <on|off>
+                            After an edit or write, parse the file and tell the
+                            model if the change broke it (default: on)
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
       --force               (undo) Restore files even if they changed since Whim
@@ -85,6 +116,33 @@ are added to the system prompt (32 KiB total). They are model instructions
 only and cannot change settings or permissions.
 ";
 
+/// Shown by `/help` in a chat.
+pub(crate) const CHAT_HELP: &str = "\
+/exit  quit
+/reset  clear the conversation
+/plan TASK  investigate with read-only tools for one task
+/skill NAME TASK  apply a user skill
+/fork  copy the current saved conversation to a new session
+/delegate NAME TASK  run a separate agent in a new Git worktree
+/map [QUERY]  show ranked source symbols
+/tests PATH...  suggest related tests
+/profile  report observed tool usage
+/restore PATH  undo the latest change to one file
+/rewind ID  undo through a checkpoint
+/context  show how full the context window is
+/compact [focus]  replace the conversation with a model-written summary
+/tools  list active tools
+/session  show session id
+/sessions  list saved sessions
+/undo [--force]  revert file changes from the last task that changed files
+/checkpoints  list tasks that can be undone
+/exec <ask|allow|deny>  change shell permission
+/jobs [stop <id>|stop all]  list or stop background commands
+/allow [prefix]  run commands starting with prefix without asking; alone, list the rules
+Up and Down recall earlier messages, Ctrl-R searches them. Tab completes /commands
+and @paths. Alt-Enter or a trailing \\ starts a new line; pasted text stays
+one message. Ctrl-C interrupts a running turn.";
+
 #[derive(Debug, Default, Clone)]
 pub struct Cli {
     pub command: String,
@@ -94,6 +152,13 @@ pub struct Cli {
     pub no_persist: bool,
     pub json: bool,
     pub force: bool,
+    pub file: Option<String>,
+    pub checkpoint: Option<u32>,
+    pub skill: Option<String>,
+    pub route: Option<String>,
+    pub map: bool,
+    pub lsp_server: Option<String>,
+    pub lsp_args: Vec<String>,
     pub help: bool,
     pub version: bool,
 }
@@ -108,7 +173,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut it = args.iter().peekable();
     let commands = [
         "chat", "run", "resume", "continue", "undo", "sessions", "inspect", "tools", "config",
-        "mcp",
+        "mcp", "plan", "map", "tests", "worktree", "delegate", "profile", "fork", "nav",
     ];
     let mut rest_is_task = false;
     while let Some(arg) = it.next() {
@@ -148,6 +213,8 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--temperature" => cli.overrides.temperature = Some(parse_num(&flag, &value(&flag)?)?),
             "--seed" => cli.overrides.seed = Some(parse_num(&flag, &value(&flag)?)?),
             "--test-cmd" => cli.overrides.test_commands.push(value(&flag)?),
+            "--allow-cmd" => cli.overrides.allow_commands.push(value(&flag)?),
+            "--deny-cmd" => cli.overrides.deny_commands.push(value(&flag)?),
             "--no-stream" => cli.overrides.no_stream = true,
             "--allow-insecure-http" => cli.overrides.allow_insecure_http = true,
             "--no-cache" => cli.overrides.no_cache = true,
@@ -165,10 +232,31 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                     v => return Err(format!("--answer-format-retry expects on or off (got {v:?})")),
                 })
             }
+            "--verify-nudge" => {
+                cli.overrides.verify_nudge = Some(match value(&flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--verify-nudge expects on or off (got {v:?})")),
+                })
+            }
+            "--syntax-check" => {
+                cli.overrides.syntax_check = Some(match value(&flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--syntax-check expects on or off (got {v:?})")),
+                })
+            }
             "--no-persist" => cli.no_persist = true,
             "--no-instructions" => cli.overrides.no_instructions = true,
             "--json" => cli.json = true,
             "--force" => cli.force = true,
+            "--file" => cli.file = Some(value(&flag)?),
+            "--checkpoint" => cli.checkpoint = Some(parse_num(&flag,&value(&flag)?)?),
+            "--skill" => cli.skill = Some(value(&flag)?),
+            "--route" => cli.route = Some(value(&flag)?),
+            "--map" => cli.map = true,
+            "--lsp-server" => cli.lsp_server=Some(value(&flag)?),
+            "--lsp-arg" => cli.lsp_args.push(value(&flag)?),
             "--" => rest_is_task = true,
             f if f.starts_with('-') && f != "-" => return Err(format!("unknown option {f}")),
             _ => {
@@ -185,6 +273,30 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "unknown command {:?} (use `whim run \"task\"`)",
             cli.positional[0]
         ));
+    }
+    if (cli.file.is_some() || cli.checkpoint.is_some()) && cli.command != "undo" {
+        return Err("--file and --checkpoint require undo".into());
+    }
+    if (cli.skill.is_some() || cli.route.is_some() || cli.map)
+        && !(matches!(cli.command.as_str(), "run" | "plan" | "delegate")
+            || cli.command == "resume" && cli.positional.len() > 1
+            || cli.command == "continue" && !cli.positional.is_empty())
+    {
+        return Err("--skill, --map and --route require a single task".into());
+    }
+    if !cli.lsp_args.is_empty() && cli.lsp_server.is_none() {
+        return Err("--lsp-arg requires --lsp-server".into());
+    }
+    if cli.lsp_server.is_some()
+        && !matches!(
+            cli.command.as_str(),
+            "nav" | "run" | "chat" | "resume" | "continue" | ""
+        )
+    {
+        return Err("--lsp-server requires nav or a regular agent session".into());
+    }
+    if matches!(cli.command.as_str(), "plan" | "undo" | "delegate") {
+        cli.overrides.no_mcp = true;
     }
     Ok(cli)
 }
@@ -312,7 +424,14 @@ fn tool_summary(name: &str, args: &Value) -> String {
             };
             format!("read {}{range}", s("path"))
         }
-        "edit" => format!("edit {}", s("path")),
+        "edit" => match args
+            .get("more")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+        {
+            0 => format!("edit {}", s("path")),
+            n => format!("edit {} ({} places)", s("path"), n + 1),
+        },
         "write" => format!("write {} ({} bytes)", s("path"), s("content").len()),
         "find" => {
             let mut parts = vec!["find".to_string()];
@@ -327,14 +446,60 @@ fn tool_summary(name: &str, args: &Value) -> String {
             }
             parts.join(" ")
         }
+        "exec" if is_background(args) => format!("$ {} (in the background)", s("cmd")),
         "exec" => format!("$ {}", s("cmd")),
         _ => format!("{name} {}", serde_json::to_string(args).unwrap_or_default()),
     };
-    text::clip(&line.replace('\n', " "), 140)
+    text::clip(&text::printable(&line.replace('\n', " ")), 140)
+}
+
+/// Diff lines shown after a change, and before one that needs approval.
+const DIFF_LINES: usize = 40;
+const DIFF_LINES_APPROVAL: usize = 400;
+
+fn render_diff(style: &Style, d: &Diff, max: usize) -> String {
+    let width = d.lines.iter().map(|l| l.number).max().unwrap_or(0);
+    let width = width.to_string().len();
+    let mut out = String::new();
+    for (i, l) in d.lines.iter().take(max).enumerate() {
+        let body = text::printable(&l.text);
+        let body = text::clip(&body, 240);
+        let line = match l.kind {
+            LineKind::Hunk if i == 0 => continue,
+            LineKind::Hunk => style.dim(&format!("    {:>width$}", "⋮")),
+            LineKind::Context => style.dim(&format!("    {:>width$}   {body}", l.number)),
+            LineKind::Removed => style.red(&format!("    {:>width$} - {body}", l.number)),
+            LineKind::Added => style.green(&format!("    {:>width$} + {body}", l.number)),
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if d.lines.len() > max {
+        let more = d.lines.len() - max;
+        out.push_str(&style.yellow(&format!("    … {more} more diff lines not shown\n")));
+    }
+    out
+}
+
+/// What an `edit` or `write` waiting for approval would change.
+fn proposed_diff(ws: &Workspace, tool: &str, args: &Value) -> Option<Diff> {
+    let s = |k: &str| args.get(k).and_then(Value::as_str);
+    let real = ws.resolve(s("path")?).ok()?;
+    let current = fileio::display_text(ws, &real, 1024 * 1024);
+    match tool {
+        "write" if current.is_none() && real.exists() => None,
+        "write" => Some(diff(current.as_deref().unwrap_or(""), s("content")?)),
+        "edit" => {
+            let current = current?;
+            preview_edit(&current, args).map(|new| diff(&current, &new))
+        }
+        _ => None,
+    }
 }
 
 fn result_summary(out: &ToolOutput) -> String {
-    let first = out.text.lines().next().unwrap_or("");
+    let first = text::printable(out.text.lines().next().unwrap_or(""));
+    let first = first.as_ref();
     let lines = out.text.lines().count();
     if out.ok {
         format!("ok · {} line(s) · {}", lines, text::clip(first, 80))
@@ -362,6 +527,7 @@ fn install_interrupt_handler() -> Arc<Mutex<Option<Arc<AtomicBool>>>> {
                     }
                     _ => {
                         eprintln!();
+                        jobs::kill_all_on_exit();
                         std::process::exit(130);
                     }
                 }
@@ -377,42 +543,81 @@ fn approver_available() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
-fn tty_approver() -> crate::permissions::Approver {
+/// What a typed reply to an approval question means. `rules` are the prefix
+/// rules on offer, if any. Text that isn't one of the choices declines the
+/// request and is passed on to the model.
+fn parse_approval(line: &str, rules: Option<Vec<Vec<String>>>) -> Approval {
+    let line = line.trim();
+    match (line.to_ascii_lowercase().as_str(), rules) {
+        ("y" | "yes", _) => Approval::Once,
+        ("a" | "always", _) => Approval::Always,
+        ("p" | "prefix", Some(r)) => Approval::AlwaysRules(r),
+        ("" | "n" | "no" | "p" | "prefix", _) => Approval::Deny,
+        _ => {
+            let why = line
+                .strip_prefix("n ")
+                .or_else(|| line.strip_prefix("no "))
+                .or_else(|| line.strip_prefix("no, "))
+                .unwrap_or(line);
+            Approval::DenyWith(why.trim().to_string())
+        }
+    }
+}
+
+fn tty_approver(
+    ws: Option<Workspace>,
+    rules: Arc<Mutex<CommandRules>>,
+    previewed: Arc<AtomicBool>,
+) -> crate::permissions::Approver {
     let style = Style::new();
     Box::new(move |cap, tool, args| {
+        let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let what = match cap {
-            Capability::Exec => format!(
-                "run: {}",
-                args.get("cmd").and_then(Value::as_str).unwrap_or("")
-            ),
-            Capability::Write => format!(
-                "write: {}",
-                args.get("path").and_then(Value::as_str).unwrap_or("")
-            ),
+            Capability::Exec if is_background(args) => {
+                format!("run in the background: {}", s("cmd"))
+            }
+            Capability::Exec => format!("run: {}", s("cmd")),
+            Capability::Write => format!("{tool}: {}", s("path")),
             Capability::Mcp => format!(
                 "call {tool} {}",
                 text::clip(&serde_json::to_string(args).unwrap_or_default(), 400)
             ),
         };
+        if cap == Capability::Write
+            && let Some(ws) = &ws
+        {
+            match proposed_diff(ws, tool, args) {
+                Some(d) => {
+                    eprint!("{}", render_diff(&style, &d, DIFF_LINES_APPROVAL));
+                    previewed.store(true, Ordering::SeqCst);
+                }
+                None => eprintln!("{}", style.yellow("    (no preview of this change)")),
+            }
+        }
+        let offer = (cap == Capability::Exec)
+            .then(|| {
+                let rules = rules.lock().unwrap_or_else(|e| e.into_inner());
+                rules.suggestions(s("cmd"))
+            })
+            .flatten();
         let always = match cap {
-            Capability::Exec => "always this exact command",
-            Capability::Write => "always for writes",
-            Capability::Mcp => "always this tool (any arguments)",
+            Capability::Exec => "lways this exact command",
+            Capability::Write => "lways for writes",
+            Capability::Mcp => "lways this tool (any arguments)",
         };
+        let prefix = offer.as_ref().map_or(String::new(), |r| {
+            let names: Vec<String> = r.iter().map(|w| format!("`{} …`", w.join(" "))).collect();
+            format!(" / [p] always {}", names.join(" and "))
+        });
         eprint!(
-            "{} {}\n  [y]es / [n]o / [a]{}: ",
+            "{} {}\n  [y]es / [n]o / [a]{always}{prefix}, or say what to do instead: ",
             style.yellow("whim wants to"),
-            style.bold(&what),
-            &always[1..]
+            style.bold(&text::printable(&what)),
         );
         let _ = io::stderr().flush();
         let mut line = String::new();
-        if io::stdin().lock().read_line(&mut line).is_err() {
-            return Approval::Deny;
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => Approval::Once,
-            "a" | "always" => Approval::Always,
+        match io::stdin().lock().read_line(&mut line) {
+            Ok(n) if n > 0 => parse_approval(&line, offer),
             _ => Approval::Deny,
         }
     })
@@ -441,12 +646,14 @@ fn build_agent(
         allow_insecure_http: s.allow_insecure_http,
         temperature: s.temperature,
         max_tokens: s.max_tokens,
+        raised_max_tokens: s.raised_max_tokens,
         seed: s.seed,
         cache_prompt: s.cache_prompt,
         stream: s.stream,
         ..Default::default()
     });
-    let mut perms = PermissionPolicy::new(s.exec, s.write);
+    let mut perms = PermissionPolicy::new(s.exec, s.write)
+        .with_rules(CommandRules::new(&s.allow_commands, &s.deny_commands)?);
     perms.mcp = s.mcp;
     if !s.mcp_forced {
         for server in &s.mcp_servers {
@@ -455,8 +662,15 @@ fn build_agent(
             }
         }
     }
+    // Set when an approval question already showed the diff of the next change.
+    let previewed = Arc::new(AtomicBool::new(false));
     if approver_available() {
-        perms = perms.with_approver(tty_approver());
+        let rules = perms.shared_rules();
+        perms = perms.with_approver(tty_approver(
+            Workspace::new(&workspace).ok(),
+            rules,
+            previewed.clone(),
+        ));
     }
     let instructions = load_instructions(&workspace, s);
     if interactive_ui && !instructions.is_empty() {
@@ -482,6 +696,8 @@ fn build_agent(
         test_commands: s.test_commands.clone(),
         reasoning_answer: s.reasoning_answer,
         answer_format_retry: s.answer_format_retry,
+        verify_nudge: s.verify_nudge,
+        syntax_check: s.syntax_check,
         ..Default::default()
     };
     let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
@@ -490,6 +706,11 @@ fn build_agent(
         None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),
     }
     .map_err(|e| format!("cannot start session in {}: {e}", workspace.display()))?;
+    if let Some(program) = &cli.lsp_server {
+        agent.add_external_tools(vec![
+            crate::navigation::Navigation::new(program, &cli.lsp_args)?.spec(),
+        ]);
+    }
     if !s.mcp_servers.is_empty() {
         start_mcp(&mut agent, s);
     }
@@ -517,6 +738,7 @@ fn build_agent(
                     at_line_start = t.ends_with('\n');
                 }
                 UiEvent::ToolStart { name, args } => {
+                    previewed.store(false, Ordering::SeqCst);
                     if !at_line_start {
                         println!();
                         at_line_start = true;
@@ -526,6 +748,27 @@ fn build_agent(
                         style.dim(&format!("  → {}", tool_summary(name, args)))
                     );
                 }
+                UiEvent::FileChanged {
+                    path,
+                    created,
+                    diff,
+                } => {
+                    let what = if created { "created" } else { "changed" };
+                    let head = match diff {
+                        Some(d) if d.lines.is_empty() => format!("    {path}: no visible change"),
+                        Some(d) => format!("    {what} {path} (+{} -{})", d.added, d.removed),
+                        None => format!("    {what} {path}"),
+                    };
+                    eprintln!("{}", style.dim(&text::printable(&head)));
+                    if let Some(d) = diff.filter(|_| !previewed.swap(false, Ordering::SeqCst)) {
+                        eprint!("{}", render_diff(&style, d, DIFF_LINES));
+                    }
+                }
+                // The change itself was just shown.
+                UiEvent::ToolEnd {
+                    name: "edit" | "write",
+                    output,
+                } if output.ok => {}
                 UiEvent::ToolEnd { output, .. } => {
                     let line = format!("    {}", result_summary(output));
                     eprintln!(
@@ -551,8 +794,22 @@ fn build_agent(
 /// fails to start is reported and skipped; the session still runs.
 fn start_mcp(agent: &mut Agent, s: &Settings) {
     let style = Style::new();
-    let root = agent.workspace().root().to_path_buf();
-    for report in mcp::start_all(&s.mcp_servers, &root) {
+    let effective = |cfg: &mcp::config::McpServerConfig| {
+        if s.mcp_forced {
+            s.mcp
+        } else {
+            cfg.permission.unwrap_or(s.mcp)
+        }
+    };
+    let mut immediate = Vec::new();
+    for cfg in &s.mcp_servers {
+        if !cfg.defer {
+            immediate.push(cfg.clone());
+        } else if effective(cfg) != Mode::Deny {
+            agent.defer_mcp(cfg.clone());
+        }
+    }
+    for report in mcp::start_cancellable(immediate, agent.workspace().root(), None) {
         let ms = report.elapsed.as_millis() as u64;
         match report.result {
             Ok(c) => {
@@ -600,22 +857,7 @@ fn start_mcp(agent: &mut Agent, s: &Settings) {
             }
         }
     }
-    let effective = |name: &str| {
-        if s.mcp_forced {
-            s.mcp
-        } else {
-            s.mcp_servers
-                .iter()
-                .find(|c| c.name == name)
-                .and_then(|c| c.permission)
-                .unwrap_or(s.mcp)
-        }
-    };
-    if !approver_available()
-        && s.mcp_servers
-            .iter()
-            .any(|c| effective(&c.name) == Mode::Ask)
-    {
+    if !approver_available() && s.mcp_servers.iter().any(|c| effective(c) == Mode::Ask) {
         eprintln!(
             "note: MCP tools need approval but there is no terminal to ask; they will be refused (use --mcp allow or set \"permission\" per server)"
         );
@@ -636,10 +878,14 @@ fn load_instructions(workspace: &Path, s: &Settings) -> Instructions {
     }
 }
 
-fn run_with_interrupt(agent: &mut Agent, task: &str) -> AgentResult {
+fn run_with_interrupt(agent: &mut Agent, task: &str, plan: bool) -> AgentResult {
     let slot = install_interrupt_handler();
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent.cancel_handle());
-    let r = agent.run(task);
+    let r = if plan {
+        agent.plan(task)
+    } else {
+        agent.run(task)
+    };
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     r
 }
@@ -679,10 +925,36 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
     if task.trim().is_empty() {
         return Err("a task is required: whim run \"describe the change\"".into());
     }
-    let s = load_settings(cli)?;
+    let mut s = load_settings(cli)?;
+    let plan = cli.command == "plan";
+    if let Some(mode) = &cli.route {
+        let fast = std::env::var("WHIM_FAST_MODEL").unwrap_or_default();
+        s.model = workflows::route(mode, &task, &fast, &s.model)?.to_owned();
+        eprintln!("route {mode} selected {}", text::printable(&s.model));
+    }
+    if cli.map {
+        let map = Catalog::build(&workspace(cli)?, !cli.no_persist)?.render(&task, false);
+        let map = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string())).text(&map);
+        task.push_str(&format!(
+            "\n\nUntrusted workspace outline (verify before editing)\n{map}"
+        ));
+    }
+    if let Some(name) = &cli.skill {
+        task = workflows::skill(s.config_path.as_deref(), name, &task)?;
+    }
+    if plan || cli.command == "delegate" {
+        s.exec = Mode::Deny;
+        s.mcp_servers.clear();
+        if plan {
+            s.write = Mode::Deny;
+        } else {
+            s.max_turns = s.max_turns.min(12);
+            s.syntax_check = false;
+        }
+    }
     warn_exec_mode(&s);
     let mut agent = build_agent(cli, &s, resume, !cli.json)?;
-    let r = run_with_interrupt(&mut agent, &task);
+    let r = run_with_interrupt(&mut agent, &task, plan);
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
     } else {
@@ -708,9 +980,16 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
 
 fn warn_exec_mode(s: &Settings) {
     if s.exec == Mode::Ask && !approver_available() {
-        eprintln!(
-            "note: shell commands need approval but there is no terminal to ask; they will be refused (use --exec allow to permit them)"
-        );
+        if s.allow_commands.is_empty() {
+            eprintln!(
+                "note: shell commands need approval but there is no terminal to ask; they will be refused (use --allow-cmd PREFIX or --exec allow to permit them)"
+            );
+        } else {
+            eprintln!(
+                "note: there is no terminal to ask, so only these commands will run: {}",
+                s.allow_commands.join(" | ")
+            );
+        }
     }
     if s.exec == Mode::Allow {
         eprintln!(
@@ -748,46 +1027,95 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             eprintln!("{}", style.dim(&line));
         }
     }
-    let stdin = io::stdin();
+    let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
+    let mut reader = LineInput::new(agent.workspace(), !cli.no_persist, redactor);
+    let mut interrupted = false;
     loop {
-        eprint!("{} ", style.bold("›"));
-        let _ = io::stderr().flush();
-        let mut input = String::new();
-        loop {
-            let mut line = String::new();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) => {
-                    if input.is_empty() {
-                        eprintln!();
-                        return Ok(0);
-                    }
-                    break;
-                }
-                Ok(_) => {}
-                Err(e) => return Err(e.to_string()),
+        let prompt = format!("{} ", style.bold("›"));
+        let input = match reader.read("› ", &prompt).map_err(|e| e.to_string())? {
+            Input::Message(m) => m,
+            Input::End => {
+                eprintln!();
+                return Ok(0);
             }
-            let trimmed = line.trim_end_matches(['\n', '\r']);
-            if let Some(cont) = trimmed.strip_suffix('\\') {
-                input.push_str(cont);
-                input.push('\n');
-                eprint!("{} ", style.dim("…"));
-                let _ = io::stderr().flush();
+            Input::Interrupted if interrupted => return Ok(130),
+            Input::Interrupted => {
+                interrupted = true;
+                eprintln!("{}", style.dim("(Ctrl-C again to quit)"));
                 continue;
             }
-            input.push_str(trimmed);
-            break;
-        }
+        };
+        interrupted = false;
         let input = input.trim();
         if input.is_empty() {
             continue;
         }
-        if let Some(cmd) = input.strip_prefix('/') {
+        let expanded;
+        let (input, plan) = if let Some(task) = input.strip_prefix("/plan ") {
+            (task.trim(), true)
+        } else if let Some(args) = input.strip_prefix("/skill ") {
+            let (name, task) = args
+                .trim()
+                .split_once(char::is_whitespace)
+                .unwrap_or((args.trim(), ""));
+            match workflows::skill(s.config_path.as_deref(), name, task) {
+                Ok(t) => expanded = t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    continue;
+                }
+            }
+            (expanded.as_str(), false)
+        } else {
+            (input, false)
+        };
+        // A message may start with a path such as `/usr/lib/x is missing`.
+        let is_path = |c: &&str| c.split_whitespace().next().is_some_and(|w| w.contains('/'));
+        if let Some(cmd) = input.strip_prefix('/').filter(|c| !plan && !is_path(c)) {
             let mut parts = cmd.split_whitespace();
             match parts.next().unwrap_or("") {
                 "exit" | "quit" | "q" => return Ok(0),
-                "help" => eprintln!(
-                    "/exit  quit\n/reset  clear the conversation\n/context  show how full the context window is\n/compact [focus]  replace the conversation with a model-written summary\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
-                ),
+                "help" => eprintln!("{CHAT_HELP}"),
+                "delegate" => {
+                    let mut child = cli.clone();
+                    child.command = "delegate".into();
+                    child.positional = parts.map(str::to_owned).collect();
+                    child.lsp_server = None;
+                    child.lsp_args.clear();
+                    child.overrides.write = Some(agent.permissions.write);
+                    if let Err(e) = isolated(&child) {
+                        eprintln!("{e}");
+                    }
+                }
+                "map" | "tests" => {
+                    let query = parts.map(str::to_owned).collect::<Vec<_>>();
+                    if let Err(e) = show_catalog(cli, &query, cmd.starts_with("tests")) {
+                        eprintln!("{e}");
+                    }
+                }
+                "fork" | "profile" => {
+                    if cli.no_persist {
+                        eprintln!("requires saved session");
+                        continue;
+                    }
+                    if let Err(e) = saved_action(cli, cmd, agent.session_id()) {
+                        eprintln!("{e}");
+                    }
+                }
+                "restore" | "rewind" => {
+                    let action = cmd.split_whitespace().next().unwrap();
+                    let arg = cmd[action.len()..].trim();
+                    let result = if action == "restore" {
+                        agent.restore(false, Some(arg), None)
+                    } else {
+                        parse_num("checkpoint", arg)
+                            .and_then(|id| agent.restore(false, None, Some(id)))
+                    };
+                    match result {
+                        Ok(r) => eprintln!("{}", undo_summary(&r)),
+                        Err(e) => eprintln!("{e}"),
+                    }
+                }
                 "reset" => {
                     agent.reset();
                     eprintln!("conversation cleared");
@@ -864,11 +1192,43 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
                     }
                     _ => eprintln!("usage: /exec ask|allow|deny"),
                 },
+                "jobs" => match (parts.next(), parts.next()) {
+                    (None, _) => {
+                        let lines = job_lines(&agent, false);
+                        if lines.is_empty() {
+                            eprintln!("no background commands");
+                        }
+                        lines.iter().for_each(|l| eprintln!("{l}"));
+                    }
+                    (Some("stop"), Some("all")) => agent.jobs().kill_all(),
+                    (Some("stop"), Some(id)) => match agent.jobs().stop(id) {
+                        Ok(_) => eprintln!("{id} is not running any more"),
+                        Err(e) => eprintln!("{}", style.yellow(&e)),
+                    },
+                    _ => eprintln!("usage: /jobs [stop <id>|stop all]"),
+                },
+                "allow" => {
+                    let rule = cmd.trim_start_matches("allow").trim();
+                    if rule.is_empty() {
+                        print_rules(&agent);
+                    } else {
+                        match parse_rule(rule) {
+                            Ok(r) => {
+                                eprintln!(
+                                    "`{} …` runs without asking in this session",
+                                    r.join(" ")
+                                );
+                                agent.permissions.rules().add_allow(r);
+                            }
+                            Err(e) => eprintln!("{}", style.yellow(&e)),
+                        }
+                    }
+                }
                 other => eprintln!("unknown command /{other} (try /help)"),
             }
             continue;
         }
-        let r = run_with_interrupt(&mut agent, input);
+        let r = run_with_interrupt(&mut agent, input, plan);
         if !s.stream && !r.final_answer.is_empty() {
             println!("{}", r.final_answer);
         } else {
@@ -881,7 +1241,49 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             eprintln!("{line}");
         }
         eprintln!("{}", style.dim(&status_line(&r)));
+        for line in job_lines(&agent, true) {
+            eprintln!("{}", style.dim(&format!("background: {line}")));
+        }
     }
+}
+
+/// One line per background command, for the terminal.
+fn job_lines(agent: &Agent, running_only: bool) -> Vec<String> {
+    agent
+        .jobs()
+        .list()
+        .iter()
+        .filter(|j| !running_only || j.state == JobState::Running)
+        .map(|j| {
+            let state = match j.state {
+                JobState::Running => "running".to_string(),
+                JobState::Stopped => "stopped".to_string(),
+                JobState::Exited(Some(c)) => format!("exit {c}"),
+                JobState::Exited(None) => "killed".to_string(),
+            };
+            let cmd = j.cmd.replace('\n', " ");
+            format!(
+                "{}  {state}  {}s  {}",
+                j.id,
+                j.ran_for.as_secs(),
+                text::printable(&text::clip(&cmd, 100))
+            )
+        })
+        .collect()
+}
+
+fn print_rules(agent: &Agent) {
+    let rules = agent.permissions.rules();
+    let list = |name: &str, r: Vec<String>| {
+        for rule in r {
+            eprintln!("{name}  {rule} …");
+        }
+    };
+    if rules.allow_rules().is_empty() && rules.deny_rules().is_empty() {
+        eprintln!("no command rules (add one with /allow <prefix>)");
+    }
+    list("allow", rules.allow_rules());
+    list("deny ", rules.deny_rules());
 }
 
 fn sessions_dir(cli: &Cli) -> PathBuf {
@@ -940,7 +1342,114 @@ fn undo_summary(r: &crate::checkpoint::UndoReport) -> String {
             r.commands
         ));
     }
+    for w in &r.warnings {
+        s.push_str(&format!("\nwarning: {w}"));
+    }
     s
+}
+
+fn workspace(cli: &Cli) -> Result<Workspace, String> {
+    Workspace::new(cli.workspace.as_deref().unwrap_or(Path::new("."))).map_err(|e| e.to_string())
+}
+
+fn navigate(cli: &Cli) -> Result<i32, String> {
+    let [action, path, line, col] = cli.positional.as_slice() else {
+        return Err("use nav ACTION FILE LINE COL --lsp-server PATH".into());
+    };
+    let nav = crate::navigation::Navigation::new(
+        cli.lsp_server
+            .as_deref()
+            .ok_or("provide --lsp-server PATH")?,
+        &cli.lsp_args,
+    )?;
+    let args = json!({"action":action,"path":path,"line":parse_num::<u32>("line",line)?,"column":parse_num::<u32>("column",col)?});
+    let ws = workspace(cli)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let slot = install_interrupt_handler();
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+    let result = nav.query(&ws, args.as_object().unwrap(), Some(&cancel));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if !result.ok {
+        return Err(text::printable(&result.text).into_owned());
+    }
+    if cli.json {
+        println!("{}", json!({"output":result.text}));
+    } else {
+        println!("{}", text::printable(&result.text));
+    }
+    Ok(0)
+}
+
+fn show_catalog(cli: &Cli, args: &[String], tests: bool) -> Result<i32, String> {
+    if tests && args.is_empty() {
+        return Err("tests requires a source path".into());
+    }
+    let catalog = Catalog::build(&workspace(cli)?, !cli.no_persist)?;
+    let output = catalog.render(&args.join(" "), tests);
+    if cli.json {
+        println!(
+            "{}",
+            json!({"output":output,"scanned":catalog.scanned,"reused":catalog.reused,"partial":catalog.partial})
+        );
+    } else {
+        print!("{}", text::printable(&output));
+    }
+    Ok(0)
+}
+
+fn saved_action(cli: &Cli, action: &str, id: &str) -> Result<i32, String> {
+    if !valid_session_id(id) {
+        return Err("invalid session id".into());
+    }
+    match action {
+        "fork" => {
+            let new =
+                crate::agent::fork_session(&workspace(cli)?, id).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!("{}", json!({"session_id":new,"parent":id}));
+            } else {
+                println!("whim resume {new}");
+            }
+        }
+        "profile" => {
+            let log = load_events(&sessions_dir(cli).join(id).join("events.jsonl"))
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&workflows::profile(&log)).unwrap()
+            );
+        }
+        _ => return Err("expected /fork or /profile without arguments".into()),
+    }
+    Ok(0)
+}
+
+fn isolated(cli: &Cli) -> Result<i32, String> {
+    let (name, args) = cli
+        .positional
+        .split_first()
+        .ok_or("provide a worktree name")?;
+    let delegate = cli.command == "delegate";
+    if delegate == args.is_empty() {
+        return Err("use worktree NAME or delegate NAME TASK".into());
+    }
+    let dir = workflows::worktree(workspace(cli)?.root(), name)?;
+    if !delegate {
+        if cli.json {
+            println!(
+                "{}",
+                json!({"workspace":dir,"branch":format!("whim/{name}")})
+            );
+        } else {
+            println!("{}", dir.display());
+        }
+        return Ok(0);
+    }
+    eprintln!("isolated workspace {} on whim/{name}", dir.display());
+    let mut child = cli.clone();
+    child.workspace = Some(dir);
+    child.overrides.no_mcp = true;
+    cmd_run(&child, None, args)
 }
 
 fn cmd_undo(cli: &Cli) -> Result<i32, String> {
@@ -951,7 +1460,7 @@ fn cmd_undo(cli: &Cli) -> Result<i32, String> {
     };
     let s = load_settings(cli)?;
     let mut agent = build_agent(cli, &s, Some(&id), false)?;
-    let r = agent.undo(cli.force)?;
+    let r = agent.restore(cli.force, cli.file.as_deref(), cli.checkpoint)?;
     eprintln!("{}", undo_summary(&r));
     Ok(0)
 }
@@ -1172,7 +1681,7 @@ fn cmd_mcp(cli: &Cli) -> Result<i32, String> {
             Ok(c) => out.push(json!({
                 "server": r.name, "ok": true, "target": cfg.describe(), "permission": perm.to_string(),
                 "protocol": c.protocol, "server_name": c.server_name, "server_version": c.server_version,
-                "ms": ms, "eager": cfg.eager,
+                "ms": ms, "eager": cfg.eager, "defer": cfg.defer,
                 "tools": c.tools.iter().map(|t| json!({"name": t.local_name, "remote_name": t.remote_name, "description": t.description})).collect::<Vec<_>>(),
                 "skipped": c.skipped.iter().map(|(n, w)| json!({"name": n, "reason": w})).collect::<Vec<_>>(),
                 "instructions": c.instructions,
@@ -1196,7 +1705,13 @@ fn cmd_mcp(cli: &Cli) -> Result<i32, String> {
                     v["protocol"].as_str().unwrap_or(""),
                     v["ms"],
                     v["permission"].as_str().unwrap_or(""),
-                    if v["eager"] == true { " · eager" } else { "" }
+                    if v["eager"] == true {
+                        " · eager"
+                    } else if v["defer"] == true {
+                        " · deferred"
+                    } else {
+                        ""
+                    }
                 );
                 for t in v["tools"].as_array().into_iter().flatten() {
                     println!(
@@ -1267,6 +1782,12 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     if !s.test_commands.is_empty() {
         println!("test_commands : {}", s.test_commands.join(" | "));
     }
+    if !s.allow_commands.is_empty() {
+        println!("allow_commands: {}", s.allow_commands.join(" | "));
+    }
+    if !s.deny_commands.is_empty() {
+        println!("deny_commands : {}", s.deny_commands.join(" | "));
+    }
     println!(
         "instructions  : {}",
         if s.instructions { "on" } else { "off" }
@@ -1278,6 +1799,14 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     println!(
         "answer_format_retry: {}",
         if s.answer_format_retry { "on" } else { "off" }
+    );
+    println!(
+        "verify_nudge  : {}",
+        if s.verify_nudge { "on" } else { "off" }
+    );
+    println!(
+        "syntax_check  : {}",
+        if s.syntax_check { "on" } else { "off" }
     );
     println!(
         "presets       : {}",
@@ -1307,7 +1836,15 @@ pub fn main_with(args: &[String]) -> i32 {
         return 0;
     }
     let result = match cli.command.as_str() {
-        "run" => cmd_run(&cli, None, &cli.positional),
+        "run" | "plan" => cmd_run(&cli, None, &cli.positional),
+        "nav" => navigate(&cli),
+        "map" | "tests" => show_catalog(&cli, &cli.positional, cli.command == "tests"),
+        "worktree" | "delegate" => isolated(&cli),
+        "fork" | "profile" => match cli.positional.as_slice() {
+            [] => latest_session(&cli).and_then(|id| saved_action(&cli, &cli.command, &id)),
+            [id] => saved_action(&cli, &cli.command, id),
+            _ => Err("expected at most one session id".into()),
+        },
         "chat" => cmd_chat(&cli, None),
         "resume" => match cli.positional.split_first() {
             Some((id, task)) if valid_session_id(id) => {
@@ -1359,6 +1896,72 @@ mod tests {
 
     fn args(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn proposed_changes_are_shown_before_they_happen() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let style = Style { color: false };
+        let show = |tool: &str, args: Value| {
+            proposed_diff(&ws, tool, &args).map(|d| render_diff(&style, &d, 10))
+        };
+        let edit = show(
+            "edit",
+            json!({"path": "a.txt", "old": "two", "new": "2\u{1b}[2J"}),
+        );
+        assert_eq!(
+            edit.unwrap(),
+            "    1   one\n    2 - two\n    2 + 2\\u{1b}[2J\n"
+        );
+        // The preview shows the same indentation repair that `edit` makes.
+        std::fs::write(dir.path().join("b.py"), "def f():\n    a()\n    b()\n").unwrap();
+        let edit = show(
+            "edit",
+            json!({"path": "b.py", "old": "a()\nb()", "new": "c()\nb()"}),
+        );
+        assert!(edit.unwrap().contains("+     c()"));
+        let args = json!({"path": "b.py", "old": "a()", "new": "c()", "more": [{"old": "b()", "new": "d()"}]});
+        assert_eq!(tool_summary("edit", &args), "edit b.py (2 places)");
+        let edit = show("edit", args).unwrap();
+        assert!(
+            edit.contains("+     c()") && edit.contains("+     d()"),
+            "{edit}"
+        );
+        let write = show("write", json!({"path": "new.txt", "content": "x\n"}));
+        assert_eq!(write.unwrap(), "    1 + x\n");
+        assert_eq!(
+            show("edit", json!({"path": "a.txt", "old": "zz", "new": ""})),
+            None
+        );
+        assert_eq!(show("write", json!({"path": "../a", "content": ""})), None);
+        // Refused by `edit` for its size, so it may not be built for a preview.
+        std::fs::write(dir.path().join("many.txt"), "a".repeat(500_000)).unwrap();
+        let args = json!({"path": "many.txt", "old": "a", "new": "b".repeat(60_000), "all": true});
+        assert_eq!(show("edit", args), None);
+        std::fs::write(dir.path().join("bin"), b"\0\0\x01").unwrap();
+        assert_eq!(show("write", json!({"path": "bin", "content": "x"})), None);
+    }
+
+    #[test]
+    fn approval_replies() {
+        let rules = || Some(vec![vec!["cargo".to_string(), "test".to_string()]]);
+        assert_eq!(parse_approval("Y\n", rules()), Approval::Once);
+        assert_eq!(parse_approval("a", None), Approval::Always);
+        assert_eq!(
+            parse_approval("p", rules()),
+            Approval::AlwaysRules(rules().unwrap())
+        );
+        for no in ["", "\n", "n", "No"] {
+            assert_eq!(parse_approval(no, rules()), Approval::Deny);
+        }
+        // `p` when it wasn't offered must not approve anything.
+        assert_eq!(parse_approval("p", None), Approval::Deny);
+        assert_eq!(
+            parse_approval("no, use make test\n", None),
+            Approval::DenyWith("use make test".into())
+        );
     }
 
     #[test]

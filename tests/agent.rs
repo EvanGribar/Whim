@@ -175,7 +175,10 @@ fn success_claim_without_tests_is_reported_unverified() {
     let mut a = agent(
         dir.path(),
         &p,
-        AgentConfig::default(),
+        AgentConfig {
+            verify_nudge: false,
+            ..Default::default()
+        },
         PermissionPolicy::allow_all(),
     );
     let r = a.run("change old to new");
@@ -195,6 +198,96 @@ fn success_claim_without_tests_is_reported_unverified() {
     );
     let r = a.run("what does a.txt say?");
     assert_eq!(r.verification.status, VerificationStatus::NoChanges);
+}
+
+#[cfg(unix)]
+fn edit_a(id: &str, old: &str, new: &str) -> ModelResponse {
+    tool_response(vec![call(
+        id,
+        "edit",
+        json!({"path": "a.txt", "old": old, "new": new}),
+    )])
+}
+
+#[cfg(unix)]
+#[test]
+fn untested_changes_get_one_request_for_a_test_run() {
+    let run_check = |id| tool_response(vec![call(id, "exec", json!({"cmd": "sh check.sh"}))]);
+    let start = |replies: Vec<ModelResponse>, nudge: bool, perms: PermissionPolicy| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+        fs::write(dir.path().join("check.sh"), "grep -q good a.txt\n").unwrap();
+        let p = ScriptedProvider::new(replies);
+        let cfg = AgentConfig {
+            test_commands: vec!["sh check.sh".into()],
+            verify_nudge: nudge,
+            ..Default::default()
+        };
+        let r = agent(dir.path(), &p, cfg, perms).run("fix it");
+        let asked = p.requests.lock().unwrap().iter().any(|(msgs, _)| {
+            msgs.iter().any(|m| {
+                m.role == Role::User && m.content.as_deref().unwrap_or("").contains("no test ran")
+            })
+        });
+        (r, asked)
+    };
+
+    // The check fails, the model fixes the file, and the new answer counts.
+    let (r, asked) = start(
+        vec![
+            edit_a("e1", "old", "bad"),
+            text_response("done"),
+            run_check("t1"),
+            edit_a("e2", "bad", "good"),
+            run_check("t2"),
+            text_response("done, and tested"),
+        ],
+        true,
+        PermissionPolicy::allow_all(),
+    );
+    assert!(asked);
+    assert_eq!(r.final_answer, "done, and tested");
+    assert_eq!(r.verification.status, VerificationStatus::Verified);
+
+    // Asked only once, even if the model declines.
+    let (r, asked) = start(
+        vec![
+            edit_a("e1", "old", "new"),
+            text_response("done"),
+            text_response("nothing to run"),
+        ],
+        true,
+        PermissionPolicy::allow_all(),
+    );
+    assert!(asked);
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.final_answer, "nothing to run");
+
+    // A provider failure on the extra request does not undo a finished task.
+    let (r, asked) = start(
+        vec![edit_a("e1", "old", "new"), text_response("done")],
+        true,
+        PermissionPolicy::allow_all(),
+    );
+    assert!(asked);
+    assert_eq!(
+        (r.status, r.final_answer.as_str()),
+        (Status::Completed, "done")
+    );
+
+    // Not asked when switched off, or when commands are not permitted.
+    for (nudge, perms) in [
+        (false, PermissionPolicy::allow_all()),
+        (true, PermissionPolicy::default()),
+    ] {
+        let (r, asked) = start(
+            vec![edit_a("e1", "old", "new"), text_response("done")],
+            nudge,
+            perms,
+        );
+        assert!(!asked);
+        assert_eq!(r.final_answer, "done");
+    }
 }
 
 #[cfg(unix)]
@@ -311,22 +404,18 @@ fn progressive_discovery_through_provider_requests() {
 }
 
 #[test]
-fn spilled_output_activates_read_obs_and_is_retrievable() {
+fn spilled_output_is_read_back_without_changing_the_tools() {
     let dir = tempfile::tempdir().unwrap();
     let big: String = (1..=400)
         .map(|i| format!("row {i:04} {}\n", "z".repeat(20)))
         .collect();
     fs::write(dir.path().join("big.txt"), &big).unwrap();
     let p = ScriptedProvider::new(vec![
-        tool_response(vec![call(
-            "c1",
-            "read",
-            json!({"path": "big.txt", "start": 1, "end": 400}),
-        )]),
+        tool_response(vec![call("c1", "find", json!({"pattern": "row"}))]),
         tool_response(vec![call(
             "c2",
-            "read_obs",
-            json!({"id": "obs_0001", "start": 300, "end": 301}),
+            "read",
+            json!({"path": "obs_0001", "start": 50, "end": 60}),
         )]),
         text_response("done"),
     ]);
@@ -336,7 +425,8 @@ fn spilled_output_activates_read_obs_and_is_retrievable() {
     };
     let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
     assert_eq!(a.run("read it").status, Status::Completed);
-    assert!(p.tool_names(1).contains(&"read_obs".to_string()));
+    // A changed tool list would cost the server its cached prompt prefix.
+    assert_eq!(p.tool_names(1), p.tool_names(0));
     let reqs = p.requests.lock().unwrap();
     let spilled = reqs[1].0.last().unwrap().content.clone().unwrap();
     assert!(
@@ -345,7 +435,98 @@ fn spilled_output_activates_read_obs_and_is_retrievable() {
         spilled.len()
     );
     let reread = reqs[2].0.last().unwrap().content.clone().unwrap();
-    assert!(reread.contains("row 0299"), "{reread}");
+    assert!(reread.contains("row 0055"), "{reread}");
+}
+
+/// Three files of about 5 KB each: over the generic inline limit, under one page.
+fn write_modules(dir: &std::path::Path) {
+    for name in ["a.py", "b.py", "c.py"] {
+        let body: String = (1..=120)
+            .map(|i| format!("{name} line {i:04} {}\n", "x".repeat(24)))
+            .collect();
+        fs::write(dir.join(name), body).unwrap();
+    }
+}
+
+#[test]
+fn a_page_of_source_reaches_the_model_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    write_modules(dir.path());
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call("c1", "read", json!({"path": "a.py"}))]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    assert_eq!(a.run("read it").status, Status::Completed);
+    let reqs = p.requests.lock().unwrap();
+    let seen = reqs[1].0.last().unwrap().content.clone().unwrap();
+    assert!(seen.len() > AgentConfig::default().inline_obs_limit);
+    for i in 1..=120 {
+        assert!(seen.contains(&format!("a.py line {i:04}")), "line {i}");
+    }
+    assert!(!seen.contains("obs_0001"), "{seen}");
+}
+
+#[test]
+fn long_reads_page_at_a_line_boundary_that_fits_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let body: String = (1..=200)
+        .map(|i| format!("row {i:04} {}\n", "z".repeat(90)))
+        .collect();
+    fs::write(dir.path().join("wide.txt"), body).unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![call(
+            "c1",
+            "read",
+            json!({"path": "wide.txt", "start": 1, "end": 200}),
+        )]),
+        text_response("done"),
+    ]);
+    let cfg = AgentConfig::default();
+    let page = cfg.budget.max_tokens / 2;
+    let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
+    a.run("read it");
+    let reqs = p.requests.lock().unwrap();
+    let seen = reqs[1].0.last().unwrap().content.clone().unwrap();
+    assert!(seen.len() <= page + 100, "{}", seen.len());
+    let last = seen.lines().filter(|l| l.contains(": row ")).count();
+    assert!(seen.contains(&format!("row {last:04}")), "{seen}");
+    assert!(
+        seen.ends_with(&format!("pass start={})", last + 1)),
+        "{seen}"
+    );
+}
+
+#[test]
+fn many_reads_in_one_turn_cannot_fill_the_context() {
+    let dir = tempfile::tempdir().unwrap();
+    write_modules(dir.path());
+    let reads = ["a.py", "b.py", "c.py"]
+        .iter()
+        .map(|f| call(f, "read", json!({"path": f})))
+        .collect();
+    let p = ScriptedProvider::new(vec![
+        tool_response(reads),
+        tool_response(vec![call("again", "read", json!({"path": "c.py"}))]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    a.run("read them");
+    let reqs = p.requests.lock().unwrap();
+    let texts = tool_texts(&reqs[2].0);
+    let spilled: Vec<bool> = texts.iter().map(|(_, t)| t.contains("obs_0")).collect();
+    // The third read of the turn exceeds the allowance; the next turn starts fresh.
+    assert_eq!(spilled, [false, false, true, false]);
 }
 
 #[test]
@@ -416,7 +597,8 @@ fn provider_errors_and_truncation_are_distinct_statuses() {
 
     let mut cut = text_response("The answer is");
     cut.finish_reason = "length".into();
-    let p = ScriptedProvider::new(vec![cut]);
+    // The model is asked to continue a cut-off reply up to three times.
+    let p = ScriptedProvider::new(vec![cut; 4]);
     let mut a = agent(
         dir.path(),
         &p,
@@ -658,6 +840,72 @@ fn conversation_continues_across_runs() {
     );
 }
 
+fn thinking_call(id: &str, path: &str, thought: &str) -> ModelResponse {
+    ModelResponse {
+        reasoning: thought.into(),
+        ..tool_response(vec![call(id, "read", json!({"path": path}))])
+    }
+}
+
+fn reasoning_seen(p: &ScriptedProvider, request: usize) -> Vec<String> {
+    p.requests.lock().unwrap()[request]
+        .0
+        .iter()
+        .filter_map(|m| m.reasoning.as_ref().map(|r| r.text().to_string()))
+        .collect()
+}
+
+#[test]
+fn reasoning_returns_with_tool_results_until_the_task_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        thinking_call("c1", ".", "first the token sk-secret-123456"),
+        thinking_call("c2", ".", "then this"),
+        text_response("done"),
+        text_response("next"),
+    ]);
+    let mut a = Agent::new(
+        dir.path(),
+        Box::new(p.clone()),
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+        Redactor::new(vec!["sk-secret-123456".into()]),
+    )
+    .unwrap();
+    a.run("go");
+    let seen = reasoning_seen(&p, 2);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].starts_with("first the token") && !seen[0].contains("sk-secret"));
+    assert_eq!(seen[1], "then this");
+    // A new task starts without the old scratch work.
+    a.run("something else");
+    assert!(reasoning_seen(&p, 3).is_empty());
+}
+
+#[test]
+fn a_provider_that_refuses_reasoning_gets_the_request_again_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::with_results(vec![
+        Ok(thinking_call("c1", ".", "one")),
+        Err(ProviderError::Http {
+            status: 400,
+            detail: "unknown field: reasoning_content".into(),
+        }),
+        Ok(thinking_call("c2", ".", "two")),
+        Ok(text_response("done")),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    assert_eq!(a.run("go").status, Status::Completed);
+    assert_eq!(reasoning_seen(&p, 1), ["one"]);
+    assert!(reasoning_seen(&p, 2).is_empty());
+    assert!(reasoning_seen(&p, 3).is_empty());
+}
+
 fn reasoning_only(text: &str, finish: &str) -> ModelResponse {
     ModelResponse {
         reasoning: text.into(),
@@ -725,7 +973,11 @@ fn final_answer_falls_back_to_reasoning_when_content_is_empty() {
 #[test]
 fn reasoning_cut_off_by_max_tokens_is_not_an_answer() {
     let dir = tempfile::tempdir().unwrap();
-    let p = ScriptedProvider::new(vec![reasoning_only("Let me think about", "length")]);
+    let p = ScriptedProvider::new(
+        (0..4)
+            .map(|_| reasoning_only("Let me think about", "length"))
+            .collect(),
+    );
     let mut a = agent(
         dir.path(),
         &p,
@@ -1200,6 +1452,50 @@ fn no_restatement_when_not_needed_or_disabled() {
 }
 
 #[test]
+fn an_edit_that_breaks_a_file_says_so_in_its_result() {
+    let edit = |id, old, new| {
+        tool_response(vec![call(
+            id,
+            "edit",
+            json!({"path": "a.json", "old": old, "new": new}),
+        )])
+    };
+    for on in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.json"), "{\"a\": 1}\n").unwrap();
+        let p = ScriptedProvider::new(vec![
+            edit("e1", "1}", "1,}"),
+            edit("e2", "1,}", "2}"),
+            text_response("done"),
+        ]);
+        let cfg = AgentConfig {
+            syntax_check: on,
+            verify_nudge: false,
+            ..Default::default()
+        };
+        let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
+        let r = a.run("set a to 2");
+        assert_eq!(r.status, Status::Completed);
+        // Parsing is not a test.
+        assert_eq!(r.verification.status, VerificationStatus::Unverified);
+        let reqs = p.requests.lock().unwrap();
+        let result = |i: usize| reqs[i].0.last().unwrap().content.clone().unwrap();
+        assert_eq!(
+            result(1).contains("does not parse now"),
+            on,
+            "{}",
+            result(1)
+        );
+        assert_eq!(result(2).contains("parses again"), on, "{}", result(2));
+        let logged = run_events(&r)
+            .iter()
+            .filter(|e| e["type"] == "syntax_check")
+            .count();
+        assert_eq!(logged, if on { 2 } else { 0 });
+    }
+}
+
+#[test]
 fn undo_covers_only_writes_that_happened_in_memory_sessions_too() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.txt"), "v0\n").unwrap();
@@ -1328,8 +1624,7 @@ fn long_session_stays_within_the_context_budget() {
             .as_deref()
             .is_some_and(|c| c.starts_with(whim::context::ELIDED_MARKER))
     }));
-    let tools = &reqs.last().unwrap().1;
-    assert!(tools.iter().any(|s| s["function"]["name"] == "read_obs"));
+    assert_eq!(reqs.last().unwrap().1, reqs[0].1, "tools stay the same");
     assert_tool_calls_answered(last);
 }
 
@@ -1447,7 +1742,7 @@ fn summarize_history_replaces_the_conversation_and_keeps_a_record() {
     assert_eq!(a.messages().len(), 2);
     let summary = a.messages()[1].content.clone().unwrap();
     assert!(summary.starts_with(whim::agent::SUMMARY_MARKER));
-    assert!(summary.contains("it says alpha") && summary.contains("read_obs id="));
+    assert!(summary.contains("it says alpha") && summary.contains("read path=obs_"));
 
     // The next task joins the summary message so roles keep alternating.
     assert_eq!(a.run("and now?").final_answer, "next answer");
@@ -1457,12 +1752,7 @@ fn summarize_history_replaces_the_conversation_and_keeps_a_record() {
     assert_eq!(last[1].role, Role::User);
     let joined = last[1].content.as_deref().unwrap();
     assert!(joined.contains("it says alpha") && joined.ends_with("and now?"));
-    assert!(
-        reqs[3]
-            .1
-            .iter()
-            .any(|s| s["function"]["name"] == "read_obs")
-    );
+    assert_eq!(reqs[3].1, reqs[0].1, "tools stay the same");
 }
 
 #[test]
@@ -1579,4 +1869,238 @@ fn tool_call_cut_off_by_max_tokens_is_not_replayed_as_invalid_json() {
     let text = result.content.as_deref().unwrap();
     assert!(text.contains("not valid JSON"), "{text}");
     assert!(text.contains("output token limit"), "{text}");
+}
+
+#[test]
+fn text_reply_cut_off_by_max_tokens_is_continued_not_final() {
+    // Real-model runs ended tasks on a reply like "Found the bugs! Bug 1: ..."
+    // cut off by the output limit before the model made any change.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cut = text_response("Found the bug: the loop skips");
+    cut.finish_reason = "length".into();
+    let p = ScriptedProvider::new(vec![cut, text_response("Fixed it.")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("fix the bug");
+    assert_eq!(r.status, Status::Completed, "{r:?}");
+    assert_eq!(r.final_answer, "Fixed it.");
+    let reqs = p.requests.lock().unwrap();
+    let second = &reqs[1].0;
+    let n = second.len();
+    assert_eq!(second[n - 2].role, Role::Assistant);
+    assert_eq!(
+        second[n - 2].content.as_deref(),
+        Some("Found the bug: the loop skips")
+    );
+    assert_eq!(second[n - 1].role, Role::User);
+    assert!(
+        second[n - 1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("cut off by the output token limit"),
+    );
+}
+
+#[test]
+fn cut_off_reply_is_retried_once_with_a_raised_default_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cut = tool_response(vec![ToolCall::from_raw(
+        "w1",
+        "write",
+        r#"{"path": "a.txt", "content": "par"#,
+    )]);
+    cut.finish_reason = "length".into();
+    let mut p = ScriptedProvider::new(vec![
+        cut.clone(),
+        tool_response(vec![call(
+            "w2",
+            "write",
+            json!({"path": "a.txt", "content": "whole"}),
+        )]),
+        cut,
+        text_response("done"),
+    ]);
+    p.raised_max_tokens = Some(4096);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let r = a.run("write a.txt");
+    assert_eq!(r.status, Status::Completed, "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "whole"
+    );
+    let reqs = p.requests.lock().unwrap();
+    // The first cut-off reply is dropped and the identical prompt sent again.
+    assert_eq!(reqs[0].0, reqs[1].0);
+    // The limit is raised only once; the next cut-off is explained to the model.
+    assert_eq!(
+        reqs[3].0.last().unwrap().tool_call_id.as_deref(),
+        Some("w1")
+    );
+}
+
+#[test]
+fn front_ends_get_a_diff_for_each_file_change() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![
+            call(
+                "1",
+                "edit",
+                json!({"path": "a.txt", "old": "two", "new": "2"}),
+            ),
+            call("2", "write", json!({"path": "b.txt", "content": "x\ny\n"})),
+            call(
+                "3",
+                "edit",
+                json!({"path": "a.txt", "old": "nope", "new": "2"}),
+            ),
+        ]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    a.set_observer(Box::new(move |ev| {
+        if let UiEvent::FileChanged {
+            path,
+            created,
+            diff,
+        } = ev
+        {
+            let d = diff.unwrap();
+            s2.lock()
+                .unwrap()
+                .push((path.to_string(), created, d.added, d.removed));
+        }
+    }));
+    a.run("x");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("a.txt".into(), false, 1, 1), ("b.txt".into(), true, 2, 0)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn files_changed_by_a_background_command_undo_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("test.sh"), "exit 0\n").unwrap();
+    let run = |background: &str, wait: f64| {
+        let p = ScriptedProvider::new(vec![
+            tool_response(vec![
+                call("1", "exec", json!({"cmd": background, "background": true})),
+                call(
+                    "2",
+                    "write",
+                    json!({"path": "a.txt", "content": background}),
+                ),
+                call("3", "exec", json!({"cmd": "sh test.sh"})),
+                call("4", "job", json!({"id": "job1", "wait": wait})),
+            ]),
+            text_response("done"),
+        ]);
+        let mut a = agent(
+            dir.path(),
+            &p,
+            AgentConfig::default(),
+            PermissionPolicy::allow_all(),
+        );
+        a.run("x").verification
+    };
+    // A quiet server leaves the test result standing.
+    let v = run("sleep 30", 0.0);
+    assert_eq!(v.status, VerificationStatus::Verified, "{}", v.reason);
+    // One that writes a source file after the tests passed does not.
+    let v = run("sleep 1.6; echo x > gen.txt; sleep 30", 2.0);
+    assert_eq!(v.status, VerificationStatus::Unverified);
+    assert!(v.reason.contains("background"), "{}", v.reason);
+}
+
+/// Start `background`, wait for it with `job`, run `then`, and report.
+#[cfg(unix)]
+fn verification_beside(dir: &std::path::Path, background: &str, then: &[&str]) -> String {
+    let mut calls = vec![call(
+        "0",
+        "exec",
+        json!({"cmd": background, "background": true}),
+    )];
+    for (i, cmd) in then.iter().enumerate() {
+        calls.push(call(&format!("{}", i + 1), "exec", json!({"cmd": cmd})));
+    }
+    let p = ScriptedProvider::new(vec![tool_response(calls), text_response("done")]);
+    let cfg = AgentConfig::default();
+    let mut a = agent(dir, &p, cfg, PermissionPolicy::allow_all());
+    let v = a.run("x").verification;
+    format!("{}: {}", v.status.as_str(), v.reason)
+}
+
+#[cfg(unix)]
+#[test]
+fn background_changes_during_another_command_are_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // Each waits until the background command has written its file.
+    fs::write(
+        d.join("test.sh"),
+        "touch .git/go; while [ ! -e gen.txt ]; do sleep 0.05; done\n",
+    )
+    .unwrap();
+    fs::write(d.join("quick_test.sh"), "exit 0\n").unwrap();
+    fs::create_dir(d.join(".git")).unwrap();
+    let writer = "while [ ! -e .git/go ]; do sleep 0.05; done; echo x > gen.txt; sleep 30";
+    let v = verification_beside(d, writer, &["sh test.sh"]);
+    assert!(
+        v.starts_with("unverified") && v.contains("background"),
+        "{v}"
+    );
+
+    // A command that is known to only read does not hide the change either.
+    fs::remove_file(d.join("gen.txt")).unwrap();
+    fs::remove_file(d.join(".git/go")).unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .args([d.join(".git/one"), d.join(".git/two")])
+        .status();
+    assert!(fifo.unwrap().success());
+    let writer = "echo x > .git/one; echo x > gen.txt; echo x > .git/two; sleep 30";
+    let v = verification_beside(
+        d,
+        writer,
+        &["sh quick_test.sh", "cat .git/one && cat .git/two"],
+    );
+    assert!(
+        v.starts_with("unverified") && v.contains("background"),
+        "{v}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_workspace_too_large_to_compare_is_not_verified_beside_a_background_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("test.sh"), "exit 0\n").unwrap();
+    for i in 0..20_100 {
+        fs::File::create(d.join(format!("{i}.txt"))).unwrap();
+    }
+    let v = verification_beside(d, "sleep 30", &["sh test.sh"]);
+    assert!(
+        v.starts_with("unverified") && v.contains("too large"),
+        "{v}"
+    );
 }

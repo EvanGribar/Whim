@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::command_rules::CommandRules;
 use crate::mcp::config::{McpServerConfig, McpServerFile, resolve_servers};
 use crate::permissions::Mode;
 use crate::provider::{is_loopback_url, url_origin};
@@ -81,6 +82,10 @@ pub struct FileConfig {
     pub allow_insecure_http: Option<bool>,
     /// Extra command prefixes that count as test runs for verification.
     pub test_commands: Option<Vec<String>>,
+    /// Command prefixes that run without asking when `exec` is `ask`.
+    pub allow_commands: Option<Vec<String>>,
+    /// Command prefixes that are always refused.
+    pub deny_commands: Option<Vec<String>>,
     /// Use a thinking model's reasoning as the answer when it returns no answer text.
     pub reasoning_answer: Option<bool>,
     /// Default permission for MCP tools: allow | ask | deny (default ask).
@@ -92,6 +97,10 @@ pub struct FileConfig {
     pub instructions: Option<bool>,
     /// Ask once for a bare restatement when a "return only X" task gets an explained answer.
     pub answer_format_retry: Option<bool>,
+    /// Ask once for a test run when a task ends with untested changes (default: true).
+    pub verify_nudge: Option<bool>,
+    /// Parse a file after each change to it and report new syntax errors (default: true).
+    pub syntax_check: Option<bool>,
 }
 
 /// Resolved settings. `Debug` is safe to print: `api_key` is a redacted [`Secret`].
@@ -105,6 +114,8 @@ pub struct Settings {
     pub api_key: Option<Secret>,
     pub temperature: f64,
     pub max_tokens: u32,
+    /// Limit for retrying a cut-off reply. `None` when the user set `max_tokens`.
+    pub raised_max_tokens: Option<u32>,
     pub seed: Option<i64>,
     pub cache_prompt: bool,
     pub stream: bool,
@@ -114,6 +125,8 @@ pub struct Settings {
     pub context_budget: usize,
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
+    pub allow_commands: Vec<String>,
+    pub deny_commands: Vec<String>,
     /// Default: on for loopback (local) servers, off otherwise.
     pub reasoning_answer: bool,
     /// Default permission for MCP tools (servers may override it).
@@ -125,6 +138,10 @@ pub struct Settings {
     pub instructions: bool,
     /// Default: on.
     pub answer_format_retry: bool,
+    /// Default: on.
+    pub verify_nudge: bool,
+    /// Default: on.
+    pub syntax_check: bool,
     pub config_path: Option<PathBuf>,
 }
 
@@ -138,6 +155,7 @@ impl Default for Settings {
             api_key: None,
             temperature: 0.0,
             max_tokens: 1024,
+            raised_max_tokens: Some(4096),
             seed: Some(0),
             cache_prompt: true,
             stream: true,
@@ -146,6 +164,8 @@ impl Default for Settings {
             max_turns: 16,
             context_budget: 12_288,
             test_commands: Vec::new(),
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
             allow_insecure_http: false,
             reasoning_answer: true,
             mcp: Mode::Ask,
@@ -153,6 +173,8 @@ impl Default for Settings {
             mcp_servers: Vec::new(),
             instructions: true,
             answer_format_retry: true,
+            verify_nudge: true,
+            syntax_check: true,
             config_path: None,
         }
     }
@@ -176,12 +198,16 @@ pub struct Overrides {
     pub context_budget: Option<usize>,
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
+    pub allow_commands: Vec<String>,
+    pub deny_commands: Vec<String>,
     pub reasoning_answer: Option<bool>,
     pub mcp: Option<Mode>,
     /// Do not start any MCP server.
     pub no_mcp: bool,
     pub no_instructions: bool,
     pub answer_format_retry: Option<bool>,
+    pub verify_nudge: Option<bool>,
+    pub syntax_check: Option<bool>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -317,7 +343,10 @@ pub fn resolve(
     }
 
     s.temperature = o.temperature.or(f.temperature).unwrap_or(s.temperature);
-    s.max_tokens = o.max_tokens.or(f.max_tokens).unwrap_or(s.max_tokens);
+    if let Some(n) = o.max_tokens.or(f.max_tokens) {
+        s.max_tokens = n;
+        s.raised_max_tokens = None;
+    }
     s.seed = o.seed.or(f.seed).or(s.seed);
     s.cache_prompt = !o.no_cache && f.cache_prompt.unwrap_or(true);
     s.stream = !o.no_stream && f.stream.unwrap_or(true);
@@ -328,6 +357,12 @@ pub fn resolve(
         .unwrap_or(s.context_budget);
     s.test_commands = f.test_commands.clone().unwrap_or_default();
     s.test_commands.extend(o.test_commands.iter().cloned());
+    s.allow_commands = f.allow_commands.clone().unwrap_or_default();
+    s.allow_commands.extend(o.allow_commands.iter().cloned());
+    s.deny_commands = f.deny_commands.clone().unwrap_or_default();
+    s.deny_commands.extend(o.deny_commands.iter().cloned());
+    // Report a mistyped rule at startup instead of silently never matching it.
+    CommandRules::new(&s.allow_commands, &s.deny_commands)?;
     s.exec = match (o.exec, &f.exec) {
         (Some(m), _) => m,
         (None, Some(m)) => m.parse()?,
@@ -338,6 +373,8 @@ pub fn resolve(
         .or(f.reasoning_answer)
         .unwrap_or_else(|| is_loopback_url(&s.base_url));
     s.instructions = !o.no_instructions && f.instructions.unwrap_or(true);
+    s.syntax_check = o.syntax_check.or(f.syntax_check).unwrap_or(s.syntax_check);
+    s.verify_nudge = o.verify_nudge.or(f.verify_nudge).unwrap_or(s.verify_nudge);
     s.answer_format_retry = o
         .answer_format_retry
         .or(f.answer_format_retry)
@@ -383,6 +420,23 @@ mod tests {
         };
         let s = resolve(Some(f), None, &|_| None, &o).unwrap();
         assert_eq!(s.test_commands, ["just test", "make ci"]);
+    }
+
+    #[test]
+    fn only_a_default_output_limit_may_be_raised() {
+        let get = |f: Option<&str>, o: Overrides| {
+            let f = f.map(|f| serde_json::from_str(f).unwrap());
+            let s = resolve(f, None, &|_| None, &o).unwrap();
+            (s.max_tokens, s.raised_max_tokens)
+        };
+        assert_eq!(get(None, Overrides::default()), (1024, Some(4096)));
+        let flag = Overrides {
+            max_tokens: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(get(None, flag), (1024, None));
+        let file = Some(r#"{"max_tokens": 2000}"#);
+        assert_eq!(get(file, Overrides::default()), (2000, None));
     }
 
     #[test]
