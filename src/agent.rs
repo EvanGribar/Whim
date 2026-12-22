@@ -18,19 +18,26 @@ use crate::context::{
     Calibration, CompactionReport, ContextBudget, ObservationStore, estimate_messages_tokens,
     estimate_schema_tokens, is_context_overflow,
 };
+use crate::diff::{Diff, diff};
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
+use crate::jobs::JobStore;
 use crate::loop_guard::{self, Action, LoopGuard};
-use crate::message::{Message, Role, ToolCall};
-use crate::permissions::PermissionPolicy;
-use crate::provider::{FINISH_REPETITION, Progress, Provider, ProviderError, StreamEvent};
+use crate::mcp::{self, DeferredServer, config::McpServerConfig};
+use crate::message::{Message, Reasoning, Role, ToolCall};
+use crate::permissions::{Mode, PermissionPolicy};
+use crate::provider::{
+    FINISH_REPETITION, ModelResponse, Progress, Provider, ProviderError, StreamEvent,
+};
 use crate::redact::Redactor;
 use crate::repetition::{self, find_loop};
+use crate::syntax::SyntaxCheck;
 use crate::text;
 use crate::tools::{
-    ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
+    ErrorClass, ExternalSpec, LOAD_TOOLS, Limits, ToolEnv, ToolOutput, ToolRegistry,
+    default_registry, is_background,
 };
-use crate::verify::{self, Verification, VerificationTracker};
+use crate::verify::{self, Verification, VerificationStatus, VerificationTracker};
 use crate::workspace::Workspace;
 
 pub const SYSTEM_PROMPT: &str = "You are Whim, a local coding agent. \
@@ -38,8 +45,35 @@ Use tools to inspect, edit, and verify in the workspace before answering. \
 Prefer exact minimal edits and check results. Be concise. \
 If the task asks for only a value or a specific format, your final reply must be exactly that, with no explanation.";
 
+/// Sent once when a task is about to end with changes that nothing has tested.
+const VERIFY_NOTE: &str = "[whim] You changed files, but no test ran after the last change. \
+Run the tests, or a command that exercises the change if there are none, and fix what fails. \
+Check that every part of the request is done. Then give your complete final answer.";
+
 /// Retries per task after the server rejects a malformed tool call.
 const MAX_MALFORMED_RETRIES: u32 = 2;
+
+/// Times per task the model is asked to continue a text reply that the output
+/// token limit cut off. Real-model runs ended tasks on such replies while the
+/// model was still explaining what it was about to do.
+const MAX_LENGTH_CONTINUATIONS: u32 = 3;
+
+fn length_continuation_note(completion_tokens: u64, only_reasoning: bool) -> String {
+    let after = if completion_tokens > 0 {
+        format!(" after {completion_tokens} tokens")
+    } else {
+        String::new()
+    };
+    if only_reasoning {
+        format!(
+            "[whim] Your reply was cut off by the output token limit{after} while you were still reasoning, before any answer or tool call. Think more briefly, then answer or call a tool."
+        )
+    } else {
+        format!(
+            "[whim] Your reply was cut off by the output token limit{after}. Continue from where it stopped without repeating it. Keep each reply short, and call a tool when you are ready to act."
+        )
+    }
+}
 
 const MALFORMED_TOOL_CALL_NOTE: &str = "[whim] Your last tool call was rejected before it ran: \
 its arguments were not valid JSON (they may have been cut off by the output token limit). \
@@ -71,6 +105,10 @@ files read or changed and what changed; commands run and their results (exact er
 that still matter); the current state; and the remaining next steps. Use short bullet points. \
 Do not call tools.";
 
+/// Bounds in bytes for one page of `read` output.
+const MIN_READ_PAGE: usize = 4_000;
+const MAX_READ_PAGE: usize = 16_000;
+
 const UNKNOWN_RESULT: &str = "[whim] result unknown: the session ended before this tool call finished. \
 Verify the workspace state before retrying it.";
 
@@ -94,6 +132,12 @@ pub struct AgentConfig {
     /// final reply looks like an explanation, ask the model once to restate its
     /// answer in the requested form. Costs at most one extra short turn.
     pub answer_format_retry: bool,
+    /// When the model finishes with changes that no test has covered, ask it once
+    /// to run one. Skipped when shell commands are not permitted.
+    pub verify_nudge: bool,
+    /// Parse a file after `edit` or `write` changed it and tell the model when
+    /// the change broke it (see [`crate::syntax`]).
+    pub syntax_check: bool,
     /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
     /// response that run at the same time. 1 runs every call in order, one at a time.
     pub max_parallel_tools: usize,
@@ -111,10 +155,15 @@ impl Default for AgentConfig {
             test_commands: Vec::new(),
             reasoning_answer: false,
             answer_format_retry: true,
+            verify_nudge: true,
+            syntax_check: true,
             max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
         }
     }
 }
+
+/// Files larger than this are changed without showing a diff.
+const MAX_DIFF_BYTES: u64 = 1024 * 1024;
 
 /// Default cap on concurrent read-only tool calls.
 pub const DEFAULT_PARALLEL_TOOLS: usize = 8;
@@ -185,6 +234,13 @@ pub enum UiEvent<'a> {
         name: &'a str,
         args: &'a Value,
     },
+    /// `edit` or `write` changed a file. Sent before that call's `ToolEnd`.
+    /// `diff` is `None` when the file is binary or too large to compare.
+    FileChanged {
+        path: &'a str,
+        created: bool,
+        diff: Option<&'a Diff>,
+    },
     ToolEnd {
         name: &'a str,
         output: &'a ToolOutput,
@@ -214,11 +270,26 @@ pub fn valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The workspace while a background command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Snapshot {
+    /// Its fingerprint.
+    Known(u64),
+    TooLarge,
+}
+
+impl Snapshot {
+    fn take(ws: &Workspace) -> Self {
+        verify::workspace_fingerprint(ws).map_or(Self::TooLarge, Self::Known)
+    }
+}
+
 pub struct Agent {
     ws: Workspace,
     provider: Box<dyn Provider>,
     pub config: AgentConfig,
     registry: ToolRegistry,
+    planning: bool,
     pub permissions: PermissionPolicy,
     obs: ObservationStore,
     guard: LoopGuard,
@@ -234,7 +305,16 @@ pub struct Agent {
     restored_active: Vec<String>,
     checkpoints: Checkpoints,
     pending_note: Option<String>,
+    jobs: JobStore,
+    /// The workspace after the last tool call, kept while a background
+    /// command may change files at any time.
+    background: Option<Snapshot>,
+    syntax: SyntaxCheck,
     calibration: Calibration,
+    /// Bytes of `read` output kept whole in the current turn.
+    inline_read_bytes: usize,
+    /// False once the provider has refused reasoning in the request.
+    return_reasoning: bool,
 }
 
 /// Estimated prompt size against the budget, for display.
@@ -247,8 +327,13 @@ pub struct ContextUsage {
     pub scale: f64,
 }
 
-fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
+pub(crate) fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
     let dir = ws.root().join(".whim");
+    fs::create_dir_all(&dir)?;
+    let real = fs::canonicalize(&dir)?;
+    if !ws.contains(&real) {
+        return Err(io::Error::other(".whim escapes the workspace"));
+    }
     fs::create_dir_all(dir.join("sessions"))?;
     #[cfg(unix)]
     {
@@ -258,11 +343,10 @@ fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
     // Keep session data (prompts, tool output) out of version control.
     let gi = dir.join(".gitignore");
     if !gi.exists() {
-        let _ = fs::write(gi, "*\n");
-    }
-    let real = fs::canonicalize(&dir)?;
-    if !ws.contains(&real) {
-        return Err(io::Error::other(".whim escapes the workspace"));
+        use std::io::Write;
+        if let Ok(mut file) = fs::File::create_new(gi) {
+            let _ = file.write_all(b"*\n");
+        }
     }
     Ok(dir)
 }
@@ -344,6 +428,7 @@ impl Agent {
             ws,
             provider,
             registry: default_registry(),
+            planning: false,
             permissions,
             obs,
             guard: LoopGuard::default(),
@@ -356,8 +441,13 @@ impl Agent {
             observer: None,
             restored_active: Vec::new(),
             calibration: Calibration::default(),
+            inline_read_bytes: 0,
+            return_reasoning: true,
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
+            jobs: JobStore::default(),
+            background: None,
+            syntax: SyntaxCheck::default(),
             config,
         };
         if resume.is_some() {
@@ -387,8 +477,72 @@ impl Agent {
         &self.ws
     }
 
+    /// Commands running in the background. They end with the agent.
+    pub fn jobs(&self) -> &JobStore {
+        &self.jobs
+    }
+
+    /// Record file changes a background command made since the last look, so a
+    /// test run from before them does not count as verification.
+    fn note_background_changes(&mut self) {
+        let Some(before) = self.background else {
+            return;
+        };
+        // Asked first: a command may change a file and end while we look.
+        let running = self.jobs.running() > 0;
+        let now = match before {
+            Snapshot::Known(_) => Snapshot::take(&self.ws),
+            Snapshot::TooLarge => Snapshot::TooLarge,
+        };
+        match now {
+            Snapshot::TooLarge => self.verify.background_unknown(),
+            Snapshot::Known(_) if now != before => self.verify.background_change(),
+            Snapshot::Known(_) => {}
+        }
+        self.background = running.then_some(now);
+    }
+
     pub fn active_tools(&self) -> Vec<&str> {
         self.registry.names(true)
+    }
+
+    /// A transcript alone must never trigger a deferred connection.
+    pub fn defer_mcp(&mut self, cfg: McpServerConfig) {
+        self.registry.deferred.push(DeferredServer::new(cfg));
+    }
+
+    fn discover_mcp(&mut self, requested: Vec<McpServerConfig>) -> Vec<String> {
+        let mut failed = Vec::new();
+        for report in mcp::start_cancellable(requested, self.ws.root(), Some(&self.cancel)) {
+            let ms = report.elapsed.as_millis() as u64;
+            match report.result {
+                Ok(c) => {
+                    self.registry.deferred.retain(|s| s.cfg.name != report.name);
+                    // Only activate this request's selection, even after resume.
+                    let rejected = self.registry.add_external(c.specs());
+                    self.events.emit(
+                        "mcp_server",
+                        json!({
+                            "server": report.name, "ok": true, "deferred": true, "ms": ms,
+                            "protocol": c.protocol, "tools": c.tools.len() - rejected.len(),
+                            "skipped": c.skipped.len() + rejected.len()
+                        }),
+                    );
+                }
+                Err(e) => {
+                    self.events.emit(
+                        "mcp_server",
+                        json!({
+                            "server": report.name, "ok": false, "deferred": true, "ms": ms,
+                            "error": self.redactor.text(&e)
+                        }),
+                    );
+                    // Server diagnostics can contain local paths or credentials.
+                    failed.push(report.name);
+                }
+            }
+        }
+        failed
     }
 
     /// Register external (e.g. MCP) tools. Tools a resumed session had active
@@ -417,10 +571,19 @@ impl Agent {
     /// Revert the file changes Whim's `edit`/`write` tools made in the most
     /// recent task that changed files. The model is told with the next task.
     pub fn undo(&mut self, force: bool) -> Result<UndoReport, String> {
-        let r = self.checkpoints.undo(&self.ws, force)?;
+        self.restore(force, None, None)
+    }
+
+    pub fn restore(
+        &mut self,
+        force: bool,
+        file: Option<&str>,
+        through: Option<u32>,
+    ) -> Result<UndoReport, String> {
+        let r = self.checkpoints.restore(&self.ws, force, file, through)?;
         self.events.emit(
             "undo",
-            json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force}),
+            json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force, "warnings": r.warnings}),
         );
         let note = r.model_note();
         self.pending_note = Some(match self.pending_note.take() {
@@ -472,7 +635,7 @@ impl Agent {
 
     /// Ask the model to summarize the conversation, then replace the history
     /// with that summary. The full earlier transcript is kept in the
-    /// observation store and the summary names its `read_obs` id. `focus` is
+    /// observation store and the summary names the id to `read`. `focus` is
     /// an optional instruction about what the summary should keep.
     pub fn summarize_history(&mut self, focus: Option<&str>) -> Result<CompactionReport, String> {
         if !self.messages.iter().any(|m| m.role == Role::Assistant) {
@@ -525,11 +688,12 @@ impl Agent {
         let reference = self
             .obs
             .store(&record)
-            .map(|id| format!(" (earlier messages were replaced by this summary; full record: read_obs id={id})"))
+            .map(|id| {
+                format!(
+                    " (earlier messages were replaced by this summary; full record: read path={id})"
+                )
+            })
             .unwrap_or_default();
-        if !reference.is_empty() && !self.registry.is_active("read_obs") {
-            self.registry.activate(&["read_obs".to_string()]);
-        }
         let removed = self.messages.len() - 1;
         self.messages.truncate(1);
         self.messages.push(Message::user(format!(
@@ -563,17 +727,6 @@ impl Agent {
         if !rep.changed() {
             return;
         }
-        if self.messages.iter().any(|m| {
-            m.content
-                .as_deref()
-                .is_some_and(|c| c.contains("read_obs id="))
-                || m.tool_calls
-                    .iter()
-                    .any(|t| t.function.arguments.contains("read_obs id="))
-        }) && !self.registry.is_active("read_obs")
-        {
-            self.registry.activate(&["read_obs".to_string()]);
-        }
         self.events.emit(
             "compaction",
             json!({
@@ -582,6 +735,7 @@ impl Agent {
                 "count": rep.count(),
                 "outputs": rep.outputs,
                 "arguments": rep.arguments,
+                "reasoning": rep.reasoning,
                 "elided_messages": rep.elided_messages,
                 "tokens_before": rep.tokens_before,
                 "tokens_after": rep.tokens_after,
@@ -623,6 +777,29 @@ impl Agent {
         Ok(())
     }
 
+    /// Reasoning models expect the thinking behind a tool call to come back with
+    /// its result; without it they start their reasoning over at every step.
+    fn reasoning_to_return(&self, resp: &ModelResponse) -> Option<Reasoning> {
+        if !self.return_reasoning || resp.reasoning.trim().is_empty() {
+            return None;
+        }
+        let text = self.redactor.text(&resp.reasoning);
+        Some(if resp.plain_reasoning {
+            Reasoning::Plain(text)
+        } else {
+            Reasoning::Content(text)
+        })
+    }
+
+    /// Remove reasoning from the history. Returns whether there was any.
+    fn drop_reasoning(&mut self) -> bool {
+        let mut any = false;
+        for m in &mut self.messages {
+            any |= m.reasoning.take().is_some();
+        }
+        any
+    }
+
     fn persist_transcript(&self) {
         let Some(dir) = &self.session_dir else { return };
         let messages: Vec<Message> = self
@@ -630,6 +807,10 @@ impl Agent {
             .iter()
             .map(|m| Message {
                 content: m.content.as_deref().map(|c| self.redactor.text(c)),
+                reasoning: m
+                    .reasoning
+                    .as_ref()
+                    .map(|r| r.map(|t| self.redactor.text(t))),
                 ..m.clone()
             })
             .collect();
@@ -650,6 +831,19 @@ impl Agent {
         }
     }
 
+    /// Use a separate allowlisted registry, so even guessed tool names fail.
+    pub fn plan(&mut self, task: &str) -> AgentResult {
+        let saved = std::mem::replace(&mut self.registry, ToolRegistry::planning());
+        let previous_guard = std::mem::take(&mut self.guard);
+        self.planning = true;
+        let result = self.run(&format!("Plan only. Inspect with read and find. Propose steps, affected files, risks and verification. Do not implement changes.\n\n{task}"));
+        self.registry = saved;
+        self.guard = previous_guard;
+        self.planning = false;
+        self.persist_transcript();
+        result
+    }
+
     /// Run one user task to completion (or a stop condition). Can be called
     /// repeatedly; the conversation continues across calls.
     pub fn run(&mut self, task: &str) -> AgentResult {
@@ -657,6 +851,9 @@ impl Agent {
         self.cancel.store(false, Ordering::SeqCst);
         self.verify.reset();
         self.checkpoints.begin(task);
+        self.background = (self.jobs.running() > 0).then(|| Snapshot::take(&self.ws));
+        // Reasoning only helps within the task it belongs to.
+        self.drop_reasoning();
         let content = match self.pending_note.take() {
             Some(note) => format!("{note}\n\n{task}"),
             None => task.to_string(),
@@ -702,8 +899,13 @@ impl Agent {
         };
         let guard_start = self.guard.interventions;
         let mut malformed_retries = 0u32;
+        let mut length_continuations = 0u32;
+        // The answer given before Whim asked for a test run, kept in case the
+        // check itself does not end in one.
+        let mut unchecked_answer: Option<(u32, String)> = None;
 
         'turns: for turn in 1..=self.config.max_turns {
+            self.inline_read_bytes = 0;
             r.turns = turn;
             if self.cancel.load(Ordering::SeqCst) {
                 r.status = Status::Interrupted;
@@ -721,8 +923,6 @@ impl Agent {
                 r.compactions += rep.count() as u32;
                 self.after_compaction(turn, &rep, "budget");
             }
-            // Compaction may have activated read_obs.
-            let schemas = self.registry.active_schemas();
             let tool_names: Vec<&str> = schemas
                 .iter()
                 .filter_map(|s| s["function"]["name"].as_str())
@@ -797,6 +997,19 @@ impl Agent {
                         continue;
                     }
                 }
+                if let ProviderError::Http { status, detail } = &err
+                    && matches!(status, 400 | 422)
+                    && detail.contains("reasoning")
+                    && self.drop_reasoning()
+                {
+                    // Some APIs return reasoning but do not accept it back.
+                    self.return_reasoning = false;
+                    self.events.emit(
+                        "reasoning_rejected",
+                        json!({"turn": turn, "status": status}),
+                    );
+                    continue;
+                }
                 if is_malformed_tool_call(&err) && malformed_retries < MAX_MALFORMED_RETRIES {
                     // The server could not parse the model's tool call (typically
                     // JSON cut off by max_tokens). Nothing ran; tell the model and
@@ -812,6 +1025,20 @@ impl Agent {
                     self.messages.push(Message::user(MALFORMED_TOOL_CALL_NOTE));
                     self.persist_transcript();
                     continue 'turns;
+                }
+                if !matches!(err, ProviderError::Interrupted)
+                    && unchecked_answer
+                        .as_ref()
+                        .is_some_and(|(t, _)| t + 1 == turn)
+                {
+                    // Only the request for a check failed. The task itself had
+                    // ended with an answer, so report that.
+                    self.events
+                        .emit("error", json!({"turn": turn, "error": err.to_string()}));
+                    self.messages.pop();
+                    r.status = Status::Completed;
+                    r.stop_reason = format!("stop (no check: {err})");
+                    break 'turns;
                 }
                 self.fail_provider(&mut r, turn, err);
                 break 'turns;
@@ -864,6 +1091,23 @@ impl Agent {
                 break;
             }
 
+            // A reply cut off by a limit the user did not choose is retried once
+            // with more room. The same prompt is sent, so its prefix stays cached.
+            if resp.finish_reason == "length"
+                && (resp.tool_calls.is_empty()
+                    || resp.tool_calls.iter().any(|tc| tc.parse_error.is_some()))
+                && turn < self.config.max_turns
+                && let Some(limit) = self.provider.raise_output_limit()
+            {
+                self.events.emit(
+                    "output_limit_raised",
+                    json!({"turn": turn, "max_tokens": limit}),
+                );
+                let notice = format!("the reply hit the output token limit; retrying with {limit}");
+                self.notify(UiEvent::Notice(&notice));
+                continue 'turns;
+            }
+
             let content = (!resp.content.is_empty()).then(|| resp.content.clone());
             if resp.tool_calls.is_empty() {
                 // Thinking models sometimes put their whole final answer in the
@@ -898,7 +1142,47 @@ impl Agent {
                     resp.content.trim().to_string()
                 };
                 let stored = (!answer.is_empty()).then(|| answer.clone()).or(content);
+                if resp.finish_reason == "length"
+                    && length_continuations < MAX_LENGTH_CONTINUATIONS
+                    && turn < self.config.max_turns
+                {
+                    // An unfinished reply is not an answer: keep what was
+                    // written and let the model carry on.
+                    length_continuations += 1;
+                    self.events.emit(
+                        "length_continue",
+                        json!({"turn": turn, "continuation": length_continuations, "only_reasoning": only_reasoning}),
+                    );
+                    self.notify(UiEvent::Notice(
+                        "the reply hit the output token limit; asking the model to continue",
+                    ));
+                    // Always an assistant turn, so roles keep alternating for
+                    // chat templates that require it.
+                    let kept = stored.unwrap_or_else(|| "[cut off]".to_string());
+                    self.messages.push(Message::assistant(Some(kept), vec![]));
+                    self.messages.push(Message::user(length_continuation_note(
+                        resp.usage.completion_tokens,
+                        only_reasoning,
+                    )));
+                    self.persist_transcript();
+                    continue 'turns;
+                }
                 self.messages.push(Message::assistant(stored, vec![]));
+                if resp.finish_reason != "length"
+                    && !answer.is_empty()
+                    && unchecked_answer.is_none()
+                    && turn + 1 < self.config.max_turns
+                    && self.should_ask_for_test()
+                {
+                    self.events.emit("verify_nudge", json!({"turn": turn}));
+                    self.notify(UiEvent::Notice(
+                        "files changed but nothing was tested; asking the model to check its work",
+                    ));
+                    self.messages.push(Message::user(VERIFY_NOTE));
+                    self.persist_transcript();
+                    unchecked_answer = Some((turn, answer));
+                    continue 'turns;
+                }
                 r.final_answer = answer;
                 if resp.finish_reason == "length" {
                     r.status = Status::Truncated;
@@ -927,10 +1211,12 @@ impl Agent {
                     }
                 }
             }
-            self.messages.push(Message::assistant(
+            let mut step = Message::assistant(
                 content,
                 resp.tool_calls.iter().map(ToolCall::to_msg).collect(),
-            ));
+            );
+            step.reasoning = self.reasoning_to_return(&resp);
+            self.messages.push(step);
             // Persist before running tools so a crash mid-tool is detectable on resume.
             self.persist_transcript();
 
@@ -987,8 +1273,14 @@ impl Agent {
             }
         }
 
+        if r.final_answer.is_empty()
+            && let Some((_, answer)) = unchecked_answer
+        {
+            r.final_answer = answer;
+        }
         r.guard_interventions = self.guard.interventions - guard_start;
         r.wall_ms = t0.elapsed().as_millis() as u64;
+        self.note_background_changes();
         r.verification = self.verify.report();
         self.persist_transcript();
         self.events.emit(
@@ -1019,6 +1311,26 @@ impl Agent {
             }),
         );
         r
+    }
+
+    fn should_ask_for_test(&mut self) -> bool {
+        self.note_background_changes();
+        let can_run = match self.permissions.exec {
+            Mode::Allow => true,
+            Mode::Ask => {
+                self.permissions.approver.is_some()
+                    || !self.permissions.rules().allow_rules().is_empty()
+            }
+            Mode::Deny => false,
+        };
+        // Another test run can't settle what a background command does in a
+        // workspace that is too large to compare.
+        let pointless =
+            self.background == Some(Snapshot::TooLarge) && self.verify.report().test_runs > 0;
+        self.config.verify_nudge
+            && can_run
+            && !pointless
+            && self.verify.report().status == VerificationStatus::Unverified
     }
 
     /// If the task asked for only a value and the final answer looks explained,
@@ -1159,10 +1471,12 @@ impl Agent {
 
         let mut outputs: Vec<Option<ToolOutput>> = vec![None; batch.len()];
         let workers = self.config.max_parallel_tools.min(runnable.len()).max(1);
+        let limits = self.tool_limits();
         let env = ToolEnv {
             ws: &self.ws,
-            limits: &self.config.limits,
+            limits: &limits,
             obs: &self.obs,
+            jobs: &self.jobs,
             cancel: Some(&self.cancel),
         };
         let registry = &self.registry;
@@ -1275,21 +1589,46 @@ impl Agent {
             name: &tc.name,
             args: &tc.arguments,
         });
-        let env = ToolEnv {
-            ws: &self.ws,
-            limits: &self.config.limits,
-            obs: &self.obs,
-            cancel: Some(&self.cancel),
-        };
+        // In plan mode reject guesses before checkpoint, syntax or job handling.
+        if self.planning && !self.registry.is_active(&tc.name) && tc.name != "read_obs" {
+            return self.finish_tool(
+                turn,
+                tc,
+                ToolOutput::err(
+                    ErrorClass::PermissionDenied,
+                    "unavailable in read-only plan mode",
+                ),
+                None,
+                halt,
+            );
+        }
+        let starts_job = tc.name == "exec" && is_background(&tc.arguments);
+        if tc.name == "exec" {
+            self.note_background_changes();
+        }
         // Fingerprint the workspace around commands that might change files, so
         // verification can tell a real change from a read-only script run.
         // External tools that run on this machine (MCP stdio or loopback servers)
         // can change files too.
-        let local_external = self.registry.external_may_change(&tc.name) == Some(true);
+        let requested = if !self.registry.deferred.is_empty()
+            && (tc.name == LOAD_TOOLS || tc.name.starts_with("mcp__"))
+        {
+            self.registry
+                .deferred
+                .iter()
+                .filter(|s| s.requested(&tc.name, &tc.arguments))
+                .map(|s| s.cfg.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let local_external = self.registry.external_may_change(&tc.name) == Some(true)
+            || requested.iter().any(McpServerConfig::is_local);
         let fp_before = match (
             tc.name.as_str(),
             tc.arguments.get("cmd").and_then(Value::as_str),
         ) {
+            ("exec", Some(_)) if starts_job => verify::workspace_fingerprint(&self.ws),
             ("exec", Some(cmd)) if self.verify.exec_may_change(cmd) => {
                 verify::workspace_fingerprint(&self.ws)
             }
@@ -1305,15 +1644,52 @@ impl Agent {
             ("edit" | "write", Some(p)) => self.ws.resolve(p).ok(),
             _ => None,
         };
+        // Only a front end shows diffs, so only then is the old text read.
+        let shown = write_target.clone().filter(|_| self.observer.is_some());
+        let existed = shown.as_ref().is_some_and(|real| real.exists());
+        let old_text = shown
+            .as_ref()
+            .and_then(|real| fileio::display_text(&self.ws, real, MAX_DIFF_BYTES));
+        let unchanged = write_target
+            .as_ref()
+            .filter(|_| self.config.syntax_check)
+            .and_then(|real| self.syntax.before(&self.ws, real));
         let checkpoint_err = write_target
             .as_ref()
             .and_then(|real| self.checkpoints.before_write(&self.ws, real).err());
-        let out = match checkpoint_err {
+        let discovering = !requested.is_empty();
+        let failed = if discovering {
+            self.discover_mcp(requested)
+        } else {
+            Vec::new()
+        };
+        let limits = self.tool_limits();
+        let env = ToolEnv {
+            ws: &self.ws,
+            limits: &limits,
+            obs: &self.obs,
+            jobs: &self.jobs,
+            cancel: Some(&self.cancel),
+        };
+        let mut out = match checkpoint_err {
             Some(e) => ToolOutput::err(ErrorClass::Io, format!("error: {e}; file not changed")),
+            None if discovering && self.cancel.load(Ordering::SeqCst) => {
+                ToolOutput::err(ErrorClass::Interrupted, "interrupted during MCP discovery")
+            }
             None => self
                 .registry
                 .execute(&env, &mut self.permissions, &tc.name, &tc.arguments),
         };
+        if !failed.is_empty() && out.error_class != ErrorClass::Interrupted {
+            out = ToolOutput::err(
+                ErrorClass::ServerError,
+                format!(
+                    "{}; failed to connect to MCP server(s): {}",
+                    out.text,
+                    failed.join(", ")
+                ),
+            );
+        }
         if let Some(real) = &write_target {
             if out.mutated {
                 self.checkpoints.after_write(&self.ws, real);
@@ -1321,17 +1697,92 @@ impl Agent {
                 self.checkpoints.cancel_write(real, &self.ws);
             }
         }
-        if tc.name == "exec" && out.exit_code.is_some() {
+        if let Some(real) = shown.filter(|_| out.mutated) {
+            let changed = fileio::display_text(&self.ws, &real, MAX_DIFF_BYTES)
+                .filter(|_| old_text.is_some() || !existed)
+                .map(|new| diff(old_text.as_deref().unwrap_or(""), &new));
+            let path = self.ws.rel(&real);
+            self.notify(UiEvent::FileChanged {
+                path: &path,
+                created: !existed,
+                diff: changed.as_ref(),
+            });
+        }
+        if let (Some(real), Some(before), true) = (&write_target, &unchanged, out.mutated)
+            && let Some(note) = self
+                .syntax
+                .after(&self.ws, real, before, Some(&self.cancel))
+        {
+            let note = self.redactor.text(&note);
+            self.events.emit(
+                "syntax_check",
+                json!({"turn": turn, "path": self.ws.rel(real), "note": note}),
+            );
+            self.notify(UiEvent::Notice(note.trim_start_matches("[whim] ")));
+            out.text.push('\n');
+            out.text.push_str(&note);
+        }
+        if tc.name == "exec" && out.mutated {
             self.checkpoints.note_command(&self.ws);
         }
         let mut fs_changed =
             fp_before.and_then(|b| verify::workspace_fingerprint(&self.ws).map(|a| a != b));
-        if local_external && fs_changed.is_none() && out.error_class != ErrorClass::PermissionDenied
+        if local_external
+            && fs_changed.is_none()
+            && (discovering || out.error_class != ErrorClass::PermissionDenied)
         {
             // The tree was too large to fingerprint: assume the call may have changed it.
             fs_changed = Some(true);
         }
-        self.finish_tool(turn, tc, out, fs_changed, halt)
+        if starts_job && out.mutated {
+            match fp_before {
+                // Compared with the state before it started from here on.
+                Some(fp) => self.background = Some(Snapshot::Known(fp)),
+                // Too large to compare: assume it changes files.
+                None => {
+                    self.verify.background_change();
+                    self.background = Some(Snapshot::TooLarge);
+                }
+            }
+            self.note_background_changes();
+        }
+        let mut moved = false;
+        if let Some(before @ Snapshot::Known(_)) = self.background
+            && !starts_job
+            && (out.mutated || local_external)
+        {
+            let now = Snapshot::take(&self.ws);
+            moved = now != before;
+            self.background = Some(now);
+        }
+        let changes = self.verify.changes();
+        let text = self.finish_tool(turn, tc, out, fs_changed, halt);
+        // Files changed during a call that doesn't account for it, such as a
+        // test run: the tests may not have seen the final files.
+        if moved && self.verify.changes() == changes {
+            self.verify.background_change();
+        }
+        text
+    }
+
+    /// Tool limits, with `read` pages sized to about an eighth of the context
+    /// budget (at roughly 4 bytes per token).
+    fn tool_limits(&self) -> Limits {
+        let mut limits = self.config.limits.clone();
+        let page = (self.config.budget.max_tokens / 2).clamp(MIN_READ_PAGE, MAX_READ_PAGE);
+        limits.max_read_output_bytes = limits.max_read_output_bytes.min(page);
+        limits
+    }
+
+    /// `read` already returns a bounded page that says how to get the next one.
+    /// Cutting a hole in it makes the model fetch the same lines again, so pages
+    /// stay whole until one turn has read about a quarter of the context budget.
+    fn keep_read_whole(&mut self, tool: &str, text: &str) -> bool {
+        if tool != "read" || self.inline_read_bytes + text.len() > self.config.budget.max_tokens {
+            return false;
+        }
+        self.inline_read_bytes += text.len();
+        true
     }
 
     /// Everything after a tool ran: redaction, verification, UI, spilling, loop
@@ -1352,11 +1803,11 @@ impl Agent {
             output: &out,
         });
 
-        let (mut ctx_text, obs_id) = self.obs.maybe_spill(&out.text);
-        if obs_id.is_some() && !self.registry.is_active("read_obs") {
-            // Make the retrieval tool visible from the next request onward.
-            self.registry.activate(&["read_obs".to_string()]);
-        }
+        let (mut ctx_text, obs_id) = if self.keep_read_whole(&tc.name, &out.text) {
+            (out.text.clone(), None)
+        } else {
+            self.obs.maybe_spill(&out.text)
+        };
         // Once the run is stopping, later results in a parallel batch are still
         // returned (the calls did run) but no longer count toward the loop guard.
         if halt.is_none() {
@@ -1383,6 +1834,64 @@ impl Agent {
         );
         ctx_text
     }
+}
+
+/// Branch the conversation without inheriting the ability to undo the
+/// parent's edits. Copy observation files before publishing the transcript.
+pub fn fork_session(ws: &Workspace, source: &str) -> io::Result<String> {
+    if !valid_session_id(source) {
+        return Err(io::Error::other("invalid session id"));
+    }
+    let sessions = prepare_whim_dir(ws)?.join("sessions");
+    let parent = sessions.join(source);
+    for dir in [&sessions, &parent] {
+        if fs::canonicalize(dir)? != *dir {
+            return Err(io::Error::other("unexpected session symlink"));
+        }
+    }
+    let (file, _) = ws
+        .open_file(&parent.join("transcript.json"))
+        .map_err(io::Error::other)?;
+    let mut t: Transcript = serde_json::from_reader(io::BufReader::new(file))?;
+    if t.session_id != source {
+        return Err(io::Error::other("session id mismatch"));
+    }
+    let id = new_session_id();
+    let dest = sessions.join(&id);
+    fs::create_dir(&dest)?;
+    let obs = parent.join("obs");
+    if obs.try_exists()? {
+        if fs::canonicalize(&obs)? != obs {
+            return Err(io::Error::other("unexpected observation symlink"));
+        }
+        fs::create_dir(dest.join("obs"))?;
+        for entry in fs::read_dir(obs)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".txt"))
+                .is_some_and(crate::context::valid_obs_id)
+                && entry.file_type()?.is_file()
+            {
+                fs::copy(entry.path(), dest.join("obs").join(name))?;
+            }
+        }
+    }
+    t.session_id = id.clone();
+    t.pending_note = Some(format!(
+        "{}\n[whim] Forked from {source}. The workspace is shared. Re-read files before editing.",
+        t.pending_note.unwrap_or_default()
+    ));
+    let mut log = EventLog::new(
+        id.clone(),
+        Some(dest.join("events.jsonl")),
+        Redactor::default(),
+    )?;
+    log.emit("fork", json!({"parent":source}));
+    fileio::atomic_write(ws, &dest.join("transcript.json"), &serde_json::to_vec(&t)?)
+        .map_err(io::Error::other)?;
+    Ok(id)
 }
 
 /// Insert "unknown result" tool messages for any tool call without a result,

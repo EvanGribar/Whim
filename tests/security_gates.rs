@@ -463,13 +463,14 @@ fn credentials_redacted_across_tool_outputs_observations_events_and_transcript()
         )]),
         tool_response(vec![ToolCall::new(
             "c2",
-            "read",
-            json!({"path": "spilled.log", "start": 1, "end": 120}),
+            // `read` pages stay inline, so a large search result does the spilling.
+            "find",
+            json!({"glob": "spilled.log", "pattern": "LEAK_|line 0[0-5]"}),
         )]),
         tool_response(vec![ToolCall::new(
             "c3",
-            "read_obs",
-            json!({"id": "obs_0001", "start": 75, "end": 90}),
+            "read",
+            json!({"path": "obs_0001", "start": 50, "end": 90}),
         )]),
         text_response(&format!("Saw keys {api_key} and {env_token}")),
     ]);
@@ -492,7 +493,7 @@ fn credentials_redacted_across_tool_outputs_observations_events_and_transcript()
     let res = agent.run(&format!("audit {api_key} and {env_token}"));
     assert_eq!(res.status, Status::Completed, "{res:?}");
 
-    // 1. Model-bound tool outputs (inline + spilled + read_obs) must never contain secrets.
+    // 1. Model-bound tool outputs (inline + spilled + read back) must never contain secrets.
     let reqs = p.requests.lock().unwrap();
     for (turn_idx, (msgs, _)) in reqs.iter().enumerate() {
         for m in msgs.iter().filter(|m| m.role == Role::Tool) {
@@ -503,7 +504,7 @@ fn credentials_redacted_across_tool_outputs_observations_events_and_transcript()
             );
         }
     }
-    // Verify redaction placeholder actually appeared in inline and read_obs tool outputs.
+    // Verify redaction placeholder actually appeared in inline and read-back tool outputs.
     let inline_tool_msg = reqs[1]
         .0
         .iter()

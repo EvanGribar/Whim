@@ -126,7 +126,9 @@ fn provider_failure_exits_nonzero_with_message() {
     let dir = tempfile::tempdir().unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", l.local_addr().unwrap());
-    drop(l);
+    // Close the connection without replying. Releasing the port before
+    // spawning Whim lets a concurrent test bind it and answer this request.
+    thread::spawn(move || drop(l.accept()));
     let out = whim(
         dir.path(),
         &["run", "--base-url", &base, "--no-persist", "hello"],
@@ -369,6 +371,253 @@ fn whim_with_config(
         cmd.env(k, v);
     }
     cmd.output().unwrap()
+}
+
+#[test]
+fn plan_restricts_even_guessed_tools_and_loads_only_requested_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let skill = tmp.path().join("skills/review");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "Check API compatibility").unwrap();
+    std::fs::write(root.join("app.py"), "def api(): pass").unwrap();
+    let (base, seen) = fake_server_capturing(vec![
+        completion(json!({"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"write","arguments":r#"{"path":"oops","content":"x"}"#}},
+            {"id":"b","type":"function","function":{"name":"exec","arguments":r#"{"cmd":"echo x > oops"}"#}}
+        ]})),
+        completion(json!({"content":"Plan ready"})),
+    ]);
+    let out = whim_with_config(
+        &root,
+        &tmp.path().join("config.json"),
+        &[("WHIM_FAST_MODEL", "small")],
+        &[
+            "plan",
+            "--skill",
+            "review",
+            "--map",
+            "--route",
+            "auto",
+            "--exec",
+            "allow",
+            "--write",
+            "allow",
+            "--base-url",
+            &base,
+            "--no-stream",
+            "--no-persist",
+            "--json",
+            "Explain api",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!root.join("oops").exists() && !root.join(".whim").exists());
+    let reqs = seen.lock().unwrap();
+    let request = &reqs[0];
+    assert_eq!(request["model"], "small");
+    let message = request["messages"][1]["content"].as_str().unwrap();
+    assert!(message.contains("Check API compatibility") && message.contains("api@1"));
+    assert_eq!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["read", "find", "load_tools"]
+    );
+    assert_eq!(
+        reqs[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("read-only plan mode")))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn fork_keeps_history_and_observations_but_does_not_own_parent_edits() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let base = fake_server(vec![completion(json!({"content":"first answer"}))]);
+    let run = whim(
+        root,
+        &["run", "--base-url", &base, "--no-stream", "--json", "first"],
+    );
+    let r: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let id = r["session_id"].as_str().unwrap();
+    let sessions = root.join(".whim/sessions");
+    let parent = sessions.join(id);
+    std::fs::create_dir_all(parent.join("obs")).unwrap();
+    std::fs::write(parent.join("obs/obs_0001.txt"), "evidence").unwrap();
+    let fork = whim(root, &["fork", id, "--json"]);
+    assert!(
+        fork.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fork.stderr)
+    );
+    let info: Value = serde_json::from_slice(&fork.stdout).unwrap();
+    let child = info["session_id"].as_str().unwrap();
+    assert_ne!(child, id);
+    assert_eq!(
+        std::fs::read_to_string(sessions.join(child).join("obs/obs_0001.txt")).unwrap(),
+        "evidence"
+    );
+    assert!(!sessions.join(child).join("checkpoints").exists());
+    let (base, seen) = fake_server_capturing(vec![completion(json!({"content":"second answer"}))]);
+    assert!(
+        whim(
+            root,
+            &["resume", child, "--base-url", &base, "--no-stream", "next"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        seen.lock().unwrap()[0]["messages"]
+            .to_string()
+            .contains("first answer")
+    );
+    assert!(
+        !std::fs::read_to_string(parent.join("transcript.json"))
+            .unwrap()
+            .contains("second answer")
+    );
+    assert!(whim(root, &["profile", child]).status.success());
+}
+
+#[test]
+fn delegated_edits_stay_in_the_new_worktree() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--no-gpg-sign",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let (base, seen) = fake_server_capturing(vec![
+        completion(json!({"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"write","arguments":r#"{"path":"inside","content":"x"}"#}},
+            {"id":"b","type":"function","function":{"name":"exec","arguments":r#"{"cmd":"echo x > nope"}"#}}
+        ]})),
+        completion(json!({"content":"done"})),
+    ]);
+    let out = whim(
+        &repo,
+        &[
+            "delegate",
+            "trial",
+            "--base-url",
+            &base,
+            "--exec",
+            "allow",
+            "--no-stream",
+            "--json",
+            "make file",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let child = d.path().join("repo-whim-trial");
+    assert!(!repo.join("inside").exists() && child.join("inside").exists());
+    assert!(!child.join("nope").exists());
+    assert!(
+        seen.lock().unwrap()[1]["messages"]
+            .to_string()
+            .contains("permission denied")
+    );
+    assert!(!whim(&repo, &["worktree", "trial"]).status.success());
+}
+
+#[test]
+fn deferred_mcp_advertises_names_without_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    std::fs::write(
+        &config,
+        json!({"mcp_servers":{"docs":{
+            "url": format!("http://{}/mcp", endpoint.local_addr().unwrap()),
+            "defer": true, "tools": ["query", "private"], "exclude_tools": ["private"],
+            "startup_timeout_secs": 0.2
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    for mode in ["allow", "deny"] {
+        let (base, seen) = fake_server_capturing(vec![
+            completion(
+                json!({"tool_calls":[{"id":"1","type":"function","function":{
+                    "name":"load_tools","arguments":"{}"
+                }}]}),
+            ),
+            completion(json!({"content":"done"})),
+        ]);
+        let out = whim_with_config(
+            dir.path(),
+            &config,
+            &[],
+            &[
+                "run",
+                "--base-url",
+                &base,
+                "--no-stream",
+                "--mcp",
+                mode,
+                "list tools",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = seen.lock().unwrap();
+        for value in [&requests[0]["tools"], &requests[1]["messages"]] {
+            let text = value.to_string();
+            assert_eq!(text.contains("mcp__docs__query"), mode == "allow");
+            assert!(!text.contains("mcp__docs__private"));
+        }
+        assert_eq!(
+            endpoint.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]
@@ -627,4 +876,154 @@ fn config_error_ux() {
     let err = String::from_utf8_lossy(&missing_val.stderr);
     assert!(err.contains("--provider requires a value"), "{err}");
     assert!(err.contains("whim --help"), "{err}");
+}
+
+#[test]
+fn command_rules_let_listed_commands_run_without_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = |id: &str, cmd: &str| {
+        completion(
+            json!({"content": null, "tool_calls": [{"id": id, "type": "function",
+                "function": {"name": "exec", "arguments": json!({"cmd": cmd}).to_string()}}]}),
+        )
+    };
+    let (base, seen) = fake_server_capturing(vec![
+        exec("1", "echo hello"),
+        exec("2", "echo hello && mkdir made"),
+        exec("3", "echo secret"),
+        completion(json!({"content": "done"})),
+    ]);
+    let out = whim(
+        dir.path(),
+        &[
+            "run",
+            "--no-stream",
+            "--base-url",
+            &base,
+            "--allow-cmd",
+            "echo",
+            "--deny-cmd",
+            "echo secret",
+            "x",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("only these commands will run: echo"), "{err}");
+    let seen = seen.lock().unwrap();
+    let last = |i: usize| {
+        let m: &Value = &seen[i]["messages"];
+        let m = m.as_array().unwrap().last().unwrap();
+        m["content"].as_str().unwrap().to_string()
+    };
+    assert!(last(1).contains("exit 0") && last(1).contains("hello"));
+    assert!(last(2).contains("requires approval"), "{}", last(2));
+    assert!(last(3).contains("denied by policy"), "{}", last(3));
+    assert!(!dir.path().join("made").exists());
+
+    let bad = whim(dir.path(), &["config", "--allow-cmd", "a && b"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid command rule"));
+}
+
+/// A chat on a real (pseudo) terminal.
+#[cfg(unix)]
+struct Tty {
+    child: std::process::Child,
+    master: std::fs::File,
+    shown: Arc<Mutex<String>>,
+}
+
+#[cfg(unix)]
+impl Tty {
+    fn chat(dir: &std::path::Path, args: &[&str]) -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let (mut m, mut s) = (0, 0);
+        let null = std::ptr::null_mut();
+        // SAFETY: openpty fills in two descriptors that we then own.
+        let (master, slave) = unsafe {
+            assert_eq!(libc::openpty(&mut m, &mut s, null, null as _, null as _), 0);
+            (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s))
+        };
+        let child = Command::new(env!("CARGO_BIN_EXE_whim"))
+            .args(args)
+            .current_dir(dir)
+            .env("WHIM_CONFIG", dir.join("no-such-config.json"))
+            .env("TERM", "xterm")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .spawn()
+            .unwrap();
+        let shown = Arc::new(Mutex::new(String::new()));
+        let (s2, mut reader) = (shown.clone(), master.try_clone().unwrap());
+        thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                s2.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Tty {
+            child,
+            master,
+            shown,
+        }
+    }
+
+    fn wait_for(&self, text: &str) {
+        for _ in 0..400 {
+            if self.shown.lock().unwrap().contains(text) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("no {text:?} in {:?}", self.shown.lock().unwrap());
+    }
+
+    fn send(&mut self, keys: &str) {
+        self.master.write_all(keys.as_bytes()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pasted_lines_are_one_message_and_history_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, seen) = fake_server_capturing(vec![
+        completion(json!({"content": "first answer"})),
+        completion(json!({"content": "second answer"})),
+    ]);
+    let args = ["--no-stream", "--base-url", base.as_str()];
+    let last = |i: usize| {
+        let seen = seen.lock().unwrap();
+        let m = seen[i]["messages"].as_array().unwrap().last().unwrap();
+        m["content"].as_str().unwrap().to_string()
+    };
+
+    let mut t = Tty::chat(dir.path(), &args);
+    t.wait_for("\u{1b}[?2026l"); // prompt drawn
+    t.send("\x1b[200~error:\n  at line 2 \\\nend\x1b[201~\r");
+    t.wait_for("first answer");
+    assert_eq!(last(0), "error:\n  at line 2 \\\nend");
+    drop(t);
+
+    // Up brings the message back in a later session.
+    let mut t = Tty::chat(dir.path(), &args);
+    t.wait_for("\u{1b}[?2026l"); // prompt drawn
+    t.send("\x1b[A\r");
+    t.wait_for("second answer");
+    // Typed before the prompt is back, Enter still sends.
+    t.send("/session\r");
+    t.wait_for("resume with");
+    assert_eq!(last(1), last(0));
 }

@@ -28,8 +28,10 @@ pub struct Usage {
 pub struct ModelResponse {
     pub content: String,
     /// Separate reasoning text (`reasoning_content` from llama.cpp/DeepSeek-style
-    /// servers, `reasoning` from vLLM/Ollama/OpenRouter). Not sent back to the model.
+    /// servers, `reasoning` from vLLM/Ollama/OpenRouter).
     pub reasoning: String,
+    /// The reasoning arrived in `reasoning` rather than `reasoning_content`.
+    pub plain_reasoning: bool,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub finish_reason: String,
@@ -88,6 +90,12 @@ pub trait Provider: Send {
         on_text: TextSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelResponse, ProviderError>;
+
+    /// Allow longer replies after one was cut off. Returns the new limit, or
+    /// `None` when the limit was set by the user or was already raised.
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 // ---------- robust response parsing ----------
@@ -131,6 +139,11 @@ fn content_text(v: Option<&Value>) -> String {
             .join(""),
         _ => String::new(),
     }
+}
+
+fn is_plain_reasoning(v: &Value) -> bool {
+    content_text(v.get("reasoning_content")).is_empty()
+        && !content_text(v.get("reasoning")).is_empty()
 }
 
 /// Reasoning text from a message or delta, under either common field name.
@@ -219,6 +232,7 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
         .get("message")
         .map(reasoning_text)
         .unwrap_or_default();
+    let plain_reasoning = choice.get("message").is_some_and(is_plain_reasoning);
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         if calls.len() > MAX_TOOL_CALLS {
@@ -257,6 +271,7 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
     Ok(ModelResponse {
         content,
         reasoning,
+        plain_reasoning,
         tool_calls,
         usage: parse_usage(body),
         finish_reason: choice
@@ -298,6 +313,7 @@ pub struct StreamAssembler {
     pub max_bytes: usize,
     bytes: usize,
     repeat_content: RepetitionDetector,
+    plain_reasoning: bool,
     repeat_reasoning: RepetitionDetector,
     repeat_args: RepetitionDetector,
 }
@@ -384,6 +400,7 @@ impl StreamAssembler {
         self.bytes += reasoning.len();
         self.repeat_reasoning.push(&reasoning);
         self.reasoning.push_str(&reasoning);
+        self.plain_reasoning |= is_plain_reasoning(delta);
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for tc in calls {
                 let chunk_idx = tc.get("index").and_then(Value::as_u64);
@@ -509,6 +526,7 @@ impl StreamAssembler {
         ModelResponse {
             content: self.content,
             reasoning: self.reasoning,
+            plain_reasoning: self.plain_reasoning,
             tool_calls,
             usage: self.usage,
             finish_reason: self.finish_reason.unwrap_or_else(|| "stop".into()),
@@ -528,6 +546,8 @@ pub struct OpenAiConfig {
     pub allow_insecure_http: bool,
     pub temperature: f64,
     pub max_tokens: u32,
+    /// What `max_tokens` becomes after a reply is cut off. `None` keeps it fixed.
+    pub raised_max_tokens: Option<u32>,
     pub seed: Option<i64>,
     /// llama.cpp prefix-cache hint; only sent to loopback servers.
     pub cache_prompt: bool,
@@ -547,6 +567,7 @@ impl Default for OpenAiConfig {
             allow_insecure_http: false,
             temperature: 0.0,
             max_tokens: 1024,
+            raised_max_tokens: None,
             seed: Some(0),
             cache_prompt: true,
             stream: true,
@@ -904,6 +925,12 @@ pub fn mark_repetition(mut r: ModelResponse) -> ModelResponse {
 }
 
 impl Provider for OpenAiProvider {
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        let limit = self.cfg.raised_max_tokens.take()?;
+        self.cfg.max_tokens = limit;
+        Some(limit)
+    }
+
     /// The HTTP exchange runs on a worker thread so that cancellation is
     /// observed within ~50 ms even while connecting or while a stream is
     /// stalled. On cancel the worker is told to stop and abandoned; a worker
@@ -969,6 +996,7 @@ pub type RecordedRequest = (Vec<Message>, Vec<Value>);
 pub struct ScriptedProvider {
     responses: Arc<Mutex<VecDeque<Result<ModelResponse, ProviderError>>>>,
     pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    pub raised_max_tokens: Option<u32>,
 }
 
 impl ScriptedProvider {
@@ -980,6 +1008,7 @@ impl ScriptedProvider {
         Self {
             responses: Arc::new(Mutex::new(results.into())),
             requests: Default::default(),
+            raised_max_tokens: None,
         }
     }
 
@@ -993,6 +1022,10 @@ impl ScriptedProvider {
 }
 
 impl Provider for ScriptedProvider {
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        self.raised_max_tokens.take()
+    }
+
     fn complete(
         &mut self,
         messages: &[Message],
@@ -1039,6 +1072,15 @@ pub fn text_response(text: &str) -> ModelResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_which_field_carried_the_reasoning() {
+        for (field, plain) in [("reasoning_content", false), ("reasoning", true)] {
+            let body = json!({"choices": [{"message": {"content": "", field: "why"}}]});
+            let r = parse_completion(&body).unwrap();
+            assert_eq!((r.reasoning.as_str(), r.plain_reasoning), ("why", plain));
+        }
+    }
 
     #[test]
     fn parse_completion_handles_malformed_shapes() {
