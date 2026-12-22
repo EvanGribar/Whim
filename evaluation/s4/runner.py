@@ -50,11 +50,11 @@ MODELS: dict[str, dict[str, Any]] = {
     "qwen35-9b-think": {"id": "Qwen3.5-9B-Q4_K_M", "path": CACHE / "qwen35-9b.gguf",
                         "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
                         "flags": ["--reasoning", "on", "--reasoning-format", "deepseek"], "reasoning": True},
-    "gptoss-20b": {"id": "gpt-oss-20b-MXFP4", "path": CACHE / "gptoss-20b.gguf", "sha256": None,
+    "gptoss-20b": {"id": "gpt-oss-20b-MXFP4", "path": CACHE / "gptoss-20b.gguf", "sha256": "be37a636aca0fc1aae0d32325f82f6b4d21495f06823b5fbc1898ae0303e9935",
                    "flags": ["--reasoning-format", "deepseek"], "reasoning": True},
-    "ministral3-8b": {"id": "Ministral-3-8B-Q4_K_M", "path": CACHE / "ministral3-8b.gguf", "sha256": None,
+    "ministral3-8b": {"id": "Ministral-3-8B-Q4_K_M", "path": CACHE / "ministral3-8b.gguf", "sha256": "33e7a72cf5e6e2cfc2f2847075acc013d68bba023e35310cef86b5cf8fdca761",
                       "flags": [], "reasoning": False},
-    "qwen3-4b": {"id": "Qwen3-4B-Instruct-2507-Q4_K_M", "path": CACHE / "qwen3-4b.gguf", "sha256": None,
+    "qwen3-4b": {"id": "Qwen3-4B-Instruct-2507-Q4_K_M", "path": CACHE / "qwen3-4b.gguf", "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
                  "flags": [], "reasoning": False},
 }
 

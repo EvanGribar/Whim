@@ -24,7 +24,7 @@ Graded after the agent exits, outside the agent, by hidden tests or exact answer
 
 All agents go through the Stage 2 recording proxy, which forces the same temperature, seed (= attempt index), `max_tokens`, `cache_prompt` and model-call cap for every request. Same machine, same model file, same wall-clock limit, same permissions (all agents may run commands and edit files without prompts), fresh temporary git workspace per attempt, shuffled order. Each agent runs with its own default prompt and tools; only provider settings are configured.
 
-Output budgets: every comparison states its `max_tokens`. The primary budget is 1024; 4096 is run as a second budget on a subset.
+Output budgets: every comparison states its `max_tokens`. The primary budget and the second budget are set in the amendments below.
 
 ## Infrastructure failures and exclusions (fixed before running)
 
@@ -44,3 +44,9 @@ Pass, termination, wall time, model calls, prompt and output tokens, prompt toke
 ## Reporting
 
 Pass rates with 95% Wilson intervals, paired comparisons on (task, attempt) with an exact McNemar test, per-category breakdown and a failure-mode table. With the sample sizes possible on a 4-vCPU CPU-only machine, differences of a few attempts are reported as inconclusive. No performance claim without a measurement.
+
+## Amendments (all made before any holdout run)
+
+- **2026-12-22, output budget.** The primary `max_tokens` is now 4096, and 1024 is the second budget, run on a subset. Reason: in the first dev run at 1024, Qwen3.5 9B rewrote ordinary 100-line files and was cut off three times in a row, so the budget decided the attempt rather than the agent. The runner sets the budget explicitly for every agent, so Whim's retry with a raised default limit is off in all comparisons.
+- **2026-12-22, time.** Comparison runs are serial, with one model server and one attempt at a time. The first dev run shared one server between four jobs and two attempts hit the time limit for that reason alone. Speed on this shared host also drifts by about 2x over hours, so agents are interleaved within each repeat, and tokens and model calls are the primary efficiency measures; wall time is secondary.
+- **2026-12-22, models.** gpt-oss 20B (a reasoning model) is added as a main model next to Qwen3.5 9B, because it fits in memory here and runs at about 7 tokens/s.

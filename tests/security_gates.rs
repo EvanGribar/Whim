@@ -463,13 +463,14 @@ fn credentials_redacted_across_tool_outputs_observations_events_and_transcript()
         )]),
         tool_response(vec![ToolCall::new(
             "c2",
-            "read",
-            json!({"path": "spilled.log", "start": 1, "end": 120}),
+            // `read` pages stay inline, so a large search result does the spilling.
+            "find",
+            json!({"glob": "spilled.log", "pattern": "LEAK_|line 0[0-5]"}),
         )]),
         tool_response(vec![ToolCall::new(
             "c3",
             "read_obs",
-            json!({"id": "obs_0001", "start": 75, "end": 90}),
+            json!({"id": "obs_0001", "start": 50, "end": 90}),
         )]),
         text_response(&format!("Saw keys {api_key} and {env_token}")),
     ]);
