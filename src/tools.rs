@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
@@ -674,10 +674,10 @@ fn open_existing(
     }
 }
 
+/// Consume the sniffing prefix once. Callers reading the body chain it back on.
 fn read_head(file: &mut fs::File, n: usize) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(n);
     file.by_ref().take(n as u64).read_to_end(&mut head)?;
-    file.seek(SeekFrom::Start(0))?;
     Ok(head)
 }
 
@@ -767,7 +767,8 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     // UTF-16 files are transcoded in memory (bounded by max_edit_bytes).
     let lines: Box<dyn Iterator<Item = std::io::Result<fileio::Line>>> =
         if Encoding::sniff(&head).is_utf16() {
-            let data = match fileio::read_limited(&mut file, env.limits.max_edit_bytes) {
+            let mut input = head.as_slice().chain(file);
+            let data = match fileio::read_limited(&mut input, env.limits.max_edit_bytes) {
                 Ok(d) => d,
                 Err(e) => return ToolOutput::err(ErrorClass::TooLarge, format!("error: {e}")),
             };
@@ -781,11 +782,12 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
                     .into_iter(),
             )
         } else {
-            if head.starts_with(Encoding::Utf8Bom.bom()) {
-                let _ = file.seek(SeekFrom::Start(3));
+            let mut prefix = Cursor::new(head);
+            if prefix.get_ref().starts_with(Encoding::Utf8Bom.bom()) {
+                prefix.set_position(3);
             }
             Box::new(BoundedLines::new(
-                BufReader::new(file),
+                prefix.chain(BufReader::new(file)),
                 env.limits.max_line_chars,
             ))
         };
@@ -857,6 +859,7 @@ fn best_edit_match(content: &str, old: &str) -> Option<(usize, String, f64)> {
         return None;
     }
     let window = old_lines.len();
+    let old_lengths: Vec<_> = old_lines.iter().map(|s| s.chars().count()).collect();
     let max_start = lines.len().saturating_sub(window);
     let step = if max_start <= 2000 {
         1
@@ -864,18 +867,40 @@ fn best_edit_match(content: &str, old: &str) -> Option<(usize, String, f64)> {
         max_start / 2000
     };
     let mut best = (0.0f64, 0usize);
-    let mut i = 0;
-    while i <= max_start {
-        let score: f64 = old_lines
+    for i in (0..=max_start).step_by(step) {
+        let candidate = &lines[i..(i + window).min(lines.len())];
+        // At most the shorter line's bigrams can match. Sum in the same
+        // order as the real score, including zero for missing lines.
+        let upper = old_lengths
             .iter()
-            .zip(&lines[i..(i + window).min(lines.len())])
+            .zip(candidate)
+            .map(|(&a, b)| {
+                let b = b.trim().chars().count();
+                if a == b {
+                    1.0
+                } else if a < 2 || b < 2 {
+                    0.0
+                } else {
+                    2.0 * (a.min(b) - 1) as f64 / (a + b - 2) as f64
+                }
+            })
+            .sum::<f64>()
+            / window as f64;
+        if upper < 0.35 || upper <= best.0 {
+            continue;
+        }
+        let score = old_lines
+            .iter()
+            .zip(candidate)
             .map(|(a, b)| text::bigram_similarity(a, b.trim()))
             .sum::<f64>()
             / window as f64;
         if score > best.0 {
             best = (score, i);
+            if score == 1.0 {
+                break;
+            }
         }
-        i += step;
     }
     if best.0 < 0.35 {
         return None;
@@ -1283,19 +1308,83 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         }
     };
 
+    let SearchResult {
+        hits,
+        considered,
+        sample,
+        note,
+        hit_cap,
+    } = search(env, &base, glob.as_ref(), regex.as_ref(), false);
+    if hits.is_empty() {
+        let what = match pattern {
+            Some(p) => format!("no matches for {p:?} across {considered} file(s)"),
+            None => format!("no files matched glob={:?}", glob_pat.unwrap_or("*")),
+        };
+        let samples = if sample.is_empty() {
+            "(none)".to_string()
+        } else {
+            sample.join(", ")
+        };
+        let elsewhere = if base != env.ws.root() {
+            let hints = search(env, env.ws.root(), glob.as_ref(), regex.as_ref(), true);
+            matches_elsewhere(&hints.hits)
+        } else {
+            String::new()
+        };
+        return ToolOutput::empty(
+            ErrorClass::EmptySearch,
+            format!("{what} under {raw_dir:?}. Sample files: {samples}{elsewhere}{note}"),
+        );
+    }
+    let mut out = hits.join("\n");
+    if regex.is_none() && considered > hits.len() {
+        out.push_str(&format!("\n...({} more files)", considered - hits.len()));
+    }
+    if hit_cap {
+        out.push_str(&format!(
+            "\n...(capped at {} hits; narrow path or glob)",
+            env.limits.max_search_hits
+        ));
+    }
+    out.push_str(&note);
+    ToolOutput::ok(out)
+}
+
+const SHOW_HINTS: usize = 5;
+
+struct SearchResult {
+    hits: Vec<String>,
+    considered: usize,
+    sample: Vec<String>,
+    note: String,
+    hit_cap: bool,
+}
+
+/// A fallback search needs only the first few matches and one more to
+/// distinguish a partial list. Normal glob listings keep their exact count.
+fn search(
+    env: &ToolEnv<'_>,
+    base: &Path,
+    glob: Option<&globset::GlobMatcher>,
+    regex: Option<&regex::Regex>,
+    hint_only: bool,
+) -> SearchResult {
     let deadline = Instant::now() + env.limits.search_deadline;
-    let max_hits = env.limits.max_search_hits;
+    let max_hits = if hint_only {
+        env.limits.max_search_hits.min(SHOW_HINTS + 1)
+    } else {
+        env.limits.max_search_hits
+    };
     let mut stats = WalkStats::default();
     let mut considered = 0usize;
     let mut sample: Vec<String> = Vec::new();
     let mut hits: Vec<String> = Vec::new();
-    let mut file_hits = 0usize;
     let mut skipped_large = 0usize;
     let mut skipped_binary = 0usize;
     let mut hit_cap = false;
 
     let mut visit = |real: &Path, rel: String| -> bool {
-        if let Some(g) = &glob {
+        if let Some(g) = glob {
             let name = rel.rsplit('/').next().unwrap_or(&rel);
             if !g.is_match(&rel) && !g.is_match(name) {
                 return true;
@@ -1305,12 +1394,11 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         if sample.len() < 10 {
             sample.push(rel.clone());
         }
-        let Some(rx) = &regex else {
-            file_hits += 1;
+        let Some(rx) = regex else {
             if hits.len() < max_hits {
                 hits.push(rel);
             }
-            return true;
+            return !hint_only || hits.len() < max_hits;
         };
         if fs::metadata(real).map(|m| m.len()).unwrap_or(0) > env.limits.max_search_file_bytes {
             skipped_large += 1;
@@ -1326,7 +1414,8 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
             skipped_binary += 1;
             return true;
         }
-        for (n, line) in BoundedLines::new(BufReader::new(f), 64 * 1024).enumerate() {
+        let input = head.as_slice().chain(BufReader::new(f));
+        for (n, line) in BoundedLines::new(input, 64 * 1024).enumerate() {
             let Ok(line) = line else { break };
             if let Some(m) = rx.find(&line.text) {
                 let t = line.text.trim();
@@ -1350,12 +1439,12 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     };
 
     if base.is_file() {
-        let rel = env.ws.rel(&base);
-        visit(&base, rel);
+        let rel = env.ws.rel(base);
+        visit(base, rel);
     } else {
         walk::walk_files(
             env.ws,
-            &base,
+            base,
             env.limits.max_walk_files,
             Some(deadline),
             &mut stats,
@@ -1379,64 +1468,28 @@ fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         format!("\n[{}]", notes.join("; "))
     };
 
-    if hits.is_empty() {
-        let what = match pattern {
-            Some(p) => format!("no matches for {p:?} across {considered} file(s)"),
-            None => format!("no files matched glob={:?}", glob_pat.unwrap_or("*")),
-        };
-        let samples = if sample.is_empty() {
-            "(none)".to_string()
-        } else {
-            sample.join(", ")
-        };
-        let elsewhere = if base != env.ws.root() {
-            matches_elsewhere(env, args)
-        } else {
-            String::new()
-        };
-        return ToolOutput::empty(
-            ErrorClass::EmptySearch,
-            format!("{what} under {raw_dir:?}. Sample files: {samples}{elsewhere}{note}"),
-        );
+    SearchResult {
+        hits,
+        considered,
+        sample,
+        note,
+        hit_cap,
     }
-    let mut out = hits.join("\n");
-    if regex.is_none() && file_hits > hits.len() {
-        out.push_str(&format!("\n...({} more files)", file_hits - hits.len()));
-    }
-    if hit_cap {
-        out.push_str(&format!(
-            "\n...(capped at {max_hits} hits; narrow path or glob)"
-        ));
-    }
-    out.push_str(&note);
-    ToolOutput::ok(out)
 }
 
-/// After an empty search in a subdirectory, run the same search from the
-/// workspace root and name up to a few places where it does match. Small
-/// models often guess the wrong directory and conclude the thing doesn't exist.
-fn matches_elsewhere(env: &ToolEnv<'_>, args: &Map<String, Value>) -> String {
-    const SHOW: usize = 5;
-    let mut root_args = args.clone();
-    root_args.insert("path".into(), Value::String(".".into()));
-    let out = handle_find(env, &root_args);
-    if !out.ok || out.error_class == ErrorClass::EmptySearch {
+fn matches_elsewhere(lines: &[String]) -> String {
+    if lines.is_empty() {
         return String::new();
     }
-    let lines: Vec<&str> = out
-        .text
-        .lines()
-        .filter(|l| !l.starts_with("...") && !l.starts_with('['))
-        .collect();
     let mut s = format!(
         "\nThe same search from the workspace root matches {}:",
-        if lines.len() > SHOW {
+        if lines.len() > SHOW_HINTS {
             "elsewhere (first few)"
         } else {
             "elsewhere"
         }
     );
-    for l in lines.iter().take(SHOW) {
+    for l in lines.iter().take(SHOW_HINTS) {
         s.push_str("\n  ");
         s.push_str(l);
     }

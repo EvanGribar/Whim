@@ -97,14 +97,16 @@ impl BoundedSink {
         self.total > (self.head.len() + self.tail.len()) as u64
     }
 
-    fn render(&self) -> String {
-        let mut data = self.head.clone();
-        if self.truncated() {
-            let omitted = self.total - (self.head.len() + self.tail.len()) as u64;
+    fn render(self) -> String {
+        let omitted = self.total - (self.head.len() + self.tail.len()) as u64;
+        let mut data = self.head;
+        if omitted > 0 {
             data.extend_from_slice(format!("\n...[{omitted} bytes omitted]...\n").as_bytes());
         }
-        data.extend(self.tail.iter());
-        String::from_utf8_lossy(&data).into_owned()
+        let (first, second) = self.tail.as_slices();
+        data.extend_from_slice(first);
+        data.extend_from_slice(second);
+        crate::text::into_string_lossy(data)
     }
 }
 
@@ -176,14 +178,14 @@ pub fn run_command(
     };
     Ok(ExecResult {
         exit_code,
-        stdout: out.render(),
-        stderr: err.render(),
         timed_out: outcome.timed_out,
         cancelled: outcome.cancelled,
         truncated: out.truncated() || err.truncated(),
         duration_ms: start.elapsed().as_millis() as u64,
         stdout_bytes: out.total,
         stderr_bytes: err.total,
+        stdout: out.render(),
+        stderr: err.render(),
     })
 }
 
@@ -517,12 +519,31 @@ mod tests {
         for i in 0..1000u32 {
             s.feed(format!("{i:04}\n").as_bytes());
         }
+        assert!(s.head.len() + s.tail.len() <= 64);
+        assert_eq!(s.total, 5000);
         let r = s.render();
         assert!(r.starts_with("0000\n"));
         assert!(r.ends_with("0999\n"));
         assert!(r.contains("bytes omitted"));
-        assert!(s.head.len() + s.tail.len() <= 64);
-        assert_eq!(s.total, 5000);
+    }
+
+    #[test]
+    fn sink_preserves_wrapped_tail_and_lossy_utf8() {
+        let mut sink = BoundedSink::new(65);
+        let mut bytes: Vec<u8> = (0..100).collect();
+        bytes[99] = 0xff;
+        for chunk in bytes.chunks(7) {
+            sink.feed(chunk);
+        }
+        assert_eq!(sink.head.len() + sink.tail.len(), 65);
+        assert_eq!(
+            sink.render(),
+            format!(
+                "{}\n...[35 bytes omitted]...\n{}",
+                String::from_utf8_lossy(&bytes[..32]),
+                String::from_utf8_lossy(&bytes[67..])
+            )
+        );
     }
 
     #[test]
