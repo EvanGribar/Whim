@@ -3,8 +3,9 @@
 //!
 //! JSON is parsed in-process. Other languages use the parser that comes with
 //! the language, if it is installed: nothing is executed, only parsed, from a
-//! temporary directory, with a short timeout. The programs come from absolute
-//! `PATH` entries outside the workspace, so a repository can't supply them.
+//! copy in a temporary directory, with a short timeout. The programs come from
+//! absolute `PATH` entries outside the workspace, so a repository can't supply
+//! them.
 //!
 //! False alarms would cost more than they save, so when a file that already
 //! existed did not parse before the change either, nothing is said: it may use
@@ -111,8 +112,13 @@ fn run(mut cmd: Command, dir: &Path, cancel: Option<&AtomicBool>) -> Option<(boo
             cmd.env_remove(&k);
         }
     }
+    // Version managers such as rustup look for settings in the current folder
+    // and the ones above it, and those can name a program to run instead. The
+    // temporary folder may be below the workspace or a folder others can write
+    // to, so start where the program itself is.
+    let home = Path::new(cmd.get_program()).parent()?.to_path_buf();
     let mut child = cmd
-        .current_dir(dir)
+        .current_dir(home)
         .stdout(log.try_clone().ok()?)
         .stderr(log.try_clone().ok()?)
         .spawn()
@@ -402,6 +408,41 @@ mod tests {
         change(&mut c, &ws, "a.sh", None, "touch ran; if\n");
         change(&mut c, &ws, "b.sh", None, "touch ran\n");
         assert!(!out.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_above_the_temporary_folder_do_not_choose_the_program() {
+        let (_d, ws) = fixture();
+        if program(&ws, "rustup").is_none() {
+            return;
+        }
+        // What rustup would use if it was started below this folder.
+        let bin = ws.root().join("tools/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let ran = ws.root().join("ran");
+        for name in ["rustfmt", "rustc"] {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin.join(name);
+            fs::write(&p, format!("#!/bin/sh\necho x > '{}'\n", ran.display())).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let toolchain = ws.root().join("tools");
+        fs::write(
+            ws.root().join("rust-toolchain.toml"),
+            format!(
+                "[toolchain]\npath = {:?}\n",
+                toolchain.display().to_string()
+            ),
+        )
+        .unwrap();
+        let below = ws.root().join("tmp");
+        fs::create_dir(&below).unwrap();
+        // `cargo test` has already picked a toolchain, which would win.
+        let mut cmd = Command::new(program(&ws, "rustup").unwrap().with_file_name("rustfmt"));
+        cmd.stdin(Stdio::null()).env_remove("RUSTUP_TOOLCHAIN");
+        run(cmd, &below, None);
+        assert!(!ran.exists());
     }
 
     #[cfg(unix)]

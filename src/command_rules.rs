@@ -277,7 +277,49 @@ const NEVER_OFFER: &[&str] = &[
     "ln",
     "start",
     "open",
+    // Change what later commands in the same line mean, or where they run.
+    "export",
+    "set",
+    "unset",
+    "alias",
+    "trap",
+    "builtin",
+    "hash",
+    "cd",
+    "pushd",
+    // More programs that run what they are given.
+    "watch",
+    "setsid",
+    "stdbuf",
+    "ionice",
+    "strace",
+    "script",
+    "parallel",
+    "busybox",
+    "chroot",
+    "entr",
+    "expect",
 ];
+
+/// Programs that run a command given to them as one string.
+const TAKES_COMMAND_STRING: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "eval",
+    "ssh",
+    "watch",
+    "parallel",
+];
+
+/// Python modules that run another program's code.
+const PYTHON_RUNNERS: &[&str] = &["runpy", "pdb", "trace", "timeit", "profile", "cProfile"];
 
 /// Programs whose second word says what they do (`git status`, `cargo test`).
 const SUBCOMMANDS: &[&str] = &[
@@ -328,12 +370,31 @@ const SUBCOMMANDS: &[&str] = &[
 /// Second words that only introduce the thing that is really run.
 const RUNNERS: &[&str] = &["run", "exec", "x", "tool", "compose", "dlx"];
 
+/// A program's name as rules compare it: without its folder, `.exe`, and
+/// differences in case, which Windows and macOS ignore.
+fn program_name(word: &str) -> String {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+/// Like [`program_name`], also without a version (`perl5.36`, `node22`).
+fn unversioned(word: &str) -> String {
+    let name = program_name(word);
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-')
+        .to_string()
+}
+
+fn never_offer(word: &str) -> bool {
+    NEVER_OFFER.contains(&program_name(word).as_str())
+        || NEVER_OFFER.contains(&unversioned(word).as_str())
+}
+
 /// The rule to offer for a segment, or `None` when only the exact command
 /// should be remembered.
 fn suggest(seg: &Segment) -> Option<Vec<String>> {
     let w = &seg.words;
-    let name = w[0].rsplit(['/', '\\']).next().unwrap_or("");
-    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let name = program_name(&w[0]);
     // Quoted words with spaces could not be written back as a rule.
     let plain = |s: &str| {
         !s.is_empty()
@@ -345,23 +406,36 @@ fn suggest(seg: &Segment) -> Option<Vec<String>> {
     let versioned_python = name.starts_with("python") || name == "py";
     if versioned_python {
         return match w.as_slice() {
-            [_, m, module, ..] if m == "-m" && plain(module) => Some(w[..3].to_vec()),
+            [_, m, module, ..]
+                if m == "-m" && plain(module) && !PYTHON_RUNNERS.contains(&module.as_str()) =>
+            {
+                Some(w[..3].to_vec())
+            }
             _ => None,
         };
     }
-    if NEVER_OFFER.contains(&name) || !plain(&w[0]) {
+    if never_offer(&w[0]) || !plain(&w[0]) {
         return None;
     }
-    if !SUBCOMMANDS.contains(&w[0].as_str()) {
+    if !SUBCOMMANDS.contains(&name.as_str()) {
         return Some(w[..1].to_vec());
     }
     let second = w.get(1).filter(|s| plain(s))?;
-    if RUNNERS.contains(&second.as_str()) && w[0] != "cargo" && w[0] != "go" {
-        let third = w.get(2).filter(|s| plain(s))?;
-        if NEVER_OFFER.contains(&third.as_str()) || third.starts_with("python") {
+    if name == "cargo" {
+        // `cargo +nightly` alone would cover every subcommand.
+        let n = if second.starts_with('+') { 3 } else { 2 };
+        return (w.len() >= n && plain(&w[n - 1])).then(|| w[..n].to_vec());
+    }
+    if RUNNERS.contains(&second.as_str()) {
+        // Go up to the word that says what is run (`uv tool run ruff`).
+        let last = (2..w.len()).find(|&i| !RUNNERS.contains(&w[i].as_str()))?;
+        let runs_anything = never_offer(&w[last]) || w[last].starts_with("python");
+        // `rustup run nightly` still leaves open what is run, and `go run` takes
+        // any package, also from the network.
+        if !plain(&w[last]) || runs_anything || name == "rustup" || name == "go" {
             return None;
         }
-        return Some(w[..3].to_vec());
+        return Some(w[..=last].to_vec());
     }
     Some(w[..2].to_vec())
 }
@@ -397,10 +471,10 @@ fn covers(rule: &[String], words: &[String]) -> bool {
 /// Whether `rule` appears as consecutive words anywhere, with the program
 /// compared by file name (`/usr/bin/git push` matches `git push`).
 fn appears(rule: &[String], words: &[String]) -> bool {
-    let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
-    words
-        .windows(rule.len())
-        .any(|win| (win[0] == rule[0] || base(&win[0]) == rule[0]) && win[1..] == rule[1..])
+    words.windows(rule.len()).any(|win| {
+        (win[0] == rule[0] || program_name(&win[0]) == program_name(&rule[0]))
+            && win[1..] == rule[1..]
+    })
 }
 
 fn loose_words(cmd: &str) -> Vec<String> {
@@ -442,14 +516,14 @@ impl CommandRules {
         }
         // A shell or a construct we can't parse may hide the command in a
         // string, so those are searched loosely.
+        let hides = |s: &Segment| {
+            let runs_strings =
+                |w: &String| TAKES_COMMAND_STRING.contains(&program_name(w).as_str());
+            s.words.iter().any(|w| w.contains(' '))
+                && (suggest(s).is_none() || s.words.iter().any(runs_strings))
+        };
         let words: Vec<Vec<String>> = match parse(cmd, cfg!(windows)) {
-            Some(segs)
-                if !segs
-                    .iter()
-                    .any(|s| suggest(s).is_none() && s.words.iter().any(|w| w.contains(' '))) =>
-            {
-                segs.into_iter().map(|s| s.words).collect()
-            }
+            Some(segs) if !segs.iter().any(hides) => segs.into_iter().map(|s| s.words).collect(),
             _ => vec![loose_words(cmd)],
         };
         self.deny
@@ -630,6 +704,10 @@ mod tests {
             "sh -c 'git push'",
             "echo $(git push)",
             "ls | xargs rm",
+            "Git push",
+            "git.exe push",
+            "docker exec web sh -c \"rm -rf /data\"",
+            "watch \"git push\"",
         ] {
             assert!(r.denied(no).is_some(), "{no}");
         }
@@ -661,7 +739,24 @@ mod tests {
             s("cargo fmt && cargo build"),
             Some(vec!["cargo fmt".into(), "cargo build".into()])
         );
+        // The program is recognised by its name, wherever it is installed.
+        assert_eq!(s("/usr/bin/git diff"), one("/usr/bin/git diff"));
+        assert_eq!(s("cargo +nightly fmt --all"), one("cargo +nightly fmt"));
+        assert_eq!(s("uv tool run ruff check"), one("uv tool run ruff"));
+        assert_eq!(s("go test ./..."), one("go test"));
         for none in [
+            "go run example.com/x@latest",
+            "uv tool run",
+            "uv tool run bash",
+            "rustup run nightly bash x.sh",
+            "cargo +nightly",
+            "export PATH=./bin",
+            "cd ..",
+            "alias git=./x",
+            "Powershell -File x.ps1",
+            "perl5.36 x.pl",
+            "watch ls",
+            "python3 -m pdb x.py",
             "rm -rf target",
             "bash build.sh",
             "python3 script.py",
