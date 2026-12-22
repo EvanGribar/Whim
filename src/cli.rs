@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::agent::{
     Agent, AgentConfig, AgentResult, SYSTEM_PROMPT, Status, UiEvent, valid_session_id,
 };
+use crate::command_rules::{CommandRules, parse_rule};
 use crate::config::{self, Overrides, PRESETS, Settings};
 use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
 use crate::events::{load_events, summarize};
@@ -47,6 +48,9 @@ OPTIONS:
   -m, --model <NAME>        Model name sent to the server
       --api-key-env <VAR>   Read the API key from this environment variable
       --exec <MODE>         Shell commands: ask | allow | deny (default: ask)
+      --allow-cmd <PREFIX>  Run commands starting with PREFIX, such as \"cargo test\",
+                            without asking when --exec is ask (repeatable)
+      --deny-cmd <PREFIX>   Always refuse commands starting with PREFIX (repeatable)
       --write <MODE>        File edits: allow | ask | deny (default: allow)
       --mcp <MODE>          MCP server tools: ask | allow | deny (default: ask;
                             overrides per-server settings when given)
@@ -148,6 +152,8 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--temperature" => cli.overrides.temperature = Some(parse_num(&flag, &value(&flag)?)?),
             "--seed" => cli.overrides.seed = Some(parse_num(&flag, &value(&flag)?)?),
             "--test-cmd" => cli.overrides.test_commands.push(value(&flag)?),
+            "--allow-cmd" => cli.overrides.allow_commands.push(value(&flag)?),
+            "--deny-cmd" => cli.overrides.deny_commands.push(value(&flag)?),
             "--no-stream" => cli.overrides.no_stream = true,
             "--allow-insecure-http" => cli.overrides.allow_insecure_http = true,
             "--no-cache" => cli.overrides.no_cache = true,
@@ -377,42 +383,63 @@ fn approver_available() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
-fn tty_approver() -> crate::permissions::Approver {
+/// What a typed reply to an approval question means. `rules` are the prefix
+/// rules on offer, if any. Text that isn't one of the choices declines the
+/// request and is passed on to the model.
+fn parse_approval(line: &str, rules: Option<Vec<Vec<String>>>) -> Approval {
+    let line = line.trim();
+    match (line.to_ascii_lowercase().as_str(), rules) {
+        ("y" | "yes", _) => Approval::Once,
+        ("a" | "always", _) => Approval::Always,
+        ("p" | "prefix", Some(r)) => Approval::AlwaysRules(r),
+        ("" | "n" | "no" | "p" | "prefix", _) => Approval::Deny,
+        _ => {
+            let why = line
+                .strip_prefix("n ")
+                .or_else(|| line.strip_prefix("no "))
+                .or_else(|| line.strip_prefix("no, "))
+                .unwrap_or(line);
+            Approval::DenyWith(why.trim().to_string())
+        }
+    }
+}
+
+fn tty_approver(rules: Arc<Mutex<CommandRules>>) -> crate::permissions::Approver {
     let style = Style::new();
     Box::new(move |cap, tool, args| {
+        let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let what = match cap {
-            Capability::Exec => format!(
-                "run: {}",
-                args.get("cmd").and_then(Value::as_str).unwrap_or("")
-            ),
-            Capability::Write => format!(
-                "write: {}",
-                args.get("path").and_then(Value::as_str).unwrap_or("")
-            ),
+            Capability::Exec => format!("run: {}", s("cmd")),
+            Capability::Write => format!("{tool}: {}", s("path")),
             Capability::Mcp => format!(
                 "call {tool} {}",
                 text::clip(&serde_json::to_string(args).unwrap_or_default(), 400)
             ),
         };
+        let offer = (cap == Capability::Exec)
+            .then(|| {
+                let rules = rules.lock().unwrap_or_else(|e| e.into_inner());
+                rules.suggestions(s("cmd"))
+            })
+            .flatten();
         let always = match cap {
-            Capability::Exec => "always this exact command",
-            Capability::Write => "always for writes",
-            Capability::Mcp => "always this tool (any arguments)",
+            Capability::Exec => "lways this exact command",
+            Capability::Write => "lways for writes",
+            Capability::Mcp => "lways this tool (any arguments)",
         };
+        let prefix = offer.as_ref().map_or(String::new(), |r| {
+            let names: Vec<String> = r.iter().map(|w| format!("`{} …`", w.join(" "))).collect();
+            format!(" / [p] always {}", names.join(" and "))
+        });
         eprint!(
-            "{} {}\n  [y]es / [n]o / [a]{}: ",
+            "{} {}\n  [y]es / [n]o / [a]{always}{prefix}, or say what to do instead: ",
             style.yellow("whim wants to"),
-            style.bold(&what),
-            &always[1..]
+            style.bold(&text::printable(&what)),
         );
         let _ = io::stderr().flush();
         let mut line = String::new();
-        if io::stdin().lock().read_line(&mut line).is_err() {
-            return Approval::Deny;
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => Approval::Once,
-            "a" | "always" => Approval::Always,
+        match io::stdin().lock().read_line(&mut line) {
+            Ok(n) if n > 0 => parse_approval(&line, offer),
             _ => Approval::Deny,
         }
     })
@@ -446,7 +473,8 @@ fn build_agent(
         stream: s.stream,
         ..Default::default()
     });
-    let mut perms = PermissionPolicy::new(s.exec, s.write);
+    let mut perms = PermissionPolicy::new(s.exec, s.write)
+        .with_rules(CommandRules::new(&s.allow_commands, &s.deny_commands)?);
     perms.mcp = s.mcp;
     if !s.mcp_forced {
         for server in &s.mcp_servers {
@@ -456,7 +484,8 @@ fn build_agent(
         }
     }
     if approver_available() {
-        perms = perms.with_approver(tty_approver());
+        let rules = perms.shared_rules();
+        perms = perms.with_approver(tty_approver(rules));
     }
     let instructions = load_instructions(&workspace, s);
     if interactive_ui && !instructions.is_empty() {
@@ -708,9 +737,16 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
 
 fn warn_exec_mode(s: &Settings) {
     if s.exec == Mode::Ask && !approver_available() {
-        eprintln!(
-            "note: shell commands need approval but there is no terminal to ask; they will be refused (use --exec allow to permit them)"
-        );
+        if s.allow_commands.is_empty() {
+            eprintln!(
+                "note: shell commands need approval but there is no terminal to ask; they will be refused (use --allow-cmd PREFIX or --exec allow to permit them)"
+            );
+        } else {
+            eprintln!(
+                "note: there is no terminal to ask, so only these commands will run: {}",
+                s.allow_commands.join(" | ")
+            );
+        }
     }
     if s.exec == Mode::Allow {
         eprintln!(
@@ -786,7 +822,7 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             match parts.next().unwrap_or("") {
                 "exit" | "quit" | "q" => return Ok(0),
                 "help" => eprintln!(
-                    "/exit  quit\n/reset  clear the conversation\n/context  show how full the context window is\n/compact [focus]  replace the conversation with a model-written summary\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
+                    "/exit  quit\n/reset  clear the conversation\n/context  show how full the context window is\n/compact [focus]  replace the conversation with a model-written summary\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\n/allow [prefix]  run commands starting with prefix without asking; alone, list the rules\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
                 ),
                 "reset" => {
                     agent.reset();
@@ -864,6 +900,23 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
                     }
                     _ => eprintln!("usage: /exec ask|allow|deny"),
                 },
+                "allow" => {
+                    let rule = cmd.trim_start_matches("allow").trim();
+                    if rule.is_empty() {
+                        print_rules(&agent);
+                    } else {
+                        match parse_rule(rule) {
+                            Ok(r) => {
+                                eprintln!(
+                                    "`{} …` runs without asking in this session",
+                                    r.join(" ")
+                                );
+                                agent.permissions.rules().add_allow(r);
+                            }
+                            Err(e) => eprintln!("{}", style.yellow(&e)),
+                        }
+                    }
+                }
                 other => eprintln!("unknown command /{other} (try /help)"),
             }
             continue;
@@ -882,6 +935,20 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
         }
         eprintln!("{}", style.dim(&status_line(&r)));
     }
+}
+
+fn print_rules(agent: &Agent) {
+    let rules = agent.permissions.rules();
+    let list = |name: &str, r: Vec<String>| {
+        for rule in r {
+            eprintln!("{name}  {rule} …");
+        }
+    };
+    if rules.allow_rules().is_empty() && rules.deny_rules().is_empty() {
+        eprintln!("no command rules (add one with /allow <prefix>)");
+    }
+    list("allow", rules.allow_rules());
+    list("deny ", rules.deny_rules());
 }
 
 fn sessions_dir(cli: &Cli) -> PathBuf {
@@ -1267,6 +1334,12 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     if !s.test_commands.is_empty() {
         println!("test_commands : {}", s.test_commands.join(" | "));
     }
+    if !s.allow_commands.is_empty() {
+        println!("allow_commands: {}", s.allow_commands.join(" | "));
+    }
+    if !s.deny_commands.is_empty() {
+        println!("deny_commands : {}", s.deny_commands.join(" | "));
+    }
     println!(
         "instructions  : {}",
         if s.instructions { "on" } else { "off" }
@@ -1359,6 +1432,26 @@ mod tests {
 
     fn args(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn approval_replies() {
+        let rules = || Some(vec![vec!["cargo".to_string(), "test".to_string()]]);
+        assert_eq!(parse_approval("Y\n", rules()), Approval::Once);
+        assert_eq!(parse_approval("a", None), Approval::Always);
+        assert_eq!(
+            parse_approval("p", rules()),
+            Approval::AlwaysRules(rules().unwrap())
+        );
+        for no in ["", "\n", "n", "No"] {
+            assert_eq!(parse_approval(no, rules()), Approval::Deny);
+        }
+        // `p` when it wasn't offered must not approve anything.
+        assert_eq!(parse_approval("p", None), Approval::Deny);
+        assert_eq!(
+            parse_approval("no, use make test\n", None),
+            Approval::DenyWith("use make test".into())
+        );
     }
 
     #[test]

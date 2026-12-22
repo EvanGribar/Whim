@@ -62,7 +62,7 @@ fn hint_for(tool: &str, class: ErrorClass) -> &'static str {
             "Run a narrower command or inspect the script before re-running."
         }
         "exec" if class == ErrorClass::PermissionDenied => {
-            "Shell execution is not permitted; continue with file tools or ask the user."
+            "That command is not permitted; follow any reason given, use file tools, or ask the user."
         }
         "exec" => {
             "Read the failing output carefully and fix the underlying file or command before re-running."

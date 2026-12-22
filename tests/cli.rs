@@ -628,3 +628,51 @@ fn config_error_ux() {
     assert!(err.contains("--provider requires a value"), "{err}");
     assert!(err.contains("whim --help"), "{err}");
 }
+
+#[test]
+fn command_rules_let_listed_commands_run_without_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = |id: &str, cmd: &str| {
+        completion(
+            json!({"content": null, "tool_calls": [{"id": id, "type": "function",
+                "function": {"name": "exec", "arguments": json!({"cmd": cmd}).to_string()}}]}),
+        )
+    };
+    let (base, seen) = fake_server_capturing(vec![
+        exec("1", "echo hello"),
+        exec("2", "echo hello && mkdir made"),
+        exec("3", "echo secret"),
+        completion(json!({"content": "done"})),
+    ]);
+    let out = whim(
+        dir.path(),
+        &[
+            "run",
+            "--no-stream",
+            "--base-url",
+            &base,
+            "--allow-cmd",
+            "echo",
+            "--deny-cmd",
+            "echo secret",
+            "x",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("only these commands will run: echo"), "{err}");
+    let seen = seen.lock().unwrap();
+    let last = |i: usize| {
+        let m: &Value = &seen[i]["messages"];
+        let m = m.as_array().unwrap().last().unwrap();
+        m["content"].as_str().unwrap().to_string()
+    };
+    assert!(last(1).contains("exit 0") && last(1).contains("hello"));
+    assert!(last(2).contains("requires approval"), "{}", last(2));
+    assert!(last(3).contains("denied by policy"), "{}", last(3));
+    assert!(!dir.path().join("made").exists());
+
+    let bad = whim(dir.path(), &["config", "--allow-cmd", "a && b"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid command rule"));
+}

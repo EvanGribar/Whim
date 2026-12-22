@@ -4,6 +4,7 @@ pub mod agent;
 pub mod answer_format;
 pub mod checkpoint;
 pub mod cli;
+pub mod command_rules;
 pub mod config;
 pub mod context;
 pub mod events;
