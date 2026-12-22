@@ -311,7 +311,7 @@ fn progressive_discovery_through_provider_requests() {
 }
 
 #[test]
-fn spilled_output_activates_read_obs_and_is_retrievable() {
+fn spilled_output_is_read_back_without_changing_the_tools() {
     let dir = tempfile::tempdir().unwrap();
     let big: String = (1..=400)
         .map(|i| format!("row {i:04} {}\n", "z".repeat(20)))
@@ -321,8 +321,8 @@ fn spilled_output_activates_read_obs_and_is_retrievable() {
         tool_response(vec![call("c1", "find", json!({"pattern": "row"}))]),
         tool_response(vec![call(
             "c2",
-            "read_obs",
-            json!({"id": "obs_0001", "start": 50, "end": 60}),
+            "read",
+            json!({"path": "obs_0001", "start": 50, "end": 60}),
         )]),
         text_response("done"),
     ]);
@@ -332,7 +332,8 @@ fn spilled_output_activates_read_obs_and_is_retrievable() {
     };
     let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::default());
     assert_eq!(a.run("read it").status, Status::Completed);
-    assert!(p.tool_names(1).contains(&"read_obs".to_string()));
+    // A changed tool list would cost the server its cached prompt prefix.
+    assert_eq!(p.tool_names(1), p.tool_names(0));
     let reqs = p.requests.lock().unwrap();
     let spilled = reqs[1].0.last().unwrap().content.clone().unwrap();
     assert!(
@@ -1486,8 +1487,7 @@ fn long_session_stays_within_the_context_budget() {
             .as_deref()
             .is_some_and(|c| c.starts_with(whim::context::ELIDED_MARKER))
     }));
-    let tools = &reqs.last().unwrap().1;
-    assert!(tools.iter().any(|s| s["function"]["name"] == "read_obs"));
+    assert_eq!(reqs.last().unwrap().1, reqs[0].1, "tools stay the same");
     assert_tool_calls_answered(last);
 }
 
@@ -1605,7 +1605,7 @@ fn summarize_history_replaces_the_conversation_and_keeps_a_record() {
     assert_eq!(a.messages().len(), 2);
     let summary = a.messages()[1].content.clone().unwrap();
     assert!(summary.starts_with(whim::agent::SUMMARY_MARKER));
-    assert!(summary.contains("it says alpha") && summary.contains("read_obs id="));
+    assert!(summary.contains("it says alpha") && summary.contains("read path=obs_"));
 
     // The next task joins the summary message so roles keep alternating.
     assert_eq!(a.run("and now?").final_answer, "next answer");
@@ -1615,12 +1615,7 @@ fn summarize_history_replaces_the_conversation_and_keeps_a_record() {
     assert_eq!(last[1].role, Role::User);
     let joined = last[1].content.as_deref().unwrap();
     assert!(joined.contains("it says alpha") && joined.ends_with("and now?"));
-    assert!(
-        reqs[3]
-            .1
-            .iter()
-            .any(|s| s["function"]["name"] == "read_obs")
-    );
+    assert_eq!(reqs[3].1, reqs[0].1, "tools stay the same");
 }
 
 #[test]

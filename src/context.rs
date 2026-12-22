@@ -136,7 +136,7 @@ impl ObservationStore {
         let tail = text::tail(text, self.inline_limit / 4);
         let omitted = text.len() - head.len() - tail.len();
         let preview = format!(
-            "{}\n...[{omitted} bytes spilled -> {id}; read with read_obs id={id}]...\n{}",
+            "{}\n...[{omitted} bytes spilled -> {id}; `read` path={id} for lines]...\n{}",
             head.trim_end(),
             tail.trim_start()
         );
@@ -248,7 +248,7 @@ const COMPACTED_ARG: &str = "[compacted:";
 ///
 /// Compaction is deterministic, needs no extra model call, and is reversible by
 /// retrieval: everything removed is first written to the observation store and
-/// the stub that replaces it names the `read_obs` id. The exception is old
+/// the stub that replaces it names an id that `read` accepts as a path. The exception is old
 /// reasoning, which is only the model's own scratch work and is dropped first.
 /// The stages below run only while the estimate is still above the target:
 ///
@@ -508,7 +508,7 @@ fn compact_outputs(
         }
         let first_line = text::clip(content.lines().next().unwrap_or(""), 120);
         let reference = match obs.store(content) {
-            Ok(id) => format!("; full text: read_obs id={id}"),
+            Ok(id) => format!("; full text: read path={id}"),
             Err(_) => String::new(),
         };
         let stub = format!(
@@ -526,7 +526,7 @@ fn compact_outputs(
 /// Returns `None` when nothing in the arguments is worth compacting.
 fn stub_arguments(args: &str, id: Option<&str>) -> Option<String> {
     const LONG: usize = 256;
-    let reference = id.map_or(String::new(), |id| format!(" read_obs id={id}"));
+    let reference = id.map_or(String::new(), |id| format!(" read path={id}"));
     let mut value: serde_json::Value = match serde_json::from_str(args) {
         Ok(v) => v,
         Err(_) => {
@@ -725,7 +725,7 @@ fn elision_note(removed: &[Message], obs: &mut ObservationStore) -> String {
     }
     let reference = obs
         .store(&record)
-        .map(|id| format!(" Full record: read_obs id={id}."))
+        .map(|id| format!(" Full record: read path={id}."))
         .unwrap_or_default();
     const MAX_LINES: usize = 16;
     let mut note = format!(
@@ -810,7 +810,7 @@ mod tests {
         assert!(stub.starts_with("[compacted] old header"));
         assert!(msgs[5].content.as_deref().unwrap().starts_with("recent"));
         let id = stub
-            .split("read_obs id=")
+            .split("read path=")
             .nth(1)
             .unwrap()
             .trim_end_matches(')');
@@ -889,7 +889,7 @@ mod tests {
         let content = v["content"].as_str().unwrap();
         assert!(content.starts_with("[compacted:"), "{content}");
         let id = content
-            .split("read_obs id=")
+            .split("read path=")
             .nth(1)
             .unwrap()
             .trim_end_matches(']');
@@ -927,7 +927,7 @@ mod tests {
         assert!(note.starts_with(ELIDED_MARKER), "{note}");
         assert!(note.contains("write_file path=src/f0.rs"), "{note}");
         let id = note
-            .split("read_obs id=")
+            .split("read path=")
             .nth(1)
             .unwrap()
             .split('.')

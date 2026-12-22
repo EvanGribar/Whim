@@ -506,7 +506,7 @@ impl Agent {
 
     /// Ask the model to summarize the conversation, then replace the history
     /// with that summary. The full earlier transcript is kept in the
-    /// observation store and the summary names its `read_obs` id. `focus` is
+    /// observation store and the summary names the id to `read`. `focus` is
     /// an optional instruction about what the summary should keep.
     pub fn summarize_history(&mut self, focus: Option<&str>) -> Result<CompactionReport, String> {
         if !self.messages.iter().any(|m| m.role == Role::Assistant) {
@@ -559,11 +559,12 @@ impl Agent {
         let reference = self
             .obs
             .store(&record)
-            .map(|id| format!(" (earlier messages were replaced by this summary; full record: read_obs id={id})"))
+            .map(|id| {
+                format!(
+                    " (earlier messages were replaced by this summary; full record: read path={id})"
+                )
+            })
             .unwrap_or_default();
-        if !reference.is_empty() && !self.registry.is_active("read_obs") {
-            self.registry.activate(&["read_obs".to_string()]);
-        }
         let removed = self.messages.len() - 1;
         self.messages.truncate(1);
         self.messages.push(Message::user(format!(
@@ -596,17 +597,6 @@ impl Agent {
     fn after_compaction(&mut self, turn: u32, rep: &CompactionReport, reason: &str) {
         if !rep.changed() {
             return;
-        }
-        if self.messages.iter().any(|m| {
-            m.content
-                .as_deref()
-                .is_some_and(|c| c.contains("read_obs id="))
-                || m.tool_calls
-                    .iter()
-                    .any(|t| t.function.arguments.contains("read_obs id="))
-        }) && !self.registry.is_active("read_obs")
-        {
-            self.registry.activate(&["read_obs".to_string()]);
         }
         self.events.emit(
             "compaction",
@@ -787,8 +777,6 @@ impl Agent {
                 r.compactions += rep.count() as u32;
                 self.after_compaction(turn, &rep, "budget");
             }
-            // Compaction may have activated read_obs.
-            let schemas = self.registry.active_schemas();
             let tool_names: Vec<&str> = schemas
                 .iter()
                 .filter_map(|s| s["function"]["name"].as_str())
@@ -1502,10 +1490,6 @@ impl Agent {
         } else {
             self.obs.maybe_spill(&out.text)
         };
-        if obs_id.is_some() && !self.registry.is_active("read_obs") {
-            // Make the retrieval tool visible from the next request onward.
-            self.registry.activate(&["read_obs".to_string()]);
-        }
         // Once the run is stopping, later results in a parallel batch are still
         // returned (the calls did run) but no longer count toward the loop guard.
         if halt.is_none() {

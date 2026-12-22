@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::context::ObservationStore;
+use crate::context::{ObservationStore, valid_obs_id};
 use crate::fileio::{self, BoundedLines, Encoding, Newline, TextBody};
 use crate::permissions::{Capability, PermissionPolicy};
 use crate::process;
@@ -662,6 +662,31 @@ fn read_head(file: &mut fs::File, n: usize) -> std::io::Result<Vec<u8>> {
 
 // ---------- read ----------
 
+/// A page of a stored output, cut at a line boundary like any other file.
+fn read_stored(env: &ToolEnv<'_>, id: &str, start: Option<i64>, end: Option<i64>) -> ToolOutput {
+    let first = start.unwrap_or(1).max(1) as usize;
+    let last = end.map_or(first + env.limits.read_lines - 1, |e| e.max(1) as usize);
+    let mut out = env.obs.read_range(id, first, last);
+    let cap = env.limits.max_read_output_bytes;
+    if !out.ok || out.text.len() <= cap {
+        return out;
+    }
+    let ends: Vec<usize> = out.text.match_indices('\n').map(|(i, _)| i).collect();
+    // ends[0] closes the header, so ends[n] closes the nth line shown.
+    let shown = ends
+        .iter()
+        .filter(|&&i| i <= cap)
+        .count()
+        .saturating_sub(1)
+        .max(1);
+    if let Some(&cut) = ends.get(shown) {
+        out.text.truncate(cut);
+        out.text
+            .push_str(&format!("\n...(more lines; pass start={})", first + shown));
+    }
+    out
+}
+
 fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let raw = tri!(req_str(args, "path"));
     let start = tri!(opt_int(args, "start"));
@@ -671,6 +696,13 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         Err(e) => return path_err(e),
     };
     let rel = env.ws.rel(&real);
+
+    // Stored outputs read like files, so getting one back needs no extra tool.
+    // Adding a tool mid-task would change the start of every later prompt and
+    // cost the server its whole prefix cache.
+    if valid_obs_id(raw) && !real.exists() {
+        return read_stored(env, raw, start, end);
+    }
 
     if real.is_dir() {
         let (names, total) = list_dir_names(&real, 200);

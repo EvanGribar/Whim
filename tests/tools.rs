@@ -547,6 +547,26 @@ fn read_always_advances_even_when_one_line_exceeds_the_page() {
 }
 
 #[test]
+fn stored_output_pages_like_a_file_and_never_hides_one() {
+    let mut fx = Fx::new();
+    let big: String = (1..=300).map(|i| format!("row {i}\n")).collect();
+    let id = fx.obs.store(&big).unwrap();
+    fx.limits.max_read_output_bytes = 500;
+    let r = fx.run("read", json!({"path": id, "start": 100}));
+    assert!(r.ok && r.text.len() < 600, "{}", r.text);
+    let last = r.text.lines().rev().nth(1).unwrap();
+    let n: usize = last.split(':').next().unwrap().parse().unwrap();
+    assert_eq!(last, format!("{n}: row {n}"));
+    assert!(r.text.ends_with(&format!("pass start={})", n + 1)));
+
+    let r = fx.run("read", json!({"path": "obs_9999"}));
+    assert_eq!(r.error_class, ErrorClass::NotFound);
+    fs::write(fx.path(&id), "a real file\n").unwrap();
+    let r = fx.run("read", json!({"path": id}));
+    assert!(r.text.contains("a real file"), "{}", r.text);
+}
+
+#[test]
 fn only_read_only_tools_can_run_concurrently() {
     let fx = Fx::new();
     fs::write(fx.ws.root().join("f.txt"), "keep\n").unwrap();
