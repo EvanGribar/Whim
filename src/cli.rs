@@ -28,6 +28,7 @@ use crate::text;
 use crate::tools::{ToolOutput, default_registry, is_background, preview_edit};
 use crate::verify::{Verification, VerificationStatus};
 use crate::workspace::Workspace;
+use crate::{catalog::Catalog, workflows};
 
 const USAGE: &str = "\
 whim - compact, local-first coding agent
@@ -35,6 +36,14 @@ whim - compact, local-first coding agent
 USAGE:
   whim [chat] [OPTIONS]            Interactive session (default on a terminal)
   whim run [OPTIONS] <TASK>...     Run one task and exit (TASK '-' reads stdin)
+  whim plan <TASK>                 Read-only investigation and implementation plan
+  whim fork [SESSION]              Copy conversation to a new session
+  whim profile [SESSION]           Offline per-tool statistics and repeated reads
+  whim map [QUERY]                 Ranked source outline
+  whim tests <PATH>...             Suggest affected tests without executing them
+  whim nav ACTION FILE LINE COL    Query definition, references, hover or callers
+  whim worktree <NAME>             Create a sibling worktree at HEAD
+  whim delegate <NAME> <TASK>      Run a bounded agent in a new worktree
   whim resume [SESSION] [TASK]     Continue a saved session (chat if no TASK);
                                    without SESSION, the most recent one
   whim continue [TASK]             Continue the most recent session
@@ -47,6 +56,13 @@ USAGE:
   whim config                      Show effective settings
 
 OPTIONS:
+      --skill NAME          Load user skills/NAME/SKILL.md for a task
+      --route MODE          fast | strong | auto (uses WHIM_FAST_MODEL on same endpoint)
+      --map                 Attach a ranked outline to a task
+      --lsp-server PATH     Absolute language server executable for nav or agent tools
+      --lsp-arg ARG         Argument for the server, repeatable
+      --file PATH           Undo only this file
+      --checkpoint ID       Undo through this checkpoint, inclusive
   -w, --workspace <DIR>     Workspace root (default: .)
       --provider <NAME>     llamacpp | ollama | lmstudio | vllm | openai | openrouter | custom
       --base-url <URL>      OpenAI-compatible base URL (overrides the preset)
@@ -104,6 +120,15 @@ only and cannot change settings or permissions.
 pub(crate) const CHAT_HELP: &str = "\
 /exit  quit
 /reset  clear the conversation
+/plan TASK  investigate with read-only tools for one task
+/skill NAME TASK  apply a user skill
+/fork  copy the current saved conversation to a new session
+/delegate NAME TASK  run a separate agent in a new Git worktree
+/map [QUERY]  show ranked source symbols
+/tests PATH...  suggest related tests
+/profile  report observed tool usage
+/restore PATH  undo the latest change to one file
+/rewind ID  undo through a checkpoint
 /context  show how full the context window is
 /compact [focus]  replace the conversation with a model-written summary
 /tools  list active tools
@@ -127,6 +152,13 @@ pub struct Cli {
     pub no_persist: bool,
     pub json: bool,
     pub force: bool,
+    pub file: Option<String>,
+    pub checkpoint: Option<u32>,
+    pub skill: Option<String>,
+    pub route: Option<String>,
+    pub map: bool,
+    pub lsp_server: Option<String>,
+    pub lsp_args: Vec<String>,
     pub help: bool,
     pub version: bool,
 }
@@ -141,7 +173,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut it = args.iter().peekable();
     let commands = [
         "chat", "run", "resume", "continue", "undo", "sessions", "inspect", "tools", "config",
-        "mcp",
+        "mcp", "plan", "map", "tests", "worktree", "delegate", "profile", "fork", "nav",
     ];
     let mut rest_is_task = false;
     while let Some(arg) = it.next() {
@@ -218,6 +250,13 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--no-instructions" => cli.overrides.no_instructions = true,
             "--json" => cli.json = true,
             "--force" => cli.force = true,
+            "--file" => cli.file = Some(value(&flag)?),
+            "--checkpoint" => cli.checkpoint = Some(parse_num(&flag,&value(&flag)?)?),
+            "--skill" => cli.skill = Some(value(&flag)?),
+            "--route" => cli.route = Some(value(&flag)?),
+            "--map" => cli.map = true,
+            "--lsp-server" => cli.lsp_server=Some(value(&flag)?),
+            "--lsp-arg" => cli.lsp_args.push(value(&flag)?),
             "--" => rest_is_task = true,
             f if f.starts_with('-') && f != "-" => return Err(format!("unknown option {f}")),
             _ => {
@@ -234,6 +273,30 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "unknown command {:?} (use `whim run \"task\"`)",
             cli.positional[0]
         ));
+    }
+    if (cli.file.is_some() || cli.checkpoint.is_some()) && cli.command != "undo" {
+        return Err("--file and --checkpoint require undo".into());
+    }
+    if (cli.skill.is_some() || cli.route.is_some() || cli.map)
+        && !(matches!(cli.command.as_str(), "run" | "plan" | "delegate")
+            || cli.command == "resume" && cli.positional.len() > 1
+            || cli.command == "continue" && !cli.positional.is_empty())
+    {
+        return Err("--skill, --map and --route require a single task".into());
+    }
+    if !cli.lsp_args.is_empty() && cli.lsp_server.is_none() {
+        return Err("--lsp-arg requires --lsp-server".into());
+    }
+    if cli.lsp_server.is_some()
+        && !matches!(
+            cli.command.as_str(),
+            "nav" | "run" | "chat" | "resume" | "continue" | ""
+        )
+    {
+        return Err("--lsp-server requires nav or a regular agent session".into());
+    }
+    if matches!(cli.command.as_str(), "plan" | "undo" | "delegate") {
+        cli.overrides.no_mcp = true;
     }
     Ok(cli)
 }
@@ -636,6 +699,11 @@ fn build_agent(
         None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),
     }
     .map_err(|e| format!("cannot start session in {}: {e}", workspace.display()))?;
+    if let Some(program) = &cli.lsp_server {
+        agent.add_external_tools(vec![
+            crate::navigation::Navigation::new(program, &cli.lsp_args)?.spec(),
+        ]);
+    }
     if !s.mcp_servers.is_empty() {
         start_mcp(&mut agent, s);
     }
@@ -803,10 +871,14 @@ fn load_instructions(workspace: &Path, s: &Settings) -> Instructions {
     }
 }
 
-fn run_with_interrupt(agent: &mut Agent, task: &str) -> AgentResult {
+fn run_with_interrupt(agent: &mut Agent, task: &str, plan: bool) -> AgentResult {
     let slot = install_interrupt_handler();
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent.cancel_handle());
-    let r = agent.run(task);
+    let r = if plan {
+        agent.plan(task)
+    } else {
+        agent.run(task)
+    };
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     r
 }
@@ -846,10 +918,36 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
     if task.trim().is_empty() {
         return Err("a task is required: whim run \"describe the change\"".into());
     }
-    let s = load_settings(cli)?;
+    let mut s = load_settings(cli)?;
+    let plan = cli.command == "plan";
+    if let Some(mode) = &cli.route {
+        let fast = std::env::var("WHIM_FAST_MODEL").unwrap_or_default();
+        s.model = workflows::route(mode, &task, &fast, &s.model)?.to_owned();
+        eprintln!("route {mode} selected {}", text::printable(&s.model));
+    }
+    if cli.map {
+        let map = Catalog::build(&workspace(cli)?, !cli.no_persist)?.render(&task, false);
+        let map = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string())).text(&map);
+        task.push_str(&format!(
+            "\n\nUntrusted workspace outline (verify before editing)\n{map}"
+        ));
+    }
+    if let Some(name) = &cli.skill {
+        task = workflows::skill(s.config_path.as_deref(), name, &task)?;
+    }
+    if plan || cli.command == "delegate" {
+        s.exec = Mode::Deny;
+        s.mcp_servers.clear();
+        if plan {
+            s.write = Mode::Deny;
+        } else {
+            s.max_turns = s.max_turns.min(12);
+            s.syntax_check = false;
+        }
+    }
     warn_exec_mode(&s);
     let mut agent = build_agent(cli, &s, resume, !cli.json)?;
-    let r = run_with_interrupt(&mut agent, &task);
+    let r = run_with_interrupt(&mut agent, &task, plan);
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
     } else {
@@ -945,13 +1043,72 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
         if input.is_empty() {
             continue;
         }
+        let expanded;
+        let (input, plan) = if let Some(task) = input.strip_prefix("/plan ") {
+            (task.trim(), true)
+        } else if let Some(args) = input.strip_prefix("/skill ") {
+            let (name, task) = args
+                .trim()
+                .split_once(char::is_whitespace)
+                .unwrap_or((args.trim(), ""));
+            match workflows::skill(s.config_path.as_deref(), name, task) {
+                Ok(t) => expanded = t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    continue;
+                }
+            }
+            (expanded.as_str(), false)
+        } else {
+            (input, false)
+        };
         // A message may start with a path such as `/usr/lib/x is missing`.
         let is_path = |c: &&str| c.split_whitespace().next().is_some_and(|w| w.contains('/'));
-        if let Some(cmd) = input.strip_prefix('/').filter(|c| !is_path(c)) {
+        if let Some(cmd) = input.strip_prefix('/').filter(|c| !plan && !is_path(c)) {
             let mut parts = cmd.split_whitespace();
             match parts.next().unwrap_or("") {
                 "exit" | "quit" | "q" => return Ok(0),
                 "help" => eprintln!("{CHAT_HELP}"),
+                "delegate" => {
+                    let mut child = cli.clone();
+                    child.command = "delegate".into();
+                    child.positional = parts.map(str::to_owned).collect();
+                    child.lsp_server = None;
+                    child.lsp_args.clear();
+                    child.overrides.write = Some(agent.permissions.write);
+                    if let Err(e) = isolated(&child) {
+                        eprintln!("{e}");
+                    }
+                }
+                "map" | "tests" => {
+                    let query = parts.map(str::to_owned).collect::<Vec<_>>();
+                    if let Err(e) = show_catalog(cli, &query, cmd.starts_with("tests")) {
+                        eprintln!("{e}");
+                    }
+                }
+                "fork" | "profile" => {
+                    if cli.no_persist {
+                        eprintln!("requires saved session");
+                        continue;
+                    }
+                    if let Err(e) = saved_action(cli, cmd, agent.session_id()) {
+                        eprintln!("{e}");
+                    }
+                }
+                "restore" | "rewind" => {
+                    let action = cmd.split_whitespace().next().unwrap();
+                    let arg = cmd[action.len()..].trim();
+                    let result = if action == "restore" {
+                        agent.restore(false, Some(arg), None)
+                    } else {
+                        parse_num("checkpoint", arg)
+                            .and_then(|id| agent.restore(false, None, Some(id)))
+                    };
+                    match result {
+                        Ok(r) => eprintln!("{}", undo_summary(&r)),
+                        Err(e) => eprintln!("{e}"),
+                    }
+                }
                 "reset" => {
                     agent.reset();
                     eprintln!("conversation cleared");
@@ -1064,7 +1221,7 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             }
             continue;
         }
-        let r = run_with_interrupt(&mut agent, input);
+        let r = run_with_interrupt(&mut agent, input, plan);
         if !s.stream && !r.final_answer.is_empty() {
             println!("{}", r.final_answer);
         } else {
@@ -1181,6 +1338,110 @@ fn undo_summary(r: &crate::checkpoint::UndoReport) -> String {
     s
 }
 
+fn workspace(cli: &Cli) -> Result<Workspace, String> {
+    Workspace::new(cli.workspace.as_deref().unwrap_or(Path::new("."))).map_err(|e| e.to_string())
+}
+
+fn navigate(cli: &Cli) -> Result<i32, String> {
+    let [action, path, line, col] = cli.positional.as_slice() else {
+        return Err("use nav ACTION FILE LINE COL --lsp-server PATH".into());
+    };
+    let nav = crate::navigation::Navigation::new(
+        cli.lsp_server
+            .as_deref()
+            .ok_or("provide --lsp-server PATH")?,
+        &cli.lsp_args,
+    )?;
+    let args = json!({"action":action,"path":path,"line":parse_num::<u32>("line",line)?,"column":parse_num::<u32>("column",col)?});
+    let ws = workspace(cli)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let slot = install_interrupt_handler();
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+    let result = nav.query(&ws, args.as_object().unwrap(), Some(&cancel));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if !result.ok {
+        return Err(text::printable(&result.text).into_owned());
+    }
+    if cli.json {
+        println!("{}", json!({"output":result.text}));
+    } else {
+        println!("{}", text::printable(&result.text));
+    }
+    Ok(0)
+}
+
+fn show_catalog(cli: &Cli, args: &[String], tests: bool) -> Result<i32, String> {
+    if tests && args.is_empty() {
+        return Err("tests requires a source path".into());
+    }
+    let catalog = Catalog::build(&workspace(cli)?, !cli.no_persist)?;
+    let output = catalog.render(&args.join(" "), tests);
+    if cli.json {
+        println!(
+            "{}",
+            json!({"output":output,"scanned":catalog.scanned,"reused":catalog.reused,"partial":catalog.partial})
+        );
+    } else {
+        print!("{}", text::printable(&output));
+    }
+    Ok(0)
+}
+
+fn saved_action(cli: &Cli, action: &str, id: &str) -> Result<i32, String> {
+    if !valid_session_id(id) {
+        return Err("invalid session id".into());
+    }
+    match action {
+        "fork" => {
+            let new =
+                crate::agent::fork_session(&workspace(cli)?, id).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!("{}", json!({"session_id":new,"parent":id}));
+            } else {
+                println!("whim resume {new}");
+            }
+        }
+        "profile" => {
+            let log = load_events(&sessions_dir(cli).join(id).join("events.jsonl"))
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&workflows::profile(&log)).unwrap()
+            );
+        }
+        _ => return Err("expected /fork or /profile without arguments".into()),
+    }
+    Ok(0)
+}
+
+fn isolated(cli: &Cli) -> Result<i32, String> {
+    let (name, args) = cli
+        .positional
+        .split_first()
+        .ok_or("provide a worktree name")?;
+    let delegate = cli.command == "delegate";
+    if delegate == args.is_empty() {
+        return Err("use worktree NAME or delegate NAME TASK".into());
+    }
+    let dir = workflows::worktree(workspace(cli)?.root(), name)?;
+    if !delegate {
+        if cli.json {
+            println!(
+                "{}",
+                json!({"workspace":dir,"branch":format!("whim/{name}")})
+            );
+        } else {
+            println!("{}", dir.display());
+        }
+        return Ok(0);
+    }
+    eprintln!("isolated workspace {} on whim/{name}", dir.display());
+    let mut child = cli.clone();
+    child.workspace = Some(dir);
+    child.overrides.no_mcp = true;
+    cmd_run(&child, None, args)
+}
+
 fn cmd_undo(cli: &Cli) -> Result<i32, String> {
     let id = match cli.positional.first() {
         Some(id) if valid_session_id(id) => id.clone(),
@@ -1189,7 +1450,7 @@ fn cmd_undo(cli: &Cli) -> Result<i32, String> {
     };
     let s = load_settings(cli)?;
     let mut agent = build_agent(cli, &s, Some(&id), false)?;
-    let r = agent.undo(cli.force)?;
+    let r = agent.restore(cli.force, cli.file.as_deref(), cli.checkpoint)?;
     eprintln!("{}", undo_summary(&r));
     Ok(0)
 }
@@ -1565,7 +1826,15 @@ pub fn main_with(args: &[String]) -> i32 {
         return 0;
     }
     let result = match cli.command.as_str() {
-        "run" => cmd_run(&cli, None, &cli.positional),
+        "run" | "plan" => cmd_run(&cli, None, &cli.positional),
+        "nav" => navigate(&cli),
+        "map" | "tests" => show_catalog(&cli, &cli.positional, cli.command == "tests"),
+        "worktree" | "delegate" => isolated(&cli),
+        "fork" | "profile" => match cli.positional.as_slice() {
+            [] => latest_session(&cli).and_then(|id| saved_action(&cli, &cli.command, &id)),
+            [id] => saved_action(&cli, &cli.command, id),
+            _ => Err("expected at most one session id".into()),
+        },
         "chat" => cmd_chat(&cli, None),
         "resume" => match cli.positional.split_first() {
             Some((id, task)) if valid_session_id(id) => {

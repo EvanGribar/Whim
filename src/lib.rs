@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod answer_format;
+mod catalog;
 pub mod checkpoint;
 pub mod cli;
 pub mod command_rules;
@@ -16,6 +17,7 @@ pub mod jobs;
 pub mod loop_guard;
 pub mod mcp;
 pub mod message;
+mod navigation;
 pub mod permissions;
 pub mod process;
 pub mod provider;
@@ -27,4 +29,5 @@ pub mod text;
 pub mod tools;
 pub mod verify;
 pub mod walk;
+mod workflows;
 pub mod workspace;

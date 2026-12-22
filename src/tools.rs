@@ -252,6 +252,19 @@ pub const LOAD_TOOLS: &str = "load_tools";
 pub const PARALLEL_SAFE: &[&str] = &["read", "find", "read_obs"];
 
 impl ToolRegistry {
+    pub(crate) fn planning() -> Self {
+        let mut registry = default_registry();
+        registry
+            .entries
+            .retain(|e| PARALLEL_SAFE.contains(&e.name.as_ref()) || e.name == LOAD_TOOLS);
+        registry.active = registry
+            .entries
+            .iter()
+            .map(|e| e.name != "read_obs")
+            .collect();
+        registry
+    }
+
     pub fn new(specs: Vec<ToolSpec>) -> Self {
         let active = specs.iter().map(|s| s.core).collect();
         let entries = specs

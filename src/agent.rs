@@ -289,6 +289,7 @@ pub struct Agent {
     provider: Box<dyn Provider>,
     pub config: AgentConfig,
     registry: ToolRegistry,
+    planning: bool,
     pub permissions: PermissionPolicy,
     obs: ObservationStore,
     guard: LoopGuard,
@@ -326,8 +327,13 @@ pub struct ContextUsage {
     pub scale: f64,
 }
 
-fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
+pub(crate) fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
     let dir = ws.root().join(".whim");
+    fs::create_dir_all(&dir)?;
+    let real = fs::canonicalize(&dir)?;
+    if !ws.contains(&real) {
+        return Err(io::Error::other(".whim escapes the workspace"));
+    }
     fs::create_dir_all(dir.join("sessions"))?;
     #[cfg(unix)]
     {
@@ -337,11 +343,10 @@ fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
     // Keep session data (prompts, tool output) out of version control.
     let gi = dir.join(".gitignore");
     if !gi.exists() {
-        let _ = fs::write(gi, "*\n");
-    }
-    let real = fs::canonicalize(&dir)?;
-    if !ws.contains(&real) {
-        return Err(io::Error::other(".whim escapes the workspace"));
+        use std::io::Write;
+        if let Ok(mut file) = fs::File::create_new(gi) {
+            let _ = file.write_all(b"*\n");
+        }
     }
     Ok(dir)
 }
@@ -423,6 +428,7 @@ impl Agent {
             ws,
             provider,
             registry: default_registry(),
+            planning: false,
             permissions,
             obs,
             guard: LoopGuard::default(),
@@ -565,7 +571,16 @@ impl Agent {
     /// Revert the file changes Whim's `edit`/`write` tools made in the most
     /// recent task that changed files. The model is told with the next task.
     pub fn undo(&mut self, force: bool) -> Result<UndoReport, String> {
-        let r = self.checkpoints.undo(&self.ws, force)?;
+        self.restore(force, None, None)
+    }
+
+    pub fn restore(
+        &mut self,
+        force: bool,
+        file: Option<&str>,
+        through: Option<u32>,
+    ) -> Result<UndoReport, String> {
+        let r = self.checkpoints.restore(&self.ws, force, file, through)?;
         self.events.emit(
             "undo",
             json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force}),
@@ -814,6 +829,19 @@ impl Agent {
         if let Ok(data) = serde_json::to_vec(&t) {
             let _ = fileio::atomic_write(&self.ws, &dir.join("transcript.json"), &data);
         }
+    }
+
+    /// Use a separate allowlisted registry, so even guessed tool names fail.
+    pub fn plan(&mut self, task: &str) -> AgentResult {
+        let saved = std::mem::replace(&mut self.registry, ToolRegistry::planning());
+        let previous_guard = std::mem::take(&mut self.guard);
+        self.planning = true;
+        let result = self.run(&format!("Plan only. Inspect with read and find. Propose steps, affected files, risks and verification. Do not implement changes.\n\n{task}"));
+        self.registry = saved;
+        self.guard = previous_guard;
+        self.planning = false;
+        self.persist_transcript();
+        result
     }
 
     /// Run one user task to completion (or a stop condition). Can be called
@@ -1561,6 +1589,19 @@ impl Agent {
             name: &tc.name,
             args: &tc.arguments,
         });
+        // In plan mode reject guesses before checkpoint, syntax or job handling.
+        if self.planning && !self.registry.is_active(&tc.name) && tc.name != "read_obs" {
+            return self.finish_tool(
+                turn,
+                tc,
+                ToolOutput::err(
+                    ErrorClass::PermissionDenied,
+                    "unavailable in read-only plan mode",
+                ),
+                None,
+                halt,
+            );
+        }
         let starts_job = tc.name == "exec" && is_background(&tc.arguments);
         if tc.name == "exec" {
             self.note_background_changes();
@@ -1793,6 +1834,64 @@ impl Agent {
         );
         ctx_text
     }
+}
+
+/// Branch the conversation without inheriting the ability to undo the
+/// parent's edits. Copy observation files before publishing the transcript.
+pub fn fork_session(ws: &Workspace, source: &str) -> io::Result<String> {
+    if !valid_session_id(source) {
+        return Err(io::Error::other("invalid session id"));
+    }
+    let sessions = prepare_whim_dir(ws)?.join("sessions");
+    let parent = sessions.join(source);
+    for dir in [&sessions, &parent] {
+        if fs::canonicalize(dir)? != *dir {
+            return Err(io::Error::other("unexpected session symlink"));
+        }
+    }
+    let (file, _) = ws
+        .open_file(&parent.join("transcript.json"))
+        .map_err(io::Error::other)?;
+    let mut t: Transcript = serde_json::from_reader(io::BufReader::new(file))?;
+    if t.session_id != source {
+        return Err(io::Error::other("session id mismatch"));
+    }
+    let id = new_session_id();
+    let dest = sessions.join(&id);
+    fs::create_dir(&dest)?;
+    let obs = parent.join("obs");
+    if obs.try_exists()? {
+        if fs::canonicalize(&obs)? != obs {
+            return Err(io::Error::other("unexpected observation symlink"));
+        }
+        fs::create_dir(dest.join("obs"))?;
+        for entry in fs::read_dir(obs)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".txt"))
+                .is_some_and(crate::context::valid_obs_id)
+                && entry.file_type()?.is_file()
+            {
+                fs::copy(entry.path(), dest.join("obs").join(name))?;
+            }
+        }
+    }
+    t.session_id = id.clone();
+    t.pending_note = Some(format!(
+        "{}\n[whim] Forked from {source}. The workspace is shared. Re-read files before editing.",
+        t.pending_note.unwrap_or_default()
+    ));
+    let mut log = EventLog::new(
+        id.clone(),
+        Some(dest.join("events.jsonl")),
+        Redactor::default(),
+    )?;
+    log.emit("fork", json!({"parent":source}));
+    fileio::atomic_write(ws, &dest.join("transcript.json"), &serde_json::to_vec(&t)?)
+        .map_err(io::Error::other)?;
+    Ok(id)
 }
 
 /// Insert "unknown result" tool messages for any tool call without a result,

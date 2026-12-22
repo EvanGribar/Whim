@@ -33,6 +33,7 @@ const EXIT_GRACE: Duration = Duration::from_millis(1500);
 type Waiters = Mutex<HashMap<u64, Sender<Result<Reply, McpError>>>>;
 
 struct Shared {
+    lsp: bool,
     stdin: Mutex<Option<ChildStdin>>,
     waiters: Waiters,
     alive: AtomicBool,
@@ -43,11 +44,17 @@ struct Shared {
 impl Shared {
     fn write(&self, msg: &Value) -> Result<(), McpError> {
         let mut line = serde_json::to_vec(msg).map_err(|e| McpError::Protocol(e.to_string()))?;
-        line.push(b'\n');
+        if !self.lsp {
+            line.push(b'\n');
+        }
         let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
         let stdin = guard
             .as_mut()
             .ok_or_else(|| McpError::Closed("server stdin is closed".into()))?;
+        if self.lsp {
+            write!(stdin, "Content-Length: {}\r\n\r\n", line.len())
+                .map_err(|e| McpError::Closed(e.to_string()))?;
+        }
         stdin
             .write_all(&line)
             .and_then(|_| stdin.flush())
@@ -156,6 +163,16 @@ impl StdioTransport {
         env: &[(String, Secret)],
         cwd: &Path,
     ) -> Result<Self, McpError> {
+        Self::spawn_rpc(command, args, env, cwd, false)
+    }
+
+    pub(crate) fn spawn_rpc(
+        command: &str,
+        args: &[String],
+        env: &[(String, Secret)],
+        cwd: &Path,
+        lsp: bool,
+    ) -> Result<Self, McpError> {
         let mut vars = filtered_env();
         for (k, v) in env {
             vars.retain(|(ek, _)| ek != k);
@@ -193,6 +210,7 @@ impl StdioTransport {
         let job = Mutex::new(crate::process::Job::new().filter(|j| j.assign(&child)));
 
         let shared = Arc::new(Shared {
+            lsp,
             stdin: Mutex::new(child.stdin.take()),
             waiters: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
@@ -223,15 +241,51 @@ impl StdioTransport {
     }
 }
 
+fn read_frame(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<usize> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid language server header");
+    let mut size = None;
+    let mut remaining = 8192u64;
+    loop {
+        bytes.clear();
+        let n = reader.take(remaining).read_until(b'\n', bytes)?;
+        if n == 0 || !bytes.ends_with(b"\r\n") {
+            return Err(invalid());
+        }
+        remaining -= n as u64;
+        if n == 2 {
+            break;
+        }
+        let header = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        let (key, val) = header.split_once(':').ok_or_else(invalid)?;
+        if key.eq_ignore_ascii_case("content-length") {
+            if size.is_some() {
+                return Err(invalid());
+            }
+            size = Some(val.trim().parse::<usize>().map_err(|_| invalid())?);
+        }
+    }
+    let n = size
+        .filter(|n| (1..=MAX_LINE_BYTES).contains(n))
+        .ok_or_else(invalid)?;
+    bytes.resize(n, 0);
+    reader.read_exact(bytes)?;
+    Ok(n)
+}
+
 fn read_loop(out: impl Read, shared: &Shared) {
     let mut reader = BufReader::with_capacity(64 * 1024, out);
     let mut line = Vec::new();
     let why = loop {
         line.clear();
-        match (&mut reader)
-            .take(MAX_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-        {
+        let read = if shared.lsp {
+            read_frame(&mut reader, &mut line)
+        } else {
+            (&mut reader)
+                .take(MAX_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+        };
+        match read {
             Ok(0) => break "server exited".to_string(),
             Ok(_) if line.len() > MAX_LINE_BYTES => {
                 break format!("server sent a message over {MAX_LINE_BYTES} bytes");
@@ -311,6 +365,10 @@ impl Transport for StdioTransport {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
+        if self.shared.lsp {
+            let _ = self.notify("$/cancelRequest", json!({"id":id}));
+            return;
+        }
         let _ = self.notify(
             "notifications/cancelled",
             json!({"requestId": id, "reason": reason}),
@@ -357,5 +415,31 @@ impl Transport for StdioTransport {
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    #[test]
+    fn lsp_uses_byte_lengths_and_preserves_the_next_message() {
+        let mut input = &b"Content-Length: 4\r\nContent-Type: application/json\r\n\r\n\"\xc3\xa9\"Content-Length: 2\r\n\r\n{}"[..];
+        let mut bytes = vec![];
+        assert_eq!(read_frame(&mut input, &mut bytes).unwrap(), 4);
+        assert_eq!(bytes, "\"é\"".as_bytes());
+        assert_eq!(read_frame(&mut input, &mut bytes).unwrap(), 2);
+        assert_eq!(bytes, b"{}");
+    }
+
+    #[test]
+    fn reject_missing_duplicate_oversized_and_truncated_frames() {
+        for frame in [
+            "\r\n",
+            "Content-Length: 1\r\nContent-Length: 1\r\n\r\n0",
+            "Content-Length: 999999999\r\n\r\n",
+            "Content-Length: 7\r\n\r\n{}",
+        ] {
+            assert!(read_frame(&mut frame.as_bytes(), &mut vec![]).is_err());
+        }
     }
 }

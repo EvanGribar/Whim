@@ -221,7 +221,9 @@ impl VerificationTracker {
             "exec" => self.record_exec(args, out, fs_changed),
             // External tools (MCP): a change only when the workspace fingerprint
             // moved, or could not be taken for a local server.
-            t if (t.starts_with("mcp__") || t == "load_tools") && fs_changed == Some(true) => {
+            t if (t.starts_with("mcp__") || matches!(t, "load_tools" | "navigate"))
+                && fs_changed == Some(true) =>
+            {
                 self.change(format!("{t} (workspace files changed)"));
             }
             _ => {}

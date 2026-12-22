@@ -46,12 +46,16 @@ def measure(model, root, binary, server, mode, use_tool):
     if mode == "deferred":
         entry["defer"] = True
     config = root / "config.json"
-    config.write_text(json.dumps({"mcp_servers": {} if mode == "none" else {"demo": entry}}))
+    no_server = mode in ("none", "persist")
+    config.write_text(json.dumps({"mcp_servers": {} if no_server else {"demo": entry}}))
     env = {k: v for k, v in os.environ.items() if not k.startswith("WHIM_")}
     env["WHIM_CONFIG"] = str(config)
     model.use_tool, model.requests = use_tool, []
     cmd = [binary, "run", "--base-url", f"http://127.0.0.1:{model.server_port}/v1",
            "--no-stream", "--no-persist", "--no-instructions", "--mcp", "allow", "--json", "test"]
+    if mode == "persist":
+        cmd.remove("--no-persist")
+        cmd.remove("--no-instructions")
     start = perf_counter()
     result = subprocess.run(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=15)
@@ -61,8 +65,13 @@ def measure(model, root, binary, server, mode, use_tool):
     if use_tool and model.requests[-1]["messages"][-1]["content"] != "echo: hello":
         raise RuntimeError("MCP call failed")
     schema = json.dumps(model.requests[0]["tools"], separators=(",", ":"))
-    if ("mcp__demo__echo" in schema) != (mode != "none"):
+    if ("mcp__demo__echo" in schema) == no_server:
         raise RuntimeError("Unexpected catalog")
+    if no_server:
+        prompt = model.requests[0]["messages"], schema
+        if getattr(model, "baseline_prompt", prompt) != prompt:
+            raise RuntimeError("Default prompt or schema changed")
+        model.baseline_prompt = prompt
     return elapsed, len(schema.encode())
 
 
@@ -72,6 +81,7 @@ def main():
     parser.add_argument("server", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--runs", type=int, default=15)
+    parser.add_argument("--defaults-only", action="store_true", help="compare default prompts and startup with and without persistence")
     parser.add_argument("--files", type=int, default=0, help="extra files for workspace verification")
     args = parser.parse_args()
     cases = [(args.whim, mode, used) for mode in ("none", "normal", "deferred")
@@ -79,6 +89,9 @@ def main():
     if args.baseline:
         cases.extend((args.baseline, mode, used) for mode, used in
                      [("none", False), ("normal", False), ("normal", True)])
+    if args.defaults_only:
+        cases = [(binary, mode, False) for binary in (args.whim, args.baseline)
+                 if binary for mode in ("none", "persist")]
     samples = {case: [] for case in cases}
     rng = random.Random(42)
     with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Model) as model:

@@ -274,21 +274,73 @@ impl Checkpoints {
     /// Without `force`, nothing is changed if any file differs from what Whim
     /// last wrote to it; the error lists those files.
     pub fn undo(&mut self, ws: &Workspace, force: bool) -> Result<UndoReport, String> {
+        self.restore(ws, force, None, None)
+    }
+
+    /// Restore through a checkpoint (inclusive), or just the most recent
+    /// change to one file. Check the entire chain before touching the tree.
+    pub fn restore(
+        &mut self,
+        ws: &Workspace,
+        force: bool,
+        file: Option<&str>,
+        through: Option<u32>,
+    ) -> Result<UndoReport, String> {
         self.finish();
-        let Some(cp) = self.done.last() else {
+        let Some(last) = self.done.last() else {
             return Err("nothing to undo: no file changes from Whim's edit/write tools are recorded in this session".into());
         };
-        let mut targets = Vec::new();
+        let selected = file
+            .map(|p| ws.resolve(p).map(|r| ws.rel(&r)).map_err(|e| e.to_string()))
+            .transpose()?;
+        let start = if let Some(id) = through {
+            self.done
+                .iter()
+                .position(|cp| cp.id == id)
+                .ok_or_else(|| format!("no checkpoint {id}"))?
+        } else if let Some(path) = &selected {
+            self.done
+                .iter()
+                .rposition(|cp| cp.files.iter().any(|f| &f.path == path))
+                .ok_or("no checkpoint for this file")?
+        } else {
+            self.done.len() - 1
+        };
+        let matches = |f: &FileEntry| selected.as_ref().is_none_or(|p| p == &f.path);
+        let mut expected = std::collections::HashMap::new();
         let mut conflicts = Vec::new();
-        for f in &cp.files {
-            let real = ws
-                .resolve(&f.path)
-                .map_err(|e| format!("cannot undo {}: {e}", f.path))?;
-            let now = current_hash(&real);
-            if now != f.written_hash && !(now.is_none() && !f.existed) {
-                conflicts.push(f.path.clone());
+        let mut steps = Vec::new();
+        for (i, cp) in self.done.iter().enumerate().skip(start).rev() {
+            let mut targets = Vec::new();
+            for f in cp.files.iter().filter(|f| matches(f)) {
+                let real = ws
+                    .resolve(&f.path)
+                    .map_err(|e| format!("cannot undo {}: {e}", f.path))?;
+                let now = expected
+                    .get(&real)
+                    .copied()
+                    .unwrap_or_else(|| current_hash(&real));
+                if now != f.written_hash && (now.is_some() || f.existed) {
+                    conflicts.push(f.path.clone());
+                }
+                // Only the multi-checkpoint path needs to simulate earlier
+                // states. A single undo reads each original just once.
+                if through.is_some() {
+                    let hash = if f.existed {
+                        Some(content_hash(&self.original(ws, cp.id, f)?))
+                    } else {
+                        None
+                    };
+                    expected.insert(real.clone(), hash);
+                }
+                targets.push(real);
             }
-            targets.push(real);
+            if !targets.is_empty() {
+                steps.push((i, targets));
+            }
+        }
+        if steps.is_empty() {
+            return Err("no matching file changes".into());
         }
         if !conflicts.is_empty() && !force {
             return Err(format!(
@@ -296,35 +348,79 @@ impl Checkpoints {
                 conflicts.join(", ")
             ));
         }
-        let dir = self.cp_dir(cp.id);
         let mut report = UndoReport {
-            task: cp.task.clone(),
+            task: if steps.len() == 1 {
+                self.done[steps[0].0].task.clone()
+            } else {
+                format!("checkpoints {} through {}", self.done[start].id, last.id)
+            },
             restored: Vec::new(),
             removed: Vec::new(),
-            commands: cp.commands,
+            commands: 0,
         };
-        // Newest first, so a file written more than once ends at its first original.
-        for (f, real) in cp.files.iter().zip(&targets).rev() {
-            if f.existed {
-                let data = match (&f.original, &f.blob, &dir) {
-                    (Some(d), _, _) => d.clone(),
-                    (None, Some(name), Some(dir)) => fs::read(dir.join(name))
-                        .map_err(|e| format!("cannot read saved original of {}: {e}", f.path))?,
-                    _ => return Err(format!("saved original of {} is missing", f.path)),
-                };
-                fileio::atomic_write(ws, real, &data)
-                    .map_err(|e| format!("cannot restore {}: {e}", f.path))?;
-                report.restored.push(f.path.clone());
-            } else if fs::symlink_metadata(real).is_ok_and(|m| m.is_file()) {
-                fs::remove_file(real).map_err(|e| format!("cannot remove {}: {e}", f.path))?;
-                report.removed.push(f.path.clone());
+        for (i, targets) in steps {
+            let cp = &self.done[i];
+            report.commands = report.commands.saturating_add(cp.commands);
+            for (f, real) in cp
+                .files
+                .iter()
+                .rev()
+                .filter(|f| matches(f))
+                .zip(targets.iter().rev())
+            {
+                if f.existed {
+                    let data = self.original(ws, cp.id, f)?;
+                    fileio::atomic_write(ws, real, &data)
+                        .map_err(|e| format!("cannot restore {}: {e}", f.path))?;
+                    report.restored.push(f.path.clone());
+                } else if fs::symlink_metadata(real).is_ok_and(|m| m.is_file()) {
+                    fs::remove_file(real).map_err(|e| format!("cannot remove {}: {e}", f.path))?;
+                    report.removed.push(f.path.clone());
+                }
+            }
+            if targets.len() == cp.files.len() {
+                if let Some(d) = self.cp_dir(cp.id) {
+                    fs::remove_dir_all(d)
+                        .map_err(|e| format!("cannot retire restored checkpoint: {e}"))?;
+                }
+                self.done.remove(i);
+            } else {
+                let mut remaining = cp.clone();
+                remaining.files.retain(|f| !matches(f));
+                if let Some(d) = self.cp_dir(cp.id) {
+                    let bytes = serde_json::to_vec_pretty(&remaining).map_err(|e| e.to_string())?;
+                    fileio::atomic_write(ws, &d.join("manifest.json"), &bytes)
+                        .map_err(|e| e.to_string())?;
+                }
+                self.done[i] = remaining;
             }
         }
-        if let Some(d) = dir {
-            let _ = fs::remove_dir_all(d);
-        }
-        self.done.pop();
         Ok(report)
+    }
+
+    fn original(&self, ws: &Workspace, id: u32, f: &FileEntry) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = &f.original {
+            return Ok(bytes.clone());
+        }
+        let name = f
+            .blob
+            .as_deref()
+            .filter(|s| {
+                s.ends_with(".orig") && Path::new(s).file_name().and_then(|x| x.to_str()) == Some(s)
+            })
+            .ok_or("missing or invalid saved original")?;
+        let path = self.cp_dir(id).ok_or("no checkpoint directory")?.join(name);
+        let (file, _) = ws
+            .open_file(&path)
+            .map_err(|e| format!("cannot read saved original of {}: {e}", f.path))?;
+        let mut data = Vec::new();
+        file.take(MAX_ORIGINAL_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        if data.len() as u64 > MAX_ORIGINAL_BYTES {
+            return Err("saved original is too large".into());
+        }
+        Ok(data)
     }
 }
 
@@ -381,6 +477,29 @@ mod tests {
                     .contains("nothing to undo")
             );
         }
+    }
+
+    #[test]
+    fn selective_restore_survives_reopen_and_checks_intervening_edits() {
+        let (_d, ws, mut c) = setup(true);
+        c.begin("first");
+        write(&mut c, &ws, "a", "first");
+        write(&mut c, &ws, "b", "first");
+        fs::write(ws.root().join("a"), "external").unwrap();
+        c.begin("second");
+        write(&mut c, &ws, "a", "second");
+        write(&mut c, &ws, "b", "second");
+        assert!(c.restore(&ws, false, None, Some(1)).is_err());
+        assert_eq!(read(&ws, "b").as_deref(), Some("second"));
+        c.restore(&ws, false, Some("b"), None).unwrap();
+        let mut c = Checkpoints::open(Some(ws.root().join(".whim/cp")));
+        assert_eq!(c.list()[1].files.len(), 1);
+        assert_eq!(read(&ws, "b").as_deref(), Some("first"));
+        c.restore(&ws, false, Some("b"), Some(1)).unwrap();
+        assert!(read(&ws, "b").is_none());
+        assert_eq!(read(&ws, "a").as_deref(), Some("second"));
+        c.restore(&ws, true, None, Some(1)).unwrap();
+        assert!(read(&ws, "a").is_none() && c.list().is_empty());
     }
 
     #[test]
