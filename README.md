@@ -172,6 +172,8 @@ Every task ends with a verification status that is separate from the model's own
 | `unverified` | Files changed, but no test ran after the last change, the test command ran no tests, or its result could not be read. |
 | `no_changes` | No files changed and no tests ran. |
 
+When a task is about to end as `unverified` and shell commands are allowed, Whim asks the model once to run the tests or exercise the change. Turn this off with `--verify-nudge off` or `"verify_nudge": false`.
+
 It is shown after the answer (`verification: unverified (files changed but no test command ran ...)`), in the status line, in `--json` output (`verification`), in the event log, and in `whim inspect`. How it works:
 - Whim never runs a command to verify anything itself; it only reads the tool calls the model made.
 - Successful `edit` and `write` calls are changes. Shell commands are split into segments: known read-only commands (`cat`, `ls`, `grep`, `git diff`, ...) are ignored, and recognised test runners (pytest, unittest, `cargo test`, `go test`, `npm test`, jest, vitest, `make test`, `dotnet test`, rspec, `sh test.sh` and others) are test runs. Any other command is fingerprinted: Whim compares the path, size and modification time of every non-ignored file before and after it, and counts it as a change only if something differs (or if the tree is too large to fingerprint quickly).

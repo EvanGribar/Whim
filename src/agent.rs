@@ -22,7 +22,7 @@ use crate::events::{EventLog, new_session_id};
 use crate::fileio;
 use crate::loop_guard::{self, Action, LoopGuard};
 use crate::message::{Message, Reasoning, Role, ToolCall};
-use crate::permissions::PermissionPolicy;
+use crate::permissions::{Mode, PermissionPolicy};
 use crate::provider::{
     FINISH_REPETITION, ModelResponse, Progress, Provider, ProviderError, StreamEvent,
 };
@@ -32,13 +32,18 @@ use crate::text;
 use crate::tools::{
     ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
 };
-use crate::verify::{self, Verification, VerificationTracker};
+use crate::verify::{self, Verification, VerificationStatus, VerificationTracker};
 use crate::workspace::Workspace;
 
 pub const SYSTEM_PROMPT: &str = "You are Whim, a local coding agent. \
 Use tools to inspect, edit, and verify in the workspace before answering. \
 Prefer exact minimal edits and check results. Be concise. \
 If the task asks for only a value or a specific format, your final reply must be exactly that, with no explanation.";
+
+/// Sent once when a task is about to end with changes that nothing has tested.
+const VERIFY_NOTE: &str = "[whim] You changed files, but no test ran after the last change. \
+Run the tests, or a command that exercises the change if there are none, and fix what fails. \
+Check that every part of the request is done. Then give your complete final answer.";
 
 /// Retries per task after the server rejects a malformed tool call.
 const MAX_MALFORMED_RETRIES: u32 = 2;
@@ -122,6 +127,9 @@ pub struct AgentConfig {
     /// final reply looks like an explanation, ask the model once to restate its
     /// answer in the requested form. Costs at most one extra short turn.
     pub answer_format_retry: bool,
+    /// When the model finishes with changes that no test has covered, ask it once
+    /// to run one. Skipped when shell commands are not permitted.
+    pub verify_nudge: bool,
     /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
     /// response that run at the same time. 1 runs every call in order, one at a time.
     pub max_parallel_tools: usize,
@@ -139,6 +147,7 @@ impl Default for AgentConfig {
             test_commands: Vec::new(),
             reasoning_answer: false,
             answer_format_retry: true,
+            verify_nudge: true,
             max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
         }
     }
@@ -757,6 +766,9 @@ impl Agent {
         let guard_start = self.guard.interventions;
         let mut malformed_retries = 0u32;
         let mut length_continuations = 0u32;
+        // The answer given before Whim asked for a test run, kept in case the
+        // check itself does not end in one.
+        let mut unchecked_answer: Option<String> = None;
 
         'turns: for turn in 1..=self.config.max_turns {
             self.inline_read_bytes = 0;
@@ -1008,6 +1020,21 @@ impl Agent {
                     continue 'turns;
                 }
                 self.messages.push(Message::assistant(stored, vec![]));
+                if resp.finish_reason != "length"
+                    && !answer.is_empty()
+                    && unchecked_answer.is_none()
+                    && turn + 1 < self.config.max_turns
+                    && self.should_ask_for_test()
+                {
+                    self.events.emit("verify_nudge", json!({"turn": turn}));
+                    self.notify(UiEvent::Notice(
+                        "files changed but nothing was tested; asking the model to check its work",
+                    ));
+                    self.messages.push(Message::user(VERIFY_NOTE));
+                    self.persist_transcript();
+                    unchecked_answer = Some(answer);
+                    continue 'turns;
+                }
                 r.final_answer = answer;
                 if resp.finish_reason == "length" {
                     r.status = Status::Truncated;
@@ -1098,6 +1125,11 @@ impl Agent {
             }
         }
 
+        if r.final_answer.is_empty()
+            && let Some(answer) = unchecked_answer
+        {
+            r.final_answer = answer;
+        }
         r.guard_interventions = self.guard.interventions - guard_start;
         r.wall_ms = t0.elapsed().as_millis() as u64;
         r.verification = self.verify.report();
@@ -1130,6 +1162,17 @@ impl Agent {
             }),
         );
         r
+    }
+
+    fn should_ask_for_test(&self) -> bool {
+        let can_run = match self.permissions.exec {
+            Mode::Allow => true,
+            Mode::Ask => self.permissions.approver.is_some(),
+            Mode::Deny => false,
+        };
+        self.config.verify_nudge
+            && can_run
+            && self.verify.report().status == VerificationStatus::Unverified
     }
 
     /// If the task asked for only a value and the final answer looks explained,

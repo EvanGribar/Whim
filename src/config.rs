@@ -92,6 +92,8 @@ pub struct FileConfig {
     pub instructions: Option<bool>,
     /// Ask once for a bare restatement when a "return only X" task gets an explained answer.
     pub answer_format_retry: Option<bool>,
+    /// Ask once for a test run when a task ends with untested changes (default: true).
+    pub verify_nudge: Option<bool>,
 }
 
 /// Resolved settings. `Debug` is safe to print: `api_key` is a redacted [`Secret`].
@@ -127,6 +129,8 @@ pub struct Settings {
     pub instructions: bool,
     /// Default: on.
     pub answer_format_retry: bool,
+    /// Default: on.
+    pub verify_nudge: bool,
     pub config_path: Option<PathBuf>,
 }
 
@@ -156,6 +160,7 @@ impl Default for Settings {
             mcp_servers: Vec::new(),
             instructions: true,
             answer_format_retry: true,
+            verify_nudge: true,
             config_path: None,
         }
     }
@@ -185,6 +190,7 @@ pub struct Overrides {
     pub no_mcp: bool,
     pub no_instructions: bool,
     pub answer_format_retry: Option<bool>,
+    pub verify_nudge: Option<bool>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -344,6 +350,7 @@ pub fn resolve(
         .or(f.reasoning_answer)
         .unwrap_or_else(|| is_loopback_url(&s.base_url));
     s.instructions = !o.no_instructions && f.instructions.unwrap_or(true);
+    s.verify_nudge = o.verify_nudge.or(f.verify_nudge).unwrap_or(s.verify_nudge);
     s.answer_format_retry = o
         .answer_format_retry
         .or(f.answer_format_retry)

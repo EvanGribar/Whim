@@ -175,7 +175,10 @@ fn success_claim_without_tests_is_reported_unverified() {
     let mut a = agent(
         dir.path(),
         &p,
-        AgentConfig::default(),
+        AgentConfig {
+            verify_nudge: false,
+            ..Default::default()
+        },
         PermissionPolicy::allow_all(),
     );
     let r = a.run("change old to new");
@@ -195,6 +198,83 @@ fn success_claim_without_tests_is_reported_unverified() {
     );
     let r = a.run("what does a.txt say?");
     assert_eq!(r.verification.status, VerificationStatus::NoChanges);
+}
+
+fn edit_a(id: &str, old: &str, new: &str) -> ModelResponse {
+    tool_response(vec![call(
+        id,
+        "edit",
+        json!({"path": "a.txt", "old": old, "new": new}),
+    )])
+}
+
+#[cfg(unix)]
+#[test]
+fn untested_changes_get_one_request_for_a_test_run() {
+    let run_check = |id| tool_response(vec![call(id, "exec", json!({"cmd": "sh check.sh"}))]);
+    let start = |replies: Vec<ModelResponse>, nudge: bool, perms: PermissionPolicy| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+        fs::write(dir.path().join("check.sh"), "grep -q good a.txt\n").unwrap();
+        let p = ScriptedProvider::new(replies);
+        let cfg = AgentConfig {
+            test_commands: vec!["sh check.sh".into()],
+            verify_nudge: nudge,
+            ..Default::default()
+        };
+        let r = agent(dir.path(), &p, cfg, perms).run("fix it");
+        let asked = p.requests.lock().unwrap().iter().any(|(msgs, _)| {
+            msgs.iter().any(|m| {
+                m.role == Role::User && m.content.as_deref().unwrap_or("").contains("no test ran")
+            })
+        });
+        (r, asked)
+    };
+
+    // The check fails, the model fixes the file, and the new answer counts.
+    let (r, asked) = start(
+        vec![
+            edit_a("e1", "old", "bad"),
+            text_response("done"),
+            run_check("t1"),
+            edit_a("e2", "bad", "good"),
+            run_check("t2"),
+            text_response("done, and tested"),
+        ],
+        true,
+        PermissionPolicy::allow_all(),
+    );
+    assert!(asked);
+    assert_eq!(r.final_answer, "done, and tested");
+    assert_eq!(r.verification.status, VerificationStatus::Verified);
+
+    // Asked only once, even if the model declines.
+    let (r, asked) = start(
+        vec![
+            edit_a("e1", "old", "new"),
+            text_response("done"),
+            text_response("nothing to run"),
+        ],
+        true,
+        PermissionPolicy::allow_all(),
+    );
+    assert!(asked);
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(r.final_answer, "nothing to run");
+
+    // Not asked when switched off, or when commands are not permitted.
+    for (nudge, perms) in [
+        (false, PermissionPolicy::allow_all()),
+        (true, PermissionPolicy::default()),
+    ] {
+        let (r, asked) = start(
+            vec![edit_a("e1", "old", "new"), text_response("done")],
+            nudge,
+            perms,
+        );
+        assert!(!asked);
+        assert_eq!(r.final_answer, "done");
+    }
 }
 
 #[cfg(unix)]
