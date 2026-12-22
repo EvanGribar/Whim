@@ -257,6 +257,8 @@ impl LineInput {
         let Some((ed, typed)) = self.editor.as_mut() else {
             return read_plain(styled);
         };
+        // Left over from a message that was given up with Ctrl-C.
+        typed.prefixes().clear();
         let mut message = String::new();
         loop {
             let first = message.is_empty();

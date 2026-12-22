@@ -2031,3 +2031,76 @@ fn files_changed_by_a_background_command_undo_verification() {
     assert_eq!(v.status, VerificationStatus::Unverified);
     assert!(v.reason.contains("background"), "{}", v.reason);
 }
+
+/// Start `background`, wait for it with `job`, run `then`, and report.
+#[cfg(unix)]
+fn verification_beside(dir: &std::path::Path, background: &str, then: &[&str]) -> String {
+    let mut calls = vec![call(
+        "0",
+        "exec",
+        json!({"cmd": background, "background": true}),
+    )];
+    for (i, cmd) in then.iter().enumerate() {
+        calls.push(call(&format!("{}", i + 1), "exec", json!({"cmd": cmd})));
+    }
+    let p = ScriptedProvider::new(vec![tool_response(calls), text_response("done")]);
+    let cfg = AgentConfig::default();
+    let mut a = agent(dir, &p, cfg, PermissionPolicy::allow_all());
+    let v = a.run("x").verification;
+    format!("{}: {}", v.status.as_str(), v.reason)
+}
+
+#[cfg(unix)]
+#[test]
+fn background_changes_during_another_command_are_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // Each waits until the background command has written its file.
+    fs::write(
+        d.join("test.sh"),
+        "touch .git/go; while [ ! -e gen.txt ]; do sleep 0.05; done\n",
+    )
+    .unwrap();
+    fs::write(d.join("quick_test.sh"), "exit 0\n").unwrap();
+    fs::create_dir(d.join(".git")).unwrap();
+    let writer = "while [ ! -e .git/go ]; do sleep 0.05; done; echo x > gen.txt; sleep 30";
+    let v = verification_beside(d, writer, &["sh test.sh"]);
+    assert!(
+        v.starts_with("unverified") && v.contains("background"),
+        "{v}"
+    );
+
+    // A command that is known to only read does not hide the change either.
+    fs::remove_file(d.join("gen.txt")).unwrap();
+    fs::remove_file(d.join(".git/go")).unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .args([d.join(".git/one"), d.join(".git/two")])
+        .status();
+    assert!(fifo.unwrap().success());
+    let writer = "echo x > .git/one; echo x > gen.txt; echo x > .git/two; sleep 30";
+    let v = verification_beside(
+        d,
+        writer,
+        &["sh quick_test.sh", "cat .git/one && cat .git/two"],
+    );
+    assert!(
+        v.starts_with("unverified") && v.contains("background"),
+        "{v}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_workspace_too_large_to_compare_is_not_verified_beside_a_background_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("test.sh"), "exit 0\n").unwrap();
+    for i in 0..20_100 {
+        fs::File::create(d.join(format!("{i}.txt"))).unwrap();
+    }
+    let v = verification_beside(d, "sleep 30", &["sh test.sh"]);
+    assert!(
+        v.starts_with("unverified") && v.contains("too large"),
+        "{v}"
+    );
+}
