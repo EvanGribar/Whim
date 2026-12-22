@@ -19,12 +19,13 @@ use crate::events::{load_events, summarize};
 use crate::fileio;
 use crate::input::{Input, LineInput};
 use crate::instructions::{self, Instructions};
+use crate::jobs::{self, JobState};
 use crate::mcp;
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
 use crate::provider::{OpenAiConfig, OpenAiProvider, Progress};
 use crate::redact::Redactor;
 use crate::text;
-use crate::tools::{ToolOutput, default_registry};
+use crate::tools::{ToolOutput, default_registry, is_background};
 use crate::verify::{Verification, VerificationStatus};
 use crate::workspace::Workspace;
 
@@ -105,6 +106,7 @@ pub(crate) const CHAT_HELP: &str = "\
 /undo [--force]  revert file changes from the last task that changed files
 /checkpoints  list tasks that can be undone
 /exec <ask|allow|deny>  change shell permission
+/jobs [stop <id>|stop all]  list or stop background commands
 /allow [prefix]  run commands starting with prefix without asking; alone, list the rules
 Up and Down recall earlier messages, Ctrl-R searches them. Tab completes /commands
 and @paths. Alt-Enter, Ctrl-J or a trailing \\ starts a new line; pasted text stays
@@ -354,6 +356,7 @@ fn tool_summary(name: &str, args: &Value) -> String {
             }
             parts.join(" ")
         }
+        "exec" if is_background(args) => format!("$ {} (in the background)", s("cmd")),
         "exec" => format!("$ {}", s("cmd")),
         _ => format!("{name} {}", serde_json::to_string(args).unwrap_or_default()),
     };
@@ -438,6 +441,7 @@ fn install_interrupt_handler() -> Arc<Mutex<Option<Arc<AtomicBool>>>> {
                     }
                     _ => {
                         eprintln!();
+                        jobs::kill_all_on_exit();
                         std::process::exit(130);
                     }
                 }
@@ -483,6 +487,9 @@ fn tty_approver(
     Box::new(move |cap, tool, args| {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let what = match cap {
+            Capability::Exec if is_background(args) => {
+                format!("run in the background: {}", s("cmd"))
+            }
             Capability::Exec => format!("run: {}", s("cmd")),
             Capability::Write => format!("{tool}: {}", s("path")),
             Capability::Mcp => format!(
@@ -1003,6 +1010,21 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
                     }
                     _ => eprintln!("usage: /exec ask|allow|deny"),
                 },
+                "jobs" => match (parts.next(), parts.next()) {
+                    (None, _) => {
+                        let lines = job_lines(&agent, false);
+                        if lines.is_empty() {
+                            eprintln!("no background commands");
+                        }
+                        lines.iter().for_each(|l| eprintln!("{l}"));
+                    }
+                    (Some("stop"), Some("all")) => agent.jobs().kill_all(),
+                    (Some("stop"), Some(id)) => match agent.jobs().stop(id) {
+                        Ok(_) => eprintln!("{id} is not running any more"),
+                        Err(e) => eprintln!("{}", style.yellow(&e)),
+                    },
+                    _ => eprintln!("usage: /jobs [stop <id>|stop all]"),
+                },
                 "allow" => {
                     let rule = cmd.trim_start_matches("allow").trim();
                     if rule.is_empty() {
@@ -1037,7 +1059,35 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             eprintln!("{line}");
         }
         eprintln!("{}", style.dim(&status_line(&r)));
+        for line in job_lines(&agent, true) {
+            eprintln!("{}", style.dim(&format!("background: {line}")));
+        }
     }
+}
+
+/// One line per background command, for the terminal.
+fn job_lines(agent: &Agent, running_only: bool) -> Vec<String> {
+    agent
+        .jobs()
+        .list()
+        .iter()
+        .filter(|j| !running_only || j.state == JobState::Running)
+        .map(|j| {
+            let state = match j.state {
+                JobState::Running => "running".to_string(),
+                JobState::Stopped => "stopped".to_string(),
+                JobState::Exited(Some(c)) => format!("exit {c}"),
+                JobState::Exited(None) => "killed".to_string(),
+            };
+            let cmd = j.cmd.replace('\n', " ");
+            format!(
+                "{}  {state}  {}s  {}",
+                j.id,
+                j.ran_for.as_secs(),
+                text::printable(&text::clip(&cmd, 100))
+            )
+        })
+        .collect()
 }
 
 fn print_rules(agent: &Agent) {

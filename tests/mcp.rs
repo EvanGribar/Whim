@@ -91,6 +91,7 @@ fn run_tool(
         ws: &wsp,
         limits: &limits,
         obs: &obs,
+        jobs: &whim::jobs::JobStore::default(),
         cancel,
     };
     let map: Map<String, Value> = args.as_object().unwrap().clone();

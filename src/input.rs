@@ -39,6 +39,7 @@ pub const COMMANDS: &[&str] = &[
     "exec",
     "exit",
     "help",
+    "jobs",
     "reset",
     "session",
     "sessions",

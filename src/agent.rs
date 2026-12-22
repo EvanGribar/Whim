@@ -21,6 +21,7 @@ use crate::context::{
 use crate::diff::{Diff, diff};
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
+use crate::jobs::JobStore;
 use crate::loop_guard::{self, Action, LoopGuard};
 use crate::message::{Message, Role, ToolCall};
 use crate::permissions::PermissionPolicy;
@@ -30,6 +31,7 @@ use crate::repetition::{self, find_loop};
 use crate::text;
 use crate::tools::{
     ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
+    is_background,
 };
 use crate::verify::{self, Verification, VerificationTracker};
 use crate::workspace::Workspace;
@@ -245,6 +247,10 @@ pub struct Agent {
     restored_active: Vec<String>,
     checkpoints: Checkpoints,
     pending_note: Option<String>,
+    jobs: JobStore,
+    /// Workspace fingerprint after the last tool call, kept while a background
+    /// command may change files at any time.
+    background_fp: Option<u64>,
     calibration: Calibration,
 }
 
@@ -369,6 +375,8 @@ impl Agent {
             calibration: Calibration::default(),
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
+            jobs: JobStore::default(),
+            background_fp: None,
             config,
         };
         if resume.is_some() {
@@ -396,6 +404,24 @@ impl Agent {
 
     pub fn workspace(&self) -> &Workspace {
         &self.ws
+    }
+
+    /// Commands running in the background. They end with the agent.
+    pub fn jobs(&self) -> &JobStore {
+        &self.jobs
+    }
+
+    /// Record file changes a background command made since the last look, so a
+    /// test run from before them does not count as verification.
+    fn note_background_changes(&mut self) {
+        let Some(before) = self.background_fp else {
+            return;
+        };
+        let now = verify::workspace_fingerprint(&self.ws);
+        if now != Some(before) {
+            self.verify.background_change();
+        }
+        self.background_fp = now.filter(|_| self.jobs.running() > 0);
     }
 
     pub fn active_tools(&self) -> Vec<&str> {
@@ -668,6 +694,9 @@ impl Agent {
         self.cancel.store(false, Ordering::SeqCst);
         self.verify.reset();
         self.checkpoints.begin(task);
+        self.background_fp = (self.jobs.running() > 0)
+            .then(|| verify::workspace_fingerprint(&self.ws))
+            .flatten();
         let content = match self.pending_note.take() {
             Some(note) => format!("{note}\n\n{task}"),
             None => task.to_string(),
@@ -1000,6 +1029,7 @@ impl Agent {
 
         r.guard_interventions = self.guard.interventions - guard_start;
         r.wall_ms = t0.elapsed().as_millis() as u64;
+        self.note_background_changes();
         r.verification = self.verify.report();
         self.persist_transcript();
         self.events.emit(
@@ -1174,6 +1204,7 @@ impl Agent {
             ws: &self.ws,
             limits: &self.config.limits,
             obs: &self.obs,
+            jobs: &self.jobs,
             cancel: Some(&self.cancel),
         };
         let registry = &self.registry;
@@ -1286,10 +1317,15 @@ impl Agent {
             name: &tc.name,
             args: &tc.arguments,
         });
+        let starts_job = tc.name == "exec" && is_background(&tc.arguments);
+        if tc.name == "exec" {
+            self.note_background_changes();
+        }
         let env = ToolEnv {
             ws: &self.ws,
             limits: &self.config.limits,
             obs: &self.obs,
+            jobs: &self.jobs,
             cancel: Some(&self.cancel),
         };
         // Fingerprint the workspace around commands that might change files, so
@@ -1301,6 +1337,7 @@ impl Agent {
             tc.name.as_str(),
             tc.arguments.get("cmd").and_then(Value::as_str),
         ) {
+            ("exec", Some(_)) if starts_job => verify::workspace_fingerprint(&self.ws),
             ("exec", Some(cmd)) if self.verify.exec_may_change(cmd) => {
                 verify::workspace_fingerprint(&self.ws)
             }
@@ -1349,7 +1386,7 @@ impl Agent {
                 diff: changed.as_ref(),
             });
         }
-        if tc.name == "exec" && out.exit_code.is_some() {
+        if tc.name == "exec" && out.mutated {
             self.checkpoints.note_command(&self.ws);
         }
         let mut fs_changed =
@@ -1358,6 +1395,18 @@ impl Agent {
         {
             // The tree was too large to fingerprint: assume the call may have changed it.
             fs_changed = Some(true);
+        }
+        if starts_job && out.mutated {
+            match fp_before {
+                // Compared with the state before it started from here on.
+                Some(fp) => self.background_fp = Some(fp),
+                // Too large to compare: assume it changes files.
+                None => self.verify.background_change(),
+            }
+            self.note_background_changes();
+        } else if self.background_fp.is_some() && (out.mutated || local_external) {
+            // This call's own changes are recorded with the call.
+            self.background_fp = verify::workspace_fingerprint(&self.ws);
         }
         self.finish_tool(turn, tc, out, fs_changed, halt)
     }

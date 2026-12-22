@@ -1628,3 +1628,39 @@ fn front_ends_get_a_diff_for_each_file_change() {
         [("a.txt".into(), false, 1, 1), ("b.txt".into(), true, 2, 0)]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn files_changed_by_a_background_command_undo_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("test.sh"), "exit 0\n").unwrap();
+    let run = |background: &str, wait: f64| {
+        let p = ScriptedProvider::new(vec![
+            tool_response(vec![
+                call("1", "exec", json!({"cmd": background, "background": true})),
+                call(
+                    "2",
+                    "write",
+                    json!({"path": "a.txt", "content": background}),
+                ),
+                call("3", "exec", json!({"cmd": "sh test.sh"})),
+                call("4", "job", json!({"id": "job1", "wait": wait})),
+            ]),
+            text_response("done"),
+        ]);
+        let mut a = agent(
+            dir.path(),
+            &p,
+            AgentConfig::default(),
+            PermissionPolicy::allow_all(),
+        );
+        a.run("x").verification
+    };
+    // A quiet server leaves the test result standing.
+    let v = run("sleep 30", 0.0);
+    assert_eq!(v.status, VerificationStatus::Verified, "{}", v.reason);
+    // One that writes a source file after the tests passed does not.
+    let v = run("sleep 1.6; echo x > gen.txt; sleep 30", 2.0);
+    assert_eq!(v.status, VerificationStatus::Unverified);
+    assert!(v.reason.contains("background"), "{}", v.reason);
+}

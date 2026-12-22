@@ -316,17 +316,17 @@ impl JobStore {
     /// Stop a command and everything it started, then return its last output.
     /// Stopping one that has already ended is not an error.
     pub fn stop(&self, id: &str) -> Result<JobOutput, String> {
-        self.with(id, |j| {
-            if j.state == JobState::Running {
+        let was_running = self.with(id, |j| {
+            let running = j.state == JobState::Running;
+            if running {
                 j.terminate();
             }
+            running
         })?;
         let deadline = Instant::now() + STOP_GRACE;
         while Instant::now() < deadline {
             let done = self.with(id, |j| {
-                if j.ended
-                    .is_some_and(|_| matches!(j.state, JobState::Exited(None)))
-                {
+                if was_running && j.state == JobState::Exited(None) {
                     j.state = JobState::Stopped; // ended by our signal
                 }
                 j.state != JobState::Running

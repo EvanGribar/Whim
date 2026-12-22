@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::context::ObservationStore;
 use crate::fileio::{self, BoundedLines, Encoding, Newline, TextBody};
+use crate::jobs::{JobInfo, JobOutput, JobState, JobStore};
 use crate::permissions::{Capability, PermissionPolicy};
 use crate::process;
 use crate::text;
@@ -172,6 +173,7 @@ pub struct ToolEnv<'a> {
     pub ws: &'a Workspace,
     pub limits: &'a Limits,
     pub obs: &'a ObservationStore,
+    pub jobs: &'a JobStore,
     pub cancel: Option<&'a AtomicBool>,
 }
 
@@ -555,6 +557,25 @@ fn opt_f64(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, ToolOutp
         Some(Value::String(s)) => s.trim().parse::<f64>().map(Some).map_err(|_| bad()),
         Some(_) => Err(bad()),
     }
+}
+
+fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<bool, ToolOutput> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::String(s)) if s.is_empty() || s.eq_ignore_ascii_case("false") => Ok(false),
+        Some(_) => Err(ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            format!("error: '{key}' must be true or false"),
+        )),
+    }
+}
+
+/// Whether these `exec` arguments ask for a background command.
+pub fn is_background(args: &Value) -> bool {
+    args.as_object()
+        .is_some_and(|a| opt_bool(a, "background").unwrap_or(false))
 }
 
 macro_rules! tri {
@@ -1248,6 +1269,9 @@ fn handle_exec(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     if cmd.trim().is_empty() {
         return ToolOutput::err(ErrorClass::InvalidArgs, "error: 'cmd' is required");
     }
+    if tri!(opt_bool(args, "background")) {
+        return start_background(env, cmd);
+    }
     let timeout = match tri!(opt_f64(args, "timeout")) {
         Some(t) if t.is_finite() && t > 0.0 => {
             Duration::from_secs_f64(t).min(env.limits.max_exec_timeout)
@@ -1300,7 +1324,7 @@ fn handle_exec(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         ToolOutput::err(
             ErrorClass::ExecTimeout,
             format!(
-                "error: command timed out after {}ms\n{body}",
+                "error: command timed out after {}ms and was stopped (use background: true for servers and watchers)\n{body}",
                 res.duration_ms
             ),
         )
@@ -1315,6 +1339,95 @@ fn handle_exec(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     out.exit_code = Some(res.exit_code);
     out.mutated = true;
     out
+}
+
+/// How long a new background command is watched, so that one that fails at once
+/// (port in use, typo) is reported in the same step.
+const START_WATCH: Duration = Duration::from_millis(1000);
+const DEFAULT_UNTIL_WAIT: f64 = 30.0;
+const MAX_JOB_WAIT: f64 = 120.0;
+
+fn job_line(j: &JobInfo) -> String {
+    let secs = j.ran_for.as_secs();
+    match j.state {
+        JobState::Running => format!("{} is running ({secs}s)", j.id),
+        JobState::Stopped => format!("{} was stopped after {secs}s", j.id),
+        JobState::Exited(Some(c)) => format!("{} ended with exit {c} after {secs}s", j.id),
+        JobState::Exited(None) => format!("{} was ended by a signal after {secs}s", j.id),
+    }
+}
+
+fn job_text(first: String, out: &JobOutput) -> String {
+    let mut s = first;
+    if out.omitted > 0 {
+        s.push_str(&format!("\n[{} earlier bytes not kept]", out.omitted));
+    }
+    s.push('\n');
+    s.push_str(match out.text.trim() {
+        "" => "(no new output)",
+        _ => out.text.trim_end(),
+    });
+    s
+}
+
+fn start_background(env: &ToolEnv<'_>, cmd: &str) -> ToolOutput {
+    let started = env
+        .jobs
+        .start(cmd, env.ws.root())
+        .and_then(|id| env.jobs.read(&id, START_WATCH, None, env.cancel));
+    let out = match started {
+        Ok(o) => o,
+        Err(e) => return ToolOutput::err(ErrorClass::ExecFail, format!("error: {e}")),
+    };
+    let text = job_text(job_line(&out.info), &out);
+    match out.info.state {
+        JobState::Running | JobState::Exited(Some(0)) => ToolOutput::ok(text),
+        _ => ToolOutput::err(ErrorClass::ExecFail, text),
+    }
+    .mutated()
+}
+
+fn handle_job(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
+    let id = tri!(opt_str(args, "id")).map_or("", str::trim);
+    let stop = tri!(opt_bool(args, "stop"));
+    let until = tri!(opt_str(args, "until")).filter(|u| !u.is_empty());
+    let wait = tri!(opt_f64(args, "wait"))
+        .filter(|w| w.is_finite())
+        .unwrap_or(if until.is_some() {
+            DEFAULT_UNTIL_WAIT
+        } else {
+            0.0
+        });
+    if id.is_empty() {
+        if stop {
+            return ToolOutput::err(ErrorClass::InvalidArgs, "error: 'id' is required to stop");
+        }
+        let jobs = env.jobs.list();
+        let lines: Vec<String> = jobs
+            .iter()
+            .map(|j| format!("{}: {}", job_line(j), text::clip(&j.cmd, 200)))
+            .collect();
+        return ToolOutput::ok(if lines.is_empty() {
+            "no background commands".to_string()
+        } else {
+            lines.join("\n")
+        });
+    }
+    let res = if stop {
+        env.jobs.stop(id)
+    } else {
+        let wait = Duration::from_secs_f64(wait.clamp(0.0, MAX_JOB_WAIT));
+        env.jobs.read(id, wait, until, env.cancel)
+    };
+    let out = match res {
+        Ok(o) => o,
+        Err(e) => return ToolOutput::err(ErrorClass::NotFound, format!("error: {e}")),
+    };
+    let mut first = job_line(&out.info);
+    if let Some(u) = until.filter(|_| !stop && !out.matched) {
+        first.push_str(&format!("; {u:?} has not appeared in its output"));
+    }
+    ToolOutput::ok(job_text(first, &out))
 }
 
 // ---------- read_obs ----------
@@ -1387,10 +1500,20 @@ pub fn default_registry() -> ToolRegistry {
         ToolSpec {
             name: "exec",
             description: "Run a shell command in the workspace.",
-            parameters: json!({"type": "object", "properties": {"cmd": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["cmd"]}),
+            parameters: json!({"type": "object", "properties": {"cmd": {"type": "string"}, "timeout": {"type": "number"}, "background": {"type": "boolean"}}, "required": ["cmd"]}),
             capability: Some(Capability::Exec),
             core: true,
             handler: handle_exec,
+        },
+        // Declared from the start: adding a tool in the middle of a task would
+        // change the prompt prefix and throw away the server's cache of it.
+        ToolSpec {
+            name: "job",
+            description: "New output of a background command. Can wait seconds or until text appears, or stop it.",
+            parameters: json!({"type": "object", "properties": {"id": {"type": "string"}, "wait": {"type": "number"}, "until": {"type": "string"}, "stop": {"type": "boolean"}}}),
+            capability: None,
+            core: true,
+            handler: handle_job,
         },
         ToolSpec {
             name: LOAD_TOOLS,

@@ -171,6 +171,12 @@ impl VerificationTracker {
         self.last_test = None;
     }
 
+    /// Files changed while a background command was running and no tool call
+    /// accounts for it.
+    pub fn background_change(&mut self) {
+        self.change("a background command, or something else outside Whim's tools".into());
+    }
+
     /// Whether an `exec` command contains a segment that might change files, so
     /// the caller should fingerprint the workspace around it.
     pub fn exec_may_change(&self, cmd: &str) -> bool {
