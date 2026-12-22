@@ -4,6 +4,7 @@ use std::fs;
 
 use serde_json::{Value, json};
 use whim::context::ObservationStore;
+use whim::jobs::JobStore;
 use whim::permissions::{Mode, PermissionPolicy};
 use whim::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
 use whim::workspace::Workspace;
@@ -13,6 +14,7 @@ struct Fx {
     ws: Workspace,
     limits: Limits,
     obs: ObservationStore,
+    jobs: JobStore,
     reg: ToolRegistry,
     perms: PermissionPolicy,
 }
@@ -26,6 +28,7 @@ impl Fx {
             ws,
             limits: Limits::default(),
             obs: ObservationStore::new(None, 4000),
+            jobs: JobStore::default(),
             reg: default_registry(),
             perms: PermissionPolicy::allow_all(),
         }
@@ -35,6 +38,7 @@ impl Fx {
             ws: &self.ws,
             limits: &self.limits,
             obs: &self.obs,
+            jobs: &self.jobs,
             cancel: None,
         };
         self.reg.execute(&env, &mut self.perms, tool, &args)
@@ -54,15 +58,15 @@ fn core_schema_is_compact_and_exposes_load_tools() {
         .collect();
     assert_eq!(
         names,
-        ["read", "edit", "write", "find", "exec", "load_tools"]
+        ["read", "edit", "write", "find", "exec", "job", "load_tools"]
     );
-    let load = &schemas[5]["function"]["description"];
+    let load = &schemas[6]["function"]["description"];
     assert!(
         load.as_str().unwrap().contains("read_obs"),
         "optional tools must be discoverable: {load}"
     );
     let size = serde_json::to_string(&schemas).unwrap().len();
-    assert!(size < 1700, "core schema grew to {size} bytes");
+    assert!(size < 2000, "core schema grew to {size} bytes");
 }
 
 #[test]
@@ -596,6 +600,7 @@ fn only_read_only_tools_can_run_concurrently() {
         ws: &fx.ws,
         limits: &fx.limits,
         obs: &fx.obs,
+        jobs: &fx.jobs,
         cancel: None,
     };
     // The shared-reference path refuses side-effecting tools, so it can never
@@ -619,4 +624,46 @@ fn only_read_only_tools_can_run_concurrently() {
         .reg
         .execute_read_only(&env, "read", &json!({"path": "f.txt"}));
     assert!(out.ok && out.text.contains("keep"), "{}", out.text);
+}
+
+#[test]
+fn background_commands_can_be_watched_and_fail_early() {
+    let mut fx = Fx::new();
+    let r = fx.run(
+        "exec",
+        json!({"cmd": "echo boom&& exit 4", "background": true}),
+    );
+    assert!(
+        !r.ok && r.text.contains("exit 4") && r.text.contains("boom"),
+        "{}",
+        r.text
+    );
+
+    let long = if cfg!(windows) {
+        "echo ready&& ping -n 30 127.0.0.1 >nul"
+    } else {
+        "echo ready; sleep 30"
+    };
+    let r = fx.run("exec", json!({"cmd": long, "background": "true"}));
+    assert!(r.ok && r.text.starts_with("job2 is running"), "{}", r.text);
+    let r = fx.run("job", json!({"id": "job2", "until": "ready"}));
+    assert!(r.ok && !r.text.contains("not appeared"), "{}", r.text);
+    let r = fx.run("job", json!({"id": "job2", "until": "never", "wait": 0.1}));
+    assert!(r.text.contains("\"never\" has not appeared"), "{}", r.text);
+    let r = fx.run("job", json!({}));
+    assert!(r.text.contains("job1 ended") && r.text.contains("job2 is running"));
+    let r = fx.run("job", json!({"id": "job2", "stop": true}));
+    assert!(r.ok && !r.text.contains("is running"), "{}", r.text);
+    assert_eq!(fx.jobs.running(), 0);
+    let r = fx.run("job", json!({"id": "job7"}));
+    assert_eq!(r.error_class, ErrorClass::NotFound);
+}
+
+#[test]
+fn background_commands_need_the_same_permission() {
+    let mut fx = Fx::new();
+    fx.perms = PermissionPolicy::new(Mode::Deny, Mode::Allow);
+    let r = fx.run("exec", json!({"cmd": "echo x", "background": true}));
+    assert_eq!(r.error_class, ErrorClass::PermissionDenied);
+    assert!(fx.jobs.list().is_empty());
 }

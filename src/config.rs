@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::command_rules::CommandRules;
 use crate::mcp::config::{McpServerConfig, McpServerFile, resolve_servers};
 use crate::permissions::Mode;
 use crate::provider::{is_loopback_url, url_origin};
@@ -81,6 +82,10 @@ pub struct FileConfig {
     pub allow_insecure_http: Option<bool>,
     /// Extra command prefixes that count as test runs for verification.
     pub test_commands: Option<Vec<String>>,
+    /// Command prefixes that run without asking when `exec` is `ask`.
+    pub allow_commands: Option<Vec<String>>,
+    /// Command prefixes that are always refused.
+    pub deny_commands: Option<Vec<String>>,
     /// Use a thinking model's reasoning as the answer when it returns no answer text.
     pub reasoning_answer: Option<bool>,
     /// Default permission for MCP tools: allow | ask | deny (default ask).
@@ -118,6 +123,8 @@ pub struct Settings {
     pub context_budget: usize,
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
+    pub allow_commands: Vec<String>,
+    pub deny_commands: Vec<String>,
     /// Default: on for loopback (local) servers, off otherwise.
     pub reasoning_answer: bool,
     /// Default permission for MCP tools (servers may override it).
@@ -153,6 +160,8 @@ impl Default for Settings {
             max_turns: 16,
             context_budget: 12_288,
             test_commands: Vec::new(),
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
             allow_insecure_http: false,
             reasoning_answer: true,
             mcp: Mode::Ask,
@@ -184,6 +193,8 @@ pub struct Overrides {
     pub context_budget: Option<usize>,
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
+    pub allow_commands: Vec<String>,
+    pub deny_commands: Vec<String>,
     pub reasoning_answer: Option<bool>,
     pub mcp: Option<Mode>,
     /// Do not start any MCP server.
@@ -340,6 +351,12 @@ pub fn resolve(
         .unwrap_or(s.context_budget);
     s.test_commands = f.test_commands.clone().unwrap_or_default();
     s.test_commands.extend(o.test_commands.iter().cloned());
+    s.allow_commands = f.allow_commands.clone().unwrap_or_default();
+    s.allow_commands.extend(o.allow_commands.iter().cloned());
+    s.deny_commands = f.deny_commands.clone().unwrap_or_default();
+    s.deny_commands.extend(o.deny_commands.iter().cloned());
+    // Report a mistyped rule at startup instead of silently never matching it.
+    CommandRules::new(&s.allow_commands, &s.deny_commands)?;
     s.exec = match (o.exec, &f.exec) {
         (Some(m), _) => m,
         (None, Some(m)) => m.parse()?,

@@ -108,7 +108,7 @@ impl BoundedSink {
     }
 }
 
-fn shell_command(cmd: &str) -> Command {
+pub(crate) fn shell_command(cmd: &str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -197,13 +197,22 @@ mod imp {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
 
-    fn kill_group(pid: u32) {
+    pub(crate) fn signal_group(pid: u32, signal: libc::c_int) {
         // SAFETY: signalling a process group we created. After the leader has
         // been reaped its pgid cannot be reused while other members exist, so
         // this only reaches processes the command started (ESRCH otherwise).
         unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            libc::killpg(pid as libc::pid_t, signal);
         }
+    }
+
+    fn kill_group(pid: u32) {
+        signal_group(pid, libc::SIGKILL);
+    }
+
+    /// Give the command a process group of its own.
+    pub(crate) fn own_group(command: &mut Command) {
+        command.process_group(0);
     }
 
     pub(super) fn run(
@@ -213,7 +222,7 @@ mod imp {
         out: &mut BoundedSink,
         err: &mut BoundedSink,
     ) -> std::io::Result<Outcome> {
-        command.process_group(0);
+        own_group(command);
         let mut child: Child = command.spawn()?;
         let pid = child.id();
         let as_file = |fd: std::os::fd::OwnedFd| std::fs::File::from(fd);
@@ -314,8 +323,11 @@ mod imp {
     }
 }
 
+pub(crate) use imp::own_group;
+#[cfg(unix)]
+pub(crate) use imp::signal_group;
 #[cfg(windows)]
-pub(crate) use imp::Job;
+pub(crate) use imp::{Job, taskkill};
 
 #[cfg(windows)]
 mod imp {
@@ -383,7 +395,13 @@ mod imp {
         }
     }
 
-    fn taskkill(child: &Child) {
+    /// Keep Ctrl-C in Whim's console from reaching the command.
+    pub(crate) fn own_group(command: &mut Command) {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    pub(crate) fn taskkill(child: &Child) {
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
@@ -418,8 +436,7 @@ mod imp {
         out: &mut BoundedSink,
         err: &mut BoundedSink,
     ) -> std::io::Result<Outcome> {
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        own_group(command);
         let job = Job::new();
         let mut child = command.spawn()?;
         let in_job = job.as_ref().is_some_and(|j| j.assign(&child));

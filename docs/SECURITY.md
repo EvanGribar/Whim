@@ -62,3 +62,10 @@ Test a hostile-repository suite; malicious MCP tool metadata; exfiltration attem
 - Context privilege escalation study: https://arxiv.org/abs/2609.01222
 - Trail of Bits MCP protection: https://blog.trailofbits.com/2025/07/28/we-built-the-security-layer-mcp-always-needed/
 - MCP security guidance: https://github.com/cosai-oasis/ws4-secure-design-agentic-systems/blob/main/whitepapers/model-context-protocol-security.md
+
+## Command rules and what is shown for approval
+
+- `allow_commands` / `--allow-cmd` skip the approval question for commands whose every part starts with an allowed prefix. The parser is strict and falls back to asking (see `src/command_rules.rs`). An allowed program still runs with your full privileges and any arguments the model chooses.
+- `deny_commands` / `--deny-cmd` refuse matching commands in every mode. This is protection against mistakes, not against a determined command.
+- Rules come only from the user config file, flags and the chat, never from the workspace.
+- Control characters and text-direction overrides in commands, paths, diffs and tool results are printed as escapes, so model output or a file can't redraw the terminal to disguise a request. The model's own answer text is not filtered.

@@ -1903,3 +1903,87 @@ fn cut_off_reply_is_retried_once_with_a_raised_default_limit() {
         Some("w1")
     );
 }
+
+#[test]
+fn front_ends_get_a_diff_for_each_file_change() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![
+            call(
+                "1",
+                "edit",
+                json!({"path": "a.txt", "old": "two", "new": "2"}),
+            ),
+            call("2", "write", json!({"path": "b.txt", "content": "x\ny\n"})),
+            call(
+                "3",
+                "edit",
+                json!({"path": "a.txt", "old": "nope", "new": "2"}),
+            ),
+        ]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    a.set_observer(Box::new(move |ev| {
+        if let UiEvent::FileChanged {
+            path,
+            created,
+            diff,
+        } = ev
+        {
+            let d = diff.unwrap();
+            s2.lock()
+                .unwrap()
+                .push((path.to_string(), created, d.added, d.removed));
+        }
+    }));
+    a.run("x");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("a.txt".into(), false, 1, 1), ("b.txt".into(), true, 2, 0)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn files_changed_by_a_background_command_undo_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("test.sh"), "exit 0\n").unwrap();
+    let run = |background: &str, wait: f64| {
+        let p = ScriptedProvider::new(vec![
+            tool_response(vec![
+                call("1", "exec", json!({"cmd": background, "background": true})),
+                call(
+                    "2",
+                    "write",
+                    json!({"path": "a.txt", "content": background}),
+                ),
+                call("3", "exec", json!({"cmd": "sh test.sh"})),
+                call("4", "job", json!({"id": "job1", "wait": wait})),
+            ]),
+            text_response("done"),
+        ]);
+        let mut a = agent(
+            dir.path(),
+            &p,
+            AgentConfig::default(),
+            PermissionPolicy::allow_all(),
+        );
+        a.run("x").verification
+    };
+    // A quiet server leaves the test result standing.
+    let v = run("sleep 30", 0.0);
+    assert_eq!(v.status, VerificationStatus::Verified, "{}", v.reason);
+    // One that writes a source file after the tests passed does not.
+    let v = run("sleep 1.6; echo x > gen.txt; sleep 30", 2.0);
+    assert_eq!(v.status, VerificationStatus::Unverified);
+    assert!(v.reason.contains("background"), "{}", v.reason);
+}
