@@ -547,6 +547,14 @@ fn read_always_advances_even_when_one_line_exceeds_the_page() {
 }
 
 #[test]
+fn find_treats_empty_optional_arguments_as_unset() {
+    let mut fx = Fx::new();
+    fs::write(fx.path("a.txt"), "needle\n").unwrap();
+    let r = fx.run("find", json!({"pattern": "needle", "glob": "", "path": ""}));
+    assert!(r.ok && r.text.contains("a.txt:1"), "{}", r.text);
+}
+
+#[test]
 fn stored_output_pages_like_a_file_and_never_hides_one() {
     let mut fx = Fx::new();
     let big: String = (1..=300).map(|i| format!("row {i}\n")).collect();

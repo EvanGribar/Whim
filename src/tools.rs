@@ -1174,7 +1174,9 @@ fn handle_write(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
 fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let pattern = tri!(opt_str(args, "pattern")).filter(|p| !p.is_empty());
     let glob_pat = tri!(opt_str(args, "glob")).filter(|g| !g.is_empty());
-    let raw_dir = tri!(opt_str(args, "path")).unwrap_or(".");
+    let raw_dir = tri!(opt_str(args, "path"))
+        .filter(|p| !p.is_empty())
+        .unwrap_or(".");
     let base = match env.ws.resolve(raw_dir) {
         Ok(p) => p,
         Err(e) => return path_err(e),
