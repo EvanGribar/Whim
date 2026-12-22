@@ -200,6 +200,7 @@ fn success_claim_without_tests_is_reported_unverified() {
     assert_eq!(r.verification.status, VerificationStatus::NoChanges);
 }
 
+#[cfg(unix)]
 fn edit_a(id: &str, old: &str, new: &str) -> ModelResponse {
     tool_response(vec![call(
         id,
