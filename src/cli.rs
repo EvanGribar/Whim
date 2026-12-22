@@ -17,6 +17,7 @@ use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
 use crate::diff::{Diff, LineKind, diff};
 use crate::events::{load_events, summarize};
 use crate::fileio;
+use crate::input::{Input, LineInput};
 use crate::instructions::{self, Instructions};
 use crate::mcp;
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
@@ -91,6 +92,23 @@ CLAUDE.md in each directory from the repository root down to the workspace,
 are added to the system prompt (32 KiB total). They are model instructions
 only and cannot change settings or permissions.
 ";
+
+/// Shown by `/help` in a chat.
+pub(crate) const CHAT_HELP: &str = "\
+/exit  quit
+/reset  clear the conversation
+/context  show how full the context window is
+/compact [focus]  replace the conversation with a model-written summary
+/tools  list active tools
+/session  show session id
+/sessions  list saved sessions
+/undo [--force]  revert file changes from the last task that changed files
+/checkpoints  list tasks that can be undone
+/exec <ask|allow|deny>  change shell permission
+/allow [prefix]  run commands starting with prefix without asking; alone, list the rules
+Up and Down recall earlier messages, Ctrl-R searches them. Tab completes /commands
+and @paths. Alt-Enter, Ctrl-J or a trailing \\ starts a new line; pasted text stays
+one message. Ctrl-C interrupts a running turn.";
 
 #[derive(Debug, Default, Clone)]
 pub struct Cli {
@@ -459,6 +477,7 @@ fn parse_approval(line: &str, rules: Option<Vec<Vec<String>>>) -> Approval {
 fn tty_approver(
     ws: Option<Workspace>,
     rules: Arc<Mutex<CommandRules>>,
+    previewed: Arc<AtomicBool>,
 ) -> crate::permissions::Approver {
     let style = Style::new();
     Box::new(move |cap, tool, args| {
@@ -475,7 +494,10 @@ fn tty_approver(
             && let Some(ws) = &ws
         {
             match proposed_diff(ws, tool, args) {
-                Some(d) => eprint!("{}", render_diff(&style, &d, DIFF_LINES_APPROVAL)),
+                Some(d) => {
+                    eprint!("{}", render_diff(&style, &d, DIFF_LINES_APPROVAL));
+                    previewed.store(true, Ordering::SeqCst);
+                }
                 None => eprintln!("{}", style.yellow("    (no preview of this change)")),
             }
         }
@@ -546,9 +568,15 @@ fn build_agent(
             }
         }
     }
+    // Set when an approval question already showed the diff of the next change.
+    let previewed = Arc::new(AtomicBool::new(false));
     if approver_available() {
         let rules = perms.shared_rules();
-        perms = perms.with_approver(tty_approver(Workspace::new(&workspace).ok(), rules));
+        perms = perms.with_approver(tty_approver(
+            Workspace::new(&workspace).ok(),
+            rules,
+            previewed.clone(),
+        ));
     }
     let instructions = load_instructions(&workspace, s);
     if interactive_ui && !instructions.is_empty() {
@@ -609,6 +637,7 @@ fn build_agent(
                     at_line_start = t.ends_with('\n');
                 }
                 UiEvent::ToolStart { name, args } => {
+                    previewed.store(false, Ordering::SeqCst);
                     if !at_line_start {
                         println!();
                         at_line_start = true;
@@ -630,7 +659,7 @@ fn build_agent(
                         None => format!("    {what} {path}"),
                     };
                     eprintln!("{}", style.dim(&text::printable(&head)));
-                    if let Some(d) = diff {
+                    if let Some(d) = diff.filter(|_| !previewed.swap(false, Ordering::SeqCst)) {
                         eprint!("{}", render_diff(&style, d, DIFF_LINES));
                     }
                 }
@@ -868,46 +897,36 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             eprintln!("{}", style.dim(&line));
         }
     }
-    let stdin = io::stdin();
+    let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
+    let mut reader = LineInput::new(agent.workspace(), !cli.no_persist, redactor);
+    let mut interrupted = false;
     loop {
-        eprint!("{} ", style.bold("›"));
-        let _ = io::stderr().flush();
-        let mut input = String::new();
-        loop {
-            let mut line = String::new();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) => {
-                    if input.is_empty() {
-                        eprintln!();
-                        return Ok(0);
-                    }
-                    break;
-                }
-                Ok(_) => {}
-                Err(e) => return Err(e.to_string()),
+        let prompt = format!("{} ", style.bold("›"));
+        let input = match reader.read("› ", &prompt).map_err(|e| e.to_string())? {
+            Input::Message(m) => m,
+            Input::End => {
+                eprintln!();
+                return Ok(0);
             }
-            let trimmed = line.trim_end_matches(['\n', '\r']);
-            if let Some(cont) = trimmed.strip_suffix('\\') {
-                input.push_str(cont);
-                input.push('\n');
-                eprint!("{} ", style.dim("…"));
-                let _ = io::stderr().flush();
+            Input::Interrupted if interrupted => return Ok(130),
+            Input::Interrupted => {
+                interrupted = true;
+                eprintln!("{}", style.dim("(Ctrl-C again to quit)"));
                 continue;
             }
-            input.push_str(trimmed);
-            break;
-        }
+        };
+        interrupted = false;
         let input = input.trim();
         if input.is_empty() {
             continue;
         }
-        if let Some(cmd) = input.strip_prefix('/') {
+        // A message may start with a path such as `/usr/lib/x is missing`.
+        let is_path = |c: &&str| c.split_whitespace().next().is_some_and(|w| w.contains('/'));
+        if let Some(cmd) = input.strip_prefix('/').filter(|c| !is_path(c)) {
             let mut parts = cmd.split_whitespace();
             match parts.next().unwrap_or("") {
                 "exit" | "quit" | "q" => return Ok(0),
-                "help" => eprintln!(
-                    "/exit  quit\n/reset  clear the conversation\n/context  show how full the context window is\n/compact [focus]  replace the conversation with a model-written summary\n/tools  list active tools\n/session  show session id\n/sessions  list saved sessions\n/undo [--force]  revert file changes from the last task that changed files\n/checkpoints  list tasks that can be undone\n/exec <ask|allow|deny>  change shell permission\n/allow [prefix]  run commands starting with prefix without asking; alone, list the rules\nEnd a line with \\ to continue it. Ctrl-C interrupts a running turn."
-                ),
+                "help" => eprintln!("{CHAT_HELP}"),
                 "reset" => {
                     agent.reset();
                     eprintln!("conversation cleared");

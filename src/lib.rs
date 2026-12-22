@@ -10,6 +10,7 @@ pub mod context;
 pub mod diff;
 pub mod events;
 pub mod fileio;
+pub mod input;
 pub mod instructions;
 pub mod loop_guard;
 pub mod mcp;

@@ -676,3 +676,102 @@ fn command_rules_let_listed_commands_run_without_a_terminal() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid command rule"));
 }
+
+/// A chat on a real (pseudo) terminal.
+#[cfg(unix)]
+struct Tty {
+    child: std::process::Child,
+    master: std::fs::File,
+    shown: Arc<Mutex<String>>,
+}
+
+#[cfg(unix)]
+impl Tty {
+    fn chat(dir: &std::path::Path, args: &[&str]) -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let (mut m, mut s) = (0, 0);
+        let null = std::ptr::null_mut();
+        // SAFETY: openpty fills in two descriptors that we then own.
+        let (master, slave) = unsafe {
+            assert_eq!(libc::openpty(&mut m, &mut s, null, null as _, null as _), 0);
+            (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s))
+        };
+        let child = Command::new(env!("CARGO_BIN_EXE_whim"))
+            .args(args)
+            .current_dir(dir)
+            .env("WHIM_CONFIG", dir.join("no-such-config.json"))
+            .env("TERM", "xterm")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .spawn()
+            .unwrap();
+        let shown = Arc::new(Mutex::new(String::new()));
+        let (s2, mut reader) = (shown.clone(), master.try_clone().unwrap());
+        thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                s2.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Tty {
+            child,
+            master,
+            shown,
+        }
+    }
+
+    fn wait_for(&self, text: &str) {
+        for _ in 0..400 {
+            if self.shown.lock().unwrap().contains(text) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("no {text:?} in {:?}", self.shown.lock().unwrap());
+    }
+
+    fn send(&mut self, keys: &str) {
+        self.master.write_all(keys.as_bytes()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pasted_lines_are_one_message_and_history_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, seen) = fake_server_capturing(vec![
+        completion(json!({"content": "first answer"})),
+        completion(json!({"content": "second answer"})),
+    ]);
+    let args = ["--no-stream", "--base-url", base.as_str()];
+    let last = |i: usize| {
+        let seen = seen.lock().unwrap();
+        let m = seen[i]["messages"].as_array().unwrap().last().unwrap();
+        m["content"].as_str().unwrap().to_string()
+    };
+
+    let mut t = Tty::chat(dir.path(), &args);
+    t.wait_for("› ");
+    t.send("\x1b[200~error:\n  at line 2 \\\nend\x1b[201~\r");
+    t.wait_for("first answer");
+    assert_eq!(last(0), "error:\n  at line 2 \\\nend");
+    drop(t);
+
+    // Up brings the message back in a later session.
+    let mut t = Tty::chat(dir.path(), &args);
+    t.wait_for("› ");
+    t.send("\x1b[A\r");
+    t.wait_for("second answer");
+    assert_eq!(last(1), last(0));
+}
