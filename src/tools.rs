@@ -1488,7 +1488,7 @@ pub fn default_registry() -> ToolRegistry {
         },
         ToolSpec {
             name: "edit",
-            description: "Replace exact unique text in a file.",
+            description: "Replace exact unique text in a file. To insert, repeat an existing line in old and new.",
             parameters: path_obj(
                 json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}),
                 &["path", "old", "new"],
