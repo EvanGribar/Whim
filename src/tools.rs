@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::context::ObservationStore;
+use crate::context::{ObservationStore, valid_obs_id};
 use crate::fileio::{self, BoundedLines, Encoding, Newline, TextBody};
+use crate::jobs::{JobInfo, JobOutput, JobState, JobStore};
 use crate::permissions::{Capability, PermissionPolicy};
 use crate::process;
 use crate::text;
@@ -138,6 +139,8 @@ pub struct Limits {
     pub max_edit_bytes: u64,
     /// Default number of lines `read` returns.
     pub read_lines: usize,
+    /// Largest page `read` returns; it ends at a line boundary. The agent lowers
+    /// this to fit its context budget.
     pub max_read_output_bytes: usize,
     pub max_line_chars: usize,
     /// Files larger than this are counted but their total line count is not computed.
@@ -172,6 +175,7 @@ pub struct ToolEnv<'a> {
     pub ws: &'a Workspace,
     pub limits: &'a Limits,
     pub obs: &'a ObservationStore,
+    pub jobs: &'a JobStore,
     pub cancel: Option<&'a AtomicBool>,
 }
 
@@ -557,6 +561,25 @@ fn opt_f64(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, ToolOutp
     }
 }
 
+fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<bool, ToolOutput> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::String(s)) if s.is_empty() || s.eq_ignore_ascii_case("false") => Ok(false),
+        Some(_) => Err(ToolOutput::err(
+            ErrorClass::InvalidArgs,
+            format!("error: '{key}' must be true or false"),
+        )),
+    }
+}
+
+/// Whether these `exec` arguments ask for a background command.
+pub fn is_background(args: &Value) -> bool {
+    args.as_object()
+        .is_some_and(|a| opt_bool(a, "background").unwrap_or(false))
+}
+
 macro_rules! tri {
     ($e:expr) => {
         match $e {
@@ -660,6 +683,31 @@ fn read_head(file: &mut fs::File, n: usize) -> std::io::Result<Vec<u8>> {
 
 // ---------- read ----------
 
+/// A page of a stored output, cut at a line boundary like any other file.
+fn read_stored(env: &ToolEnv<'_>, id: &str, start: Option<i64>, end: Option<i64>) -> ToolOutput {
+    let first = start.unwrap_or(1).max(1) as usize;
+    let last = end.map_or(first + env.limits.read_lines - 1, |e| e.max(1) as usize);
+    let mut out = env.obs.read_range(id, first, last);
+    let cap = env.limits.max_read_output_bytes;
+    if !out.ok || out.text.len() <= cap {
+        return out;
+    }
+    let ends: Vec<usize> = out.text.match_indices('\n').map(|(i, _)| i).collect();
+    // ends[0] closes the header, so ends[n] closes the nth line shown.
+    let shown = ends
+        .iter()
+        .filter(|&&i| i <= cap)
+        .count()
+        .saturating_sub(1)
+        .max(1);
+    if let Some(&cut) = ends.get(shown) {
+        out.text.truncate(cut);
+        out.text
+            .push_str(&format!("\n...(more lines; pass start={})", first + shown));
+    }
+    out
+}
+
 fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let raw = tri!(req_str(args, "path"));
     let start = tri!(opt_int(args, "start"));
@@ -669,6 +717,13 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         Err(e) => return path_err(e),
     };
     let rel = env.ws.rel(&real);
+
+    // Stored outputs read like files, so getting one back needs no extra tool.
+    // Adding a tool mid-task would change the start of every later prompt and
+    // cost the server its whole prefix cache.
+    if valid_obs_id(raw) && !real.exists() {
+        return read_stored(env, raw, start, end);
+    }
 
     if real.is_dir() {
         let (names, total) = list_dir_names(&real, 200);
@@ -752,7 +807,8 @@ fn handle_read(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
                 ""
             };
             let entry = format!("{total}: {}{marker}\n", line.text);
-            if out.len() + entry.len() > env.limits.max_read_output_bytes {
+            // Always show at least one line, so "pass start=N" makes progress.
+            if !out.is_empty() && out.len() + entry.len() > env.limits.max_read_output_bytes {
                 capped = true;
             } else {
                 out.push_str(&entry);
@@ -846,6 +902,158 @@ fn edit_preview(rel: &str, line: usize, old: &str, new: &str) -> String {
     out.join("\n")
 }
 
+/// Finds `old` in `body` when every line is indented by the same extra or
+/// missing whitespace, a common slip when a model copies code. Returns the
+/// position and length of the only match, and `new` shifted the same way.
+/// Anything less clear-cut is left to the caller as a miss.
+fn reindented_match(body: &[u8], old: &str, new: &str) -> Option<(usize, usize, String)> {
+    fn indent(l: &str) -> &str {
+        &l[..l.len() - l.trim_start_matches([' ', '\t']).len()]
+    }
+    // Deleting whole lines also takes their last line ending.
+    let delete_lines = new.is_empty() && old.ends_with('\n');
+    let (old, new) = match old.strip_suffix('\n') {
+        Some(o) => (
+            o,
+            if new.is_empty() {
+                ""
+            } else {
+                new.strip_suffix('\n')?
+            },
+        ),
+        None => (old, new),
+    };
+    let old_lines: Vec<&str> = old.lines().collect();
+    let first = old_lines.iter().position(|l| !l.trim().is_empty())?;
+
+    // Byte ranges of the file's lines, without their line endings.
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', body).chain([body.len()]) {
+        let cr = usize::from(end > start && body[end - 1] == b'\r');
+        lines.push((start, end - cr));
+        start = end + 1;
+    }
+
+    let mut found: Option<(usize, usize, String)> = None;
+    for window in lines.windows(old_lines.len()) {
+        let text = |i: usize| std::str::from_utf8(&body[window[i].0..window[i].1]).ok();
+        let Some(anchor) = text(first) else { continue };
+        let (have, want) = (indent(old_lines[first]), indent(anchor));
+        if have == want || anchor.trim_start() != old_lines[first].trim_start() {
+            continue;
+        }
+        // Either the file has `shift` in front of every line of `old`, or the reverse.
+        let (shift, add) = match (want.strip_suffix(have), have.strip_suffix(want)) {
+            (Some(p), _) => (p, true),
+            (_, Some(p)) => (p, false),
+            _ => continue,
+        };
+        let moved = |l: &str| -> Option<String> {
+            if l.trim().is_empty() {
+                Some(l.to_string())
+            } else if add {
+                Some(format!("{shift}{l}"))
+            } else {
+                l.strip_prefix(shift).map(str::to_string)
+            }
+        };
+        let same = old_lines.iter().enumerate().all(|(i, l)| {
+            text(i).is_some_and(|t| {
+                if l.trim().is_empty() {
+                    t.trim().is_empty()
+                } else {
+                    moved(l).as_deref() == Some(t)
+                }
+            })
+        });
+        if !same {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        // `new` may already be indented correctly; then the intent is unclear.
+        let new_first = new.lines().find(|l| !l.trim().is_empty());
+        if new_first.is_some_and(|l| indent(l) == want) {
+            return None;
+        }
+        let shifted: Option<Vec<String>> = new.split('\n').map(moved).collect();
+        let from = window[0].0;
+        let mut to = window[window.len() - 1].1;
+        if delete_lines {
+            to = memchr::memchr(b'\n', &body[to..]).map_or(body.len(), |i| to + i + 1);
+        }
+        found = Some((from, to - from, shifted?.join("\n")));
+    }
+    found
+}
+
+/// Where an edit applies, and the text that goes there.
+struct Located {
+    /// Start of every match; an edit is applied only when there is exactly one.
+    hits: Vec<usize>,
+    old_len: usize,
+    new: String,
+    /// The indentation of `old` and `new` was shifted to match the file.
+    adjusted: bool,
+}
+
+fn locate_edit(body: &[u8], old: &str, new: &str) -> Located {
+    let nl = fileio::detect_newline(body);
+    // Match exactly first; for CRLF files also try the model's LF text as CRLF.
+    let mut old_b = old.as_bytes().to_vec();
+    let mut new_s = new.to_string();
+    let mut hits = find_all(body, &old_b);
+    let mut converted = false;
+    if hits.is_empty() && nl == Newline::CrLf && old.contains('\n') && !old.contains("\r\n") {
+        let conv = fileio::to_newline(old, Newline::CrLf).into_bytes();
+        let conv_hits = find_all(body, &conv);
+        if !conv_hits.is_empty() {
+            old_b = conv;
+            hits = conv_hits;
+            converted = true;
+        }
+    }
+    if nl == Newline::CrLf && (converted || !old.contains('\n')) && !new.contains("\r\n") {
+        new_s = fileio::to_newline(new, Newline::CrLf);
+    }
+
+    let mut adjusted = false;
+    if hits.is_empty()
+        && let Some((pos, len, shifted)) = reindented_match(body, old, new)
+    {
+        old_b = body[pos..pos + len].to_vec();
+        hits = vec![pos];
+        new_s = if nl == Newline::CrLf {
+            fileio::to_newline(&shifted, Newline::CrLf)
+        } else {
+            shifted
+        };
+        adjusted = true;
+    }
+    Located {
+        hits,
+        old_len: old_b.len(),
+        new: new_s,
+        adjusted,
+    }
+}
+
+/// `current` after an edit, exactly as `edit` would write it, or `None` when
+/// `edit` would refuse.
+pub(crate) fn preview_edit(current: &str, old: &str, new: &str) -> Option<String> {
+    if old.is_empty() {
+        return None;
+    }
+    let l = locate_edit(current.as_bytes(), old, new);
+    let [pos] = l.hits[..] else { return None };
+    let mut out = current.as_bytes()[..pos].to_vec();
+    out.extend_from_slice(l.new.as_bytes());
+    out.extend_from_slice(&current.as_bytes()[pos + l.old_len..]);
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let raw = tri!(req_str(args, "path"));
     let old = tri!(req_str(args, "old"));
@@ -853,7 +1061,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     if old.is_empty() {
         return ToolOutput::err(
             ErrorClass::InvalidArgs,
-            "error: non-empty 'old' string is required",
+            "error: 'old' must not be empty. To insert text, set 'old' to an existing line next to the spot and repeat that line in 'new'.",
         );
     }
     let real = match env.ws.resolve(raw) {
@@ -885,25 +1093,17 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         Ok(tb) => tb,
         Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: cannot edit {rel}: {e}")),
     };
-    let nl = fileio::detect_newline(&tb.body);
-
-    // Match exactly first; for CRLF files also try the model's LF text as CRLF.
-    let mut old_b = old.as_bytes().to_vec();
-    let mut new_s = new.to_string();
-    let mut hits = find_all(&tb.body, &old_b);
-    let mut converted = false;
-    if hits.is_empty() && nl == Newline::CrLf && old.contains('\n') && !old.contains("\r\n") {
-        let conv = fileio::to_newline(old, Newline::CrLf).into_bytes();
-        let conv_hits = find_all(&tb.body, &conv);
-        if !conv_hits.is_empty() {
-            old_b = conv;
-            hits = conv_hits;
-            converted = true;
-        }
-    }
-    if nl == Newline::CrLf && (converted || !old.contains('\n')) && !new.contains("\r\n") {
-        new_s = fileio::to_newline(new, Newline::CrLf);
-    }
+    let Located {
+        hits,
+        old_len,
+        new: new_s,
+        adjusted,
+    } = locate_edit(&tb.body, old, new);
+    let note = if adjusted {
+        " (indentation adjusted to match the file)"
+    } else {
+        ""
+    };
 
     if hits.is_empty() {
         let lossy = String::from_utf8_lossy(&tb.body);
@@ -926,7 +1126,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         return ToolOutput::err(
             ErrorClass::EditAmbiguous,
             format!(
-                "error: 'old' matched {} locations in {rel} ({}). Add surrounding context so it matches once.",
+                "error: 'old' matched {} locations in {rel} ({}). Add the line before or after it to both 'old' and 'new' so it matches once.",
                 hits.len(),
                 lines.join(", ")
             ),
@@ -945,12 +1145,12 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
             .map_or(buf.len(), |i| from + i)
     };
     let old_lines =
-        String::from_utf8_lossy(&tb.body[line_start..line_end(&tb.body, pos + old_b.len())])
+        String::from_utf8_lossy(&tb.body[line_start..line_end(&tb.body, pos + old_len)])
             .replace('\r', "");
     let mut updated = Vec::with_capacity(tb.body.len() + new_s.len());
     updated.extend_from_slice(&tb.body[..pos]);
     updated.extend_from_slice(new_s.as_bytes());
-    updated.extend_from_slice(&tb.body[pos + old_b.len()..]);
+    updated.extend_from_slice(&tb.body[pos + old_len..]);
     if updated.len() as u64 > env.limits.max_edit_bytes {
         return ToolOutput::err(
             ErrorClass::TooLarge,
@@ -970,7 +1170,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     }
     let line = line_of(&tb.body, pos);
     ToolOutput::ok(format!(
-        "edited {rel}\n{}",
+        "edited {rel}{note}\n{}",
         edit_preview(&rel, line, &old_lines, &new_lines)
     ))
     .mutated()
@@ -1044,7 +1244,9 @@ fn handle_write(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
 fn handle_find(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let pattern = tri!(opt_str(args, "pattern")).filter(|p| !p.is_empty());
     let glob_pat = tri!(opt_str(args, "glob")).filter(|g| !g.is_empty());
-    let raw_dir = tri!(opt_str(args, "path")).unwrap_or(".");
+    let raw_dir = tri!(opt_str(args, "path"))
+        .filter(|p| !p.is_empty())
+        .unwrap_or(".");
     let base = match env.ws.resolve(raw_dir) {
         Ok(p) => p,
         Err(e) => return path_err(e),
@@ -1248,6 +1450,9 @@ fn handle_exec(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     if cmd.trim().is_empty() {
         return ToolOutput::err(ErrorClass::InvalidArgs, "error: 'cmd' is required");
     }
+    if tri!(opt_bool(args, "background")) {
+        return start_background(env, cmd);
+    }
     let timeout = match tri!(opt_f64(args, "timeout")) {
         Some(t) if t.is_finite() && t > 0.0 => {
             Duration::from_secs_f64(t).min(env.limits.max_exec_timeout)
@@ -1300,7 +1505,7 @@ fn handle_exec(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         ToolOutput::err(
             ErrorClass::ExecTimeout,
             format!(
-                "error: command timed out after {}ms\n{body}",
+                "error: command timed out after {}ms and was stopped (use background: true for servers and watchers)\n{body}",
                 res.duration_ms
             ),
         )
@@ -1315,6 +1520,95 @@ fn handle_exec(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     out.exit_code = Some(res.exit_code);
     out.mutated = true;
     out
+}
+
+/// How long a new background command is watched, so that one that fails at once
+/// (port in use, typo) is reported in the same step.
+const START_WATCH: Duration = Duration::from_millis(1000);
+const DEFAULT_UNTIL_WAIT: f64 = 30.0;
+const MAX_JOB_WAIT: f64 = 120.0;
+
+fn job_line(j: &JobInfo) -> String {
+    let secs = j.ran_for.as_secs();
+    match j.state {
+        JobState::Running => format!("{} is running ({secs}s)", j.id),
+        JobState::Stopped => format!("{} was stopped after {secs}s", j.id),
+        JobState::Exited(Some(c)) => format!("{} ended with exit {c} after {secs}s", j.id),
+        JobState::Exited(None) => format!("{} was ended by a signal after {secs}s", j.id),
+    }
+}
+
+fn job_text(first: String, out: &JobOutput) -> String {
+    let mut s = first;
+    if out.omitted > 0 {
+        s.push_str(&format!("\n[{} earlier bytes not kept]", out.omitted));
+    }
+    s.push('\n');
+    s.push_str(match out.text.trim() {
+        "" => "(no new output)",
+        _ => out.text.trim_end(),
+    });
+    s
+}
+
+fn start_background(env: &ToolEnv<'_>, cmd: &str) -> ToolOutput {
+    let started = env
+        .jobs
+        .start(cmd, env.ws.root())
+        .and_then(|id| env.jobs.read(&id, START_WATCH, None, env.cancel));
+    let out = match started {
+        Ok(o) => o,
+        Err(e) => return ToolOutput::err(ErrorClass::ExecFail, format!("error: {e}")),
+    };
+    let text = job_text(job_line(&out.info), &out);
+    match out.info.state {
+        JobState::Running | JobState::Exited(Some(0)) => ToolOutput::ok(text),
+        _ => ToolOutput::err(ErrorClass::ExecFail, text),
+    }
+    .mutated()
+}
+
+fn handle_job(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
+    let id = tri!(opt_str(args, "id")).map_or("", str::trim);
+    let stop = tri!(opt_bool(args, "stop"));
+    let until = tri!(opt_str(args, "until")).filter(|u| !u.is_empty());
+    let wait = tri!(opt_f64(args, "wait"))
+        .filter(|w| w.is_finite())
+        .unwrap_or(if until.is_some() {
+            DEFAULT_UNTIL_WAIT
+        } else {
+            0.0
+        });
+    if id.is_empty() {
+        if stop {
+            return ToolOutput::err(ErrorClass::InvalidArgs, "error: 'id' is required to stop");
+        }
+        let jobs = env.jobs.list();
+        let lines: Vec<String> = jobs
+            .iter()
+            .map(|j| format!("{}: {}", job_line(j), text::clip(&j.cmd, 200)))
+            .collect();
+        return ToolOutput::ok(if lines.is_empty() {
+            "no background commands".to_string()
+        } else {
+            lines.join("\n")
+        });
+    }
+    let res = if stop {
+        env.jobs.stop(id)
+    } else {
+        let wait = Duration::from_secs_f64(wait.clamp(0.0, MAX_JOB_WAIT));
+        env.jobs.read(id, wait, until, env.cancel)
+    };
+    let out = match res {
+        Ok(o) => o,
+        Err(e) => return ToolOutput::err(ErrorClass::NotFound, format!("error: {e}")),
+    };
+    let mut first = job_line(&out.info);
+    if let Some(u) = until.filter(|_| !stop && !out.matched) {
+        first.push_str(&format!("; {u:?} has not appeared in its output"));
+    }
+    ToolOutput::ok(job_text(first, &out))
 }
 
 // ---------- read_obs ----------
@@ -1356,7 +1650,7 @@ pub fn default_registry() -> ToolRegistry {
         },
         ToolSpec {
             name: "edit",
-            description: "Replace exact unique text in a file.",
+            description: "Replace exact unique text in a file. To insert, repeat an existing line in old and new.",
             parameters: path_obj(
                 json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}),
                 &["path", "old", "new"],
@@ -1387,10 +1681,20 @@ pub fn default_registry() -> ToolRegistry {
         ToolSpec {
             name: "exec",
             description: "Run a shell command in the workspace.",
-            parameters: json!({"type": "object", "properties": {"cmd": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["cmd"]}),
+            parameters: json!({"type": "object", "properties": {"cmd": {"type": "string"}, "timeout": {"type": "number"}, "background": {"type": "boolean"}}, "required": ["cmd"]}),
             capability: Some(Capability::Exec),
             core: true,
             handler: handle_exec,
+        },
+        // Declared from the start: adding a tool in the middle of a task would
+        // change the prompt prefix and throw away the server's cache of it.
+        ToolSpec {
+            name: "job",
+            description: "New output of a background command. Can wait seconds or until text appears, or stop it.",
+            parameters: json!({"type": "object", "properties": {"id": {"type": "string"}, "wait": {"type": "number"}, "until": {"type": "string"}, "stop": {"type": "boolean"}}}),
+            capability: None,
+            core: true,
+            handler: handle_job,
         },
         ToolSpec {
             name: LOAD_TOOLS,

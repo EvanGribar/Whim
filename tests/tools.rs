@@ -4,6 +4,7 @@ use std::fs;
 
 use serde_json::{Value, json};
 use whim::context::ObservationStore;
+use whim::jobs::JobStore;
 use whim::permissions::{Mode, PermissionPolicy};
 use whim::tools::{ErrorClass, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry};
 use whim::workspace::Workspace;
@@ -13,6 +14,7 @@ struct Fx {
     ws: Workspace,
     limits: Limits,
     obs: ObservationStore,
+    jobs: JobStore,
     reg: ToolRegistry,
     perms: PermissionPolicy,
 }
@@ -26,6 +28,7 @@ impl Fx {
             ws,
             limits: Limits::default(),
             obs: ObservationStore::new(None, 4000),
+            jobs: JobStore::default(),
             reg: default_registry(),
             perms: PermissionPolicy::allow_all(),
         }
@@ -35,6 +38,7 @@ impl Fx {
             ws: &self.ws,
             limits: &self.limits,
             obs: &self.obs,
+            jobs: &self.jobs,
             cancel: None,
         };
         self.reg.execute(&env, &mut self.perms, tool, &args)
@@ -54,15 +58,15 @@ fn core_schema_is_compact_and_exposes_load_tools() {
         .collect();
     assert_eq!(
         names,
-        ["read", "edit", "write", "find", "exec", "load_tools"]
+        ["read", "edit", "write", "find", "exec", "job", "load_tools"]
     );
-    let load = &schemas[5]["function"]["description"];
+    let load = &schemas[6]["function"]["description"];
     assert!(
         load.as_str().unwrap().contains("read_obs"),
         "optional tools must be discoverable: {load}"
     );
     let size = serde_json::to_string(&schemas).unwrap().len();
-    assert!(size < 1700, "core schema grew to {size} bytes");
+    assert!(size < 2000, "core schema grew to {size} bytes");
 }
 
 #[test]
@@ -153,6 +157,74 @@ fn edit_miss_and_ambiguous_are_actionable() {
     );
     assert_eq!(a.error_class, ErrorClass::EditAmbiguous);
     assert!(a.text.contains("L1") && a.text.contains("L3"));
+}
+
+#[test]
+fn edit_repairs_a_uniform_indentation_slip() {
+    let mut fx = Fx::new();
+    let src =
+        "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n        return 2\n";
+    let mut edit = |body: &str, old: &str, new: &str| {
+        fs::write(fx.path("a.py"), body).unwrap();
+        let r = fx.run("edit", json!({"path": "a.py", "old": old, "new": new}));
+        (r, fs::read_to_string(fx.path("a.py")).unwrap())
+    };
+
+    // Indentation missing from every line.
+    let (r, after) = edit(
+        src,
+        "def f(self):\n    return 1\n",
+        "def f(self):\n\n    return 10\n",
+    );
+    assert!(r.text.contains("indentation adjusted"), "{}", r.text);
+    assert_eq!(
+        after,
+        src.replace("        return 1\n", "\n        return 10\n")
+    );
+
+    // Extra indentation on every line, in a CRLF file.
+    let crlf = src.replace('\n', "\r\n");
+    let (r, after) = edit(
+        &crlf,
+        "        def g(self):\n            return 2",
+        "        def g(self):\n            return 20",
+    );
+    assert!(r.ok, "{}", r.text);
+    assert_eq!(after, crlf.replace("return 2\r", "return 20\r"));
+
+    // Deleting whole lines leaves no empty line behind.
+    let (r, after) = edit(&crlf, "def f(self):\n    return 1\n", "");
+    assert!(r.ok, "{}", r.text);
+    assert_eq!(
+        after,
+        crlf.replace("    def f(self):\r\n        return 1\r\n", "")
+    );
+
+    // Not a uniform shift, or `new` is already right: still a miss, file untouched.
+    for (old, new) in [
+        (
+            "def f(self):\n      return 1",
+            "def f(self):\n      return 3",
+        ),
+        (
+            "def f(self):\n    return 1",
+            "    def f(self):\n        return 3",
+        ),
+        (
+            "        def g(self):\n            return 2",
+            "  def g(self):\n    return 3",
+        ),
+    ] {
+        let (r, after) = edit(src, old, new);
+        assert_eq!(r.error_class, ErrorClass::EditMiss, "{}", r.text);
+        assert_eq!(after, src);
+    }
+
+    // Two places would match once shifted.
+    let twice = "if a:\n    x()\n    y()\nif b:\n    x()\n    y()\n";
+    let (r, after) = edit(twice, "  x()\n  y()", "  z()");
+    assert_eq!(r.error_class, ErrorClass::EditMiss, "{}", r.text);
+    assert_eq!(after, twice);
 }
 
 #[test]
@@ -471,6 +543,50 @@ fn parity_read_pages_in_200_line_windows() {
 }
 
 #[test]
+fn read_always_advances_even_when_one_line_exceeds_the_page() {
+    let mut fx = Fx::new();
+    fx.limits.max_read_output_bytes = 100;
+    fs::write(
+        fx.path("wide.txt"),
+        format!("{}\nsecond\n", "w".repeat(500)),
+    )
+    .unwrap();
+    let r = fx.run("read", json!({"path": "wide.txt"}));
+    assert!(r.text.starts_with("[wide.txt L1-1/2]"), "{}", r.text);
+    assert!(r.text.ends_with("pass start=2)"), "{}", r.text);
+    let r = fx.run("read", json!({"path": "wide.txt", "start": 2}));
+    assert!(r.text.contains("2: second"), "{}", r.text);
+}
+
+#[test]
+fn find_treats_empty_optional_arguments_as_unset() {
+    let mut fx = Fx::new();
+    fs::write(fx.path("a.txt"), "needle\n").unwrap();
+    let r = fx.run("find", json!({"pattern": "needle", "glob": "", "path": ""}));
+    assert!(r.ok && r.text.contains("a.txt:1"), "{}", r.text);
+}
+
+#[test]
+fn stored_output_pages_like_a_file_and_never_hides_one() {
+    let mut fx = Fx::new();
+    let big: String = (1..=300).map(|i| format!("row {i}\n")).collect();
+    let id = fx.obs.store(&big).unwrap();
+    fx.limits.max_read_output_bytes = 500;
+    let r = fx.run("read", json!({"path": id, "start": 100}));
+    assert!(r.ok && r.text.len() < 600, "{}", r.text);
+    let last = r.text.lines().rev().nth(1).unwrap();
+    let n: usize = last.split(':').next().unwrap().parse().unwrap();
+    assert_eq!(last, format!("{n}: row {n}"));
+    assert!(r.text.ends_with(&format!("pass start={})", n + 1)));
+
+    let r = fx.run("read", json!({"path": "obs_9999"}));
+    assert_eq!(r.error_class, ErrorClass::NotFound);
+    fs::write(fx.path(&id), "a real file\n").unwrap();
+    let r = fx.run("read", json!({"path": id}));
+    assert!(r.text.contains("a real file"), "{}", r.text);
+}
+
+#[test]
 fn only_read_only_tools_can_run_concurrently() {
     let fx = Fx::new();
     fs::write(fx.ws.root().join("f.txt"), "keep\n").unwrap();
@@ -484,6 +600,7 @@ fn only_read_only_tools_can_run_concurrently() {
         ws: &fx.ws,
         limits: &fx.limits,
         obs: &fx.obs,
+        jobs: &fx.jobs,
         cancel: None,
     };
     // The shared-reference path refuses side-effecting tools, so it can never
@@ -507,4 +624,46 @@ fn only_read_only_tools_can_run_concurrently() {
         .reg
         .execute_read_only(&env, "read", &json!({"path": "f.txt"}));
     assert!(out.ok && out.text.contains("keep"), "{}", out.text);
+}
+
+#[test]
+fn background_commands_can_be_watched_and_fail_early() {
+    let mut fx = Fx::new();
+    let r = fx.run(
+        "exec",
+        json!({"cmd": "echo boom&& exit 4", "background": true}),
+    );
+    assert!(
+        !r.ok && r.text.contains("exit 4") && r.text.contains("boom"),
+        "{}",
+        r.text
+    );
+
+    let long = if cfg!(windows) {
+        "echo ready&& ping -n 30 127.0.0.1 >nul"
+    } else {
+        "echo ready; sleep 30"
+    };
+    let r = fx.run("exec", json!({"cmd": long, "background": "true"}));
+    assert!(r.ok && r.text.starts_with("job2 is running"), "{}", r.text);
+    let r = fx.run("job", json!({"id": "job2", "until": "ready"}));
+    assert!(r.ok && !r.text.contains("not appeared"), "{}", r.text);
+    let r = fx.run("job", json!({"id": "job2", "until": "never", "wait": 0.1}));
+    assert!(r.text.contains("\"never\" has not appeared"), "{}", r.text);
+    let r = fx.run("job", json!({}));
+    assert!(r.text.contains("job1 ended") && r.text.contains("job2 is running"));
+    let r = fx.run("job", json!({"id": "job2", "stop": true}));
+    assert!(r.ok && !r.text.contains("is running"), "{}", r.text);
+    assert_eq!(fx.jobs.running(), 0);
+    let r = fx.run("job", json!({"id": "job7"}));
+    assert_eq!(r.error_class, ErrorClass::NotFound);
+}
+
+#[test]
+fn background_commands_need_the_same_permission() {
+    let mut fx = Fx::new();
+    fx.perms = PermissionPolicy::new(Mode::Deny, Mode::Allow);
+    let r = fx.run("exec", json!({"cmd": "echo x", "background": true}));
+    assert_eq!(r.error_class, ErrorClass::PermissionDenied);
+    assert!(fx.jobs.list().is_empty());
 }

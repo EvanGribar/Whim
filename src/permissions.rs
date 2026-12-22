@@ -8,15 +8,19 @@
 //!   can be set per server. Remembered approvals are per tool.
 //!
 //! Modes: `allow` runs without asking, `ask` calls the interactive approver,
-//! `deny` refuses. `ask` without an approver behaves like `deny`. The default
+//! `deny` refuses. For `exec`, prefix rules ([`CommandRules`]) let chosen
+//! commands skip the question, or refuse them in every mode. `ask` without an approver behaves like `deny`. The default
 //! policy allows workspace writes and denies shell execution, because nothing
 //! in Whim isolates a shell command from the rest of the machine.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
+
+use crate::command_rules::CommandRules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
@@ -66,13 +70,18 @@ impl fmt::Display for Mode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approval {
     Deny,
+    /// Refuse, and tell the model why or what to do instead.
+    DenyWith(String),
     Once,
     /// Allow identical requests for the rest of the session
     /// (same exact command for exec; all writes for write).
     Always,
+    /// Allow this request and, from now on, commands covered by these prefix
+    /// rules (exec only).
+    AlwaysRules(Vec<Vec<String>>),
 }
 
 pub type Approver = Box<dyn FnMut(Capability, &str, &Value) -> Approval + Send>;
@@ -85,6 +94,8 @@ pub struct PermissionPolicy {
     /// Per-server MCP modes, keyed by configured server name.
     pub mcp_servers: HashMap<String, Mode>,
     pub approver: Option<Approver>,
+    /// Shared with the approver, so it can offer rules that aren't set yet.
+    rules: Arc<Mutex<CommandRules>>,
     remembered: HashSet<(Capability, String)>,
 }
 
@@ -113,6 +124,7 @@ impl PermissionPolicy {
             mcp: Mode::Ask,
             mcp_servers: HashMap::new(),
             approver: None,
+            rules: Arc::default(),
             remembered: HashSet::new(),
         }
     }
@@ -127,6 +139,19 @@ impl PermissionPolicy {
     pub fn with_approver(mut self, approver: Approver) -> Self {
         self.approver = Some(approver);
         self
+    }
+
+    pub fn with_rules(self, rules: CommandRules) -> Self {
+        *self.rules() = rules;
+        self
+    }
+
+    pub fn rules(&self) -> MutexGuard<'_, CommandRules> {
+        self.rules.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn shared_rules(&self) -> Arc<Mutex<CommandRules>> {
+        self.rules.clone()
     }
 
     fn mode(&self, cap: Capability, tool: &str) -> Mode {
@@ -155,22 +180,48 @@ impl PermissionPolicy {
 
     /// Ok(()) when allowed, Err(reason) otherwise.
     pub fn check(&mut self, cap: Capability, tool: &str, args: &Value) -> Result<(), String> {
+        let cmd = (cap == Capability::Exec)
+            .then(|| args.get("cmd").and_then(Value::as_str))
+            .flatten();
+        if let Some(rule) = cmd.and_then(|c| self.rules().denied(c)) {
+            return Err(format!("commands matching `{rule}` are denied by policy"));
+        }
         match self.mode(cap, tool) {
             Mode::Allow => Ok(()),
             Mode::Deny => Err(format!("{cap} is disabled by policy ({cap}=deny)")),
             Mode::Ask => {
                 let key = Self::key(cap, tool, args);
-                if self.remembered.contains(&key) {
+                if self.remembered.contains(&key) || cmd.is_some_and(|c| self.rules().allowed(c)) {
                     return Ok(());
                 }
+                let allowed = match cap {
+                    Capability::Exec => self.rules().allow_rules(),
+                    _ => Vec::new(),
+                };
                 let Some(approver) = self.approver.as_mut() else {
-                    return Err(format!(
-                        "{cap} requires approval and no interactive approver is available"
-                    ));
+                    let mut why =
+                        format!("{cap} requires approval and no interactive approver is available");
+                    if !allowed.is_empty() {
+                        why.push_str(&format!(
+                            ". Only plain commands starting with these may run: {}",
+                            allowed.join(", ")
+                        ));
+                    }
+                    return Err(why);
                 };
                 match approver(cap, tool, args) {
                     Approval::Deny => Err(format!("{cap} request declined by the user")),
+                    Approval::DenyWith(why) => Err(format!(
+                        "{cap} request declined by the user, who said: {why}"
+                    )),
                     Approval::Once => Ok(()),
+                    Approval::AlwaysRules(new) => {
+                        if cap == Capability::Exec {
+                            let mut rules = self.rules();
+                            new.into_iter().for_each(|r| rules.add_allow(r));
+                        }
+                        Ok(())
+                    }
                     Approval::Always => {
                         self.remembered.insert(key);
                         Ok(())
@@ -245,6 +296,61 @@ mod tests {
             2,
             "a different command must be asked again"
         );
+    }
+
+    #[test]
+    fn rules_skip_the_question_and_deny_wins_in_every_mode() {
+        let cmd = |c: &str| json!({"cmd": c});
+        let rules = CommandRules::new(&["cargo", "git status"], &["cargo publish"]).unwrap();
+        let mut p = PermissionPolicy::new(Mode::Ask, Mode::Allow).with_rules(rules.clone());
+        let mut check = |c: &str| p.check(Capability::Exec, "exec", &cmd(c));
+        assert!(check("cargo test").is_ok());
+        assert!(
+            check("cargo publish")
+                .unwrap_err()
+                .contains("denied by policy")
+        );
+        let e = check("ls").unwrap_err();
+        assert!(
+            e.contains("git status"),
+            "the model learns what may run: {e}"
+        );
+
+        let mut p = PermissionPolicy::new(Mode::Allow, Mode::Allow).with_rules(rules.clone());
+        assert!(p.check(Capability::Exec, "exec", &cmd("ls")).is_ok());
+        assert!(
+            p.check(Capability::Exec, "exec", &cmd("cargo publish"))
+                .is_err()
+        );
+
+        // exec=deny is not loosened by allow rules.
+        let mut p = PermissionPolicy::new(Mode::Deny, Mode::Allow).with_rules(rules);
+        assert!(
+            p.check(Capability::Exec, "exec", &cmd("cargo test"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn approving_a_prefix_covers_later_commands_only_with_that_prefix() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a2 = asked.clone();
+        let mut p = PermissionPolicy::new(Mode::Ask, Mode::Allow);
+        let rules = p.shared_rules();
+        p = p.with_approver(Box::new(move |_, _, args| {
+            let c = args["cmd"].as_str().unwrap();
+            a2.lock().unwrap().push(c.to_string());
+            match rules.lock().unwrap().suggestions(c) {
+                Some(r) => Approval::AlwaysRules(r),
+                None => Approval::DenyWith("use the Makefile".into()),
+            }
+        }));
+        let mut check = |c: &str| p.check(Capability::Exec, "exec", &json!({"cmd": c}));
+        assert!(check("cargo test --lib").is_ok());
+        assert!(check("cargo test --doc 2>&1 | tail -5").is_ok());
+        let e = check("cargo test; rm -rf x").unwrap_err();
+        assert!(e.contains("use the Makefile"), "{e}");
+        assert_eq!(asked.lock().unwrap().len(), 2);
     }
 
     #[test]
