@@ -43,6 +43,19 @@ pub fn walk_files(
     stats: &mut WalkStats,
     mut visit: impl FnMut(FoundFile) -> bool,
 ) {
+    walk_entries(ws, base, max_files, deadline, stats, |file, _| visit(file));
+}
+
+/// Also expose the directory entry for consumers that need its metadata.
+/// For a symlink the entry describes the link, while `real` is its target.
+pub(crate) fn walk_entries(
+    ws: &Workspace,
+    base: &std::path::Path,
+    max_files: usize,
+    deadline: Option<Instant>,
+    stats: &mut WalkStats,
+    mut visit: impl FnMut(FoundFile, &ignore::DirEntry) -> bool,
+) {
     let walker = WalkBuilder::new(base)
         .hidden(false)
         .git_ignore(true)
@@ -87,7 +100,7 @@ pub fn walk_files(
         }
         let rel = ws.rel(path);
         stats.files += 1;
-        if !visit(FoundFile { real, rel }) {
+        if !visit(FoundFile { real, rel }, &entry) {
             return;
         }
         if stats.files >= max_files {

@@ -39,6 +39,13 @@ Once a provider is set (on the command line or in the config file below), the re
 whim                                  # interactive session in the current directory
 whim run "fix the failing test in src/parser.rs"   # one task, then exit
 whim run --json "..."                 # machine-readable result
+whim plan "where should retries go?"  # one read-only task
+whim map retry                       # local source outline, no model
+whim tests src/provider.rs           # suggest related tests
+whim run --map --skill review "review retries"  # add only requested context
+whim fork                            # copy the latest conversation
+whim profile                         # inspect repeated reads and tool costs
+whim delegate retry "draft the fix"  # separate agent and Git worktree
 whim sessions                         # list saved sessions, most recent last
 whim continue                         # pick up the most recent session (or: whim continue "next task")
 whim resume <session-id>              # continue a specific one (no id: the most recent)
@@ -52,6 +59,8 @@ whim config                           # effective settings
 In the interactive session, assistant text streams as it is generated and each tool call is shown on one line. The first Ctrl-C interrupts the running turn (killing any running command); a second Ctrl-C exits. `/help` lists the slash commands.
 
 On a terminal the prompt is a line editor. Up and Down recall earlier messages (kept per workspace in `.whim/history`, with known secret values removed), Ctrl-R searches them, and Tab completes `/commands` and `@paths`. Text pasted over several lines stays one message; Alt-Enter or a trailing `\` starts a new line. Every file change is shown as a diff, and with `--write ask` the diff comes before the question.
+
+See [On-demand workflows](docs/WORKFLOWS.md) for language server navigation, model routing, user skills, selective undo, worktrees and the costs of each option. Normal tasks have no mandatory planning step.
 
 ## Configuration
 
@@ -116,7 +125,7 @@ Whim connects to MCP servers over stdio or Streamable HTTP (protocol 2026-07-28 
 }
 ```
 
-Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `load_tools` unless the server is marked `"eager": true`, and need approval by default (`mcp` permission: `ask`, settable per server or with `--mcp`). `whim mcp` starts the configured servers and lists their tools. Details, security notes and what is not supported yet: [docs/MCP.md](docs/MCP.md).
+Their tools appear as `mcp__<server>__<tool>` and need approval by default (`mcp` permission `ask`, settable per server or with `--mcp`). Whim normally connects at session start and loads schemas through `load_tools`. Set `"eager": true` for schemas in the first request. For occasional use, set `"defer": true` with a `tools` allowlist to [start a server on demand](docs/MCP.md#start-a-server-on-demand). Run `whim mcp` to connect to all configured servers and list their tools.
 
 ## What is implemented
 
@@ -226,7 +235,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
 - After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
 - Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
-- No plugins or subagents yet. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation); see [docs/MCP.md](docs/MCP.md).
+- Delegation is explicit and runs one task at a time. A worktree shares Git metadata and offers no OS sandbox. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation). See [docs/MCP.md](docs/MCP.md).
 - Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands or MCP tools.
 
 ## Measurements so far

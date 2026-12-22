@@ -126,7 +126,9 @@ fn provider_failure_exits_nonzero_with_message() {
     let dir = tempfile::tempdir().unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", l.local_addr().unwrap());
-    drop(l);
+    // Close the connection without replying. Releasing the port before
+    // spawning Whim lets a concurrent test bind it and answer this request.
+    thread::spawn(move || drop(l.accept()));
     let out = whim(
         dir.path(),
         &["run", "--base-url", &base, "--no-persist", "hello"],
@@ -369,6 +371,253 @@ fn whim_with_config(
         cmd.env(k, v);
     }
     cmd.output().unwrap()
+}
+
+#[test]
+fn plan_restricts_even_guessed_tools_and_loads_only_requested_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let skill = tmp.path().join("skills/review");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "Check API compatibility").unwrap();
+    std::fs::write(root.join("app.py"), "def api(): pass").unwrap();
+    let (base, seen) = fake_server_capturing(vec![
+        completion(json!({"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"write","arguments":r#"{"path":"oops","content":"x"}"#}},
+            {"id":"b","type":"function","function":{"name":"exec","arguments":r#"{"cmd":"echo x > oops"}"#}}
+        ]})),
+        completion(json!({"content":"Plan ready"})),
+    ]);
+    let out = whim_with_config(
+        &root,
+        &tmp.path().join("config.json"),
+        &[("WHIM_FAST_MODEL", "small")],
+        &[
+            "plan",
+            "--skill",
+            "review",
+            "--map",
+            "--route",
+            "auto",
+            "--exec",
+            "allow",
+            "--write",
+            "allow",
+            "--base-url",
+            &base,
+            "--no-stream",
+            "--no-persist",
+            "--json",
+            "Explain api",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!root.join("oops").exists() && !root.join(".whim").exists());
+    let reqs = seen.lock().unwrap();
+    let request = &reqs[0];
+    assert_eq!(request["model"], "small");
+    let message = request["messages"][1]["content"].as_str().unwrap();
+    assert!(message.contains("Check API compatibility") && message.contains("api@1"));
+    assert_eq!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["read", "find", "load_tools"]
+    );
+    assert_eq!(
+        reqs[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("read-only plan mode")))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn fork_keeps_history_and_observations_but_does_not_own_parent_edits() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let base = fake_server(vec![completion(json!({"content":"first answer"}))]);
+    let run = whim(
+        root,
+        &["run", "--base-url", &base, "--no-stream", "--json", "first"],
+    );
+    let r: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let id = r["session_id"].as_str().unwrap();
+    let sessions = root.join(".whim/sessions");
+    let parent = sessions.join(id);
+    std::fs::create_dir_all(parent.join("obs")).unwrap();
+    std::fs::write(parent.join("obs/obs_0001.txt"), "evidence").unwrap();
+    let fork = whim(root, &["fork", id, "--json"]);
+    assert!(
+        fork.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fork.stderr)
+    );
+    let info: Value = serde_json::from_slice(&fork.stdout).unwrap();
+    let child = info["session_id"].as_str().unwrap();
+    assert_ne!(child, id);
+    assert_eq!(
+        std::fs::read_to_string(sessions.join(child).join("obs/obs_0001.txt")).unwrap(),
+        "evidence"
+    );
+    assert!(!sessions.join(child).join("checkpoints").exists());
+    let (base, seen) = fake_server_capturing(vec![completion(json!({"content":"second answer"}))]);
+    assert!(
+        whim(
+            root,
+            &["resume", child, "--base-url", &base, "--no-stream", "next"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        seen.lock().unwrap()[0]["messages"]
+            .to_string()
+            .contains("first answer")
+    );
+    assert!(
+        !std::fs::read_to_string(parent.join("transcript.json"))
+            .unwrap()
+            .contains("second answer")
+    );
+    assert!(whim(root, &["profile", child]).status.success());
+}
+
+#[test]
+fn delegated_edits_stay_in_the_new_worktree() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--no-gpg-sign",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let (base, seen) = fake_server_capturing(vec![
+        completion(json!({"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"write","arguments":r#"{"path":"inside","content":"x"}"#}},
+            {"id":"b","type":"function","function":{"name":"exec","arguments":r#"{"cmd":"echo x > nope"}"#}}
+        ]})),
+        completion(json!({"content":"done"})),
+    ]);
+    let out = whim(
+        &repo,
+        &[
+            "delegate",
+            "trial",
+            "--base-url",
+            &base,
+            "--exec",
+            "allow",
+            "--no-stream",
+            "--json",
+            "make file",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let child = d.path().join("repo-whim-trial");
+    assert!(!repo.join("inside").exists() && child.join("inside").exists());
+    assert!(!child.join("nope").exists());
+    assert!(
+        seen.lock().unwrap()[1]["messages"]
+            .to_string()
+            .contains("permission denied")
+    );
+    assert!(!whim(&repo, &["worktree", "trial"]).status.success());
+}
+
+#[test]
+fn deferred_mcp_advertises_names_without_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    std::fs::write(
+        &config,
+        json!({"mcp_servers":{"docs":{
+            "url": format!("http://{}/mcp", endpoint.local_addr().unwrap()),
+            "defer": true, "tools": ["query", "private"], "exclude_tools": ["private"],
+            "startup_timeout_secs": 0.2
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    for mode in ["allow", "deny"] {
+        let (base, seen) = fake_server_capturing(vec![
+            completion(
+                json!({"tool_calls":[{"id":"1","type":"function","function":{
+                    "name":"load_tools","arguments":"{}"
+                }}]}),
+            ),
+            completion(json!({"content":"done"})),
+        ]);
+        let out = whim_with_config(
+            dir.path(),
+            &config,
+            &[],
+            &[
+                "run",
+                "--base-url",
+                &base,
+                "--no-stream",
+                "--mcp",
+                mode,
+                "list tools",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = seen.lock().unwrap();
+        for value in [&requests[0]["tools"], &requests[1]["messages"]] {
+            let text = value.to_string();
+            assert_eq!(text.contains("mcp__docs__query"), mode == "allow");
+            assert!(!text.contains("mcp__docs__private"));
+        }
+        assert_eq!(
+            endpoint.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]
