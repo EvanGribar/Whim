@@ -120,7 +120,7 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 
 ## What is implemented
 
-**Tools** (core set, about 1.8 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, `job`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and are activated automatically when needed (a spilled observation activates `read_obs`).
+**Tools** (core set, about 1.7 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, `job`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and are activated automatically when needed (a spilled observation activates `read_obs`).
 
 **File safety and fidelity**
 - Every path is canonicalized (symlinks, junctions) and must stay inside the workspace; this includes each file `find` discovers. Directory symlinks are never followed during search; file symlinks are only read when their target is inside the workspace.
