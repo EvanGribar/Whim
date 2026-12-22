@@ -1056,7 +1056,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         return ToolOutput::err(
             ErrorClass::EditAmbiguous,
             format!(
-                "error: 'old' matched {} locations in {rel} ({}). Add surrounding context so it matches once.",
+                "error: 'old' matched {} locations in {rel} ({}). Add the line before or after it to both 'old' and 'new' so it matches once.",
                 hits.len(),
                 lines.join(", ")
             ),
