@@ -177,6 +177,22 @@ impl VerificationTracker {
         self.change("a background command, or something else outside Whim's tools".into());
     }
 
+    /// A background command was running, and the workspace is too large to tell
+    /// whether it changed files: a test result can't be relied on.
+    pub fn background_unknown(&mut self) {
+        if self.last_test.is_some() {
+            self.change(
+                "a background command may have changed files; the workspace is too large to compare"
+                    .into(),
+            );
+        }
+    }
+
+    /// Changes recorded so far in this task.
+    pub fn changes(&self) -> u32 {
+        self.changes
+    }
+
     /// Whether an `exec` command contains a segment that might change files, so
     /// the caller should fingerprint the workspace around it.
     pub fn exec_may_change(&self, cmd: &str) -> bool {

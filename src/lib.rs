@@ -22,6 +22,7 @@ pub mod provider;
 pub mod redact;
 pub mod repetition;
 pub mod secret;
+pub mod syntax;
 pub mod text;
 pub mod tools;
 pub mod verify;

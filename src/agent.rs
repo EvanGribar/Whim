@@ -30,6 +30,7 @@ use crate::provider::{
 };
 use crate::redact::Redactor;
 use crate::repetition::{self, find_loop};
+use crate::syntax::SyntaxCheck;
 use crate::text;
 use crate::tools::{
     ErrorClass, ExternalSpec, Limits, ToolEnv, ToolOutput, ToolRegistry, default_registry,
@@ -133,6 +134,9 @@ pub struct AgentConfig {
     /// When the model finishes with changes that no test has covered, ask it once
     /// to run one. Skipped when shell commands are not permitted.
     pub verify_nudge: bool,
+    /// Parse a file after `edit` or `write` changed it and tell the model when
+    /// the change broke it (see [`crate::syntax`]).
+    pub syntax_check: bool,
     /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
     /// response that run at the same time. 1 runs every call in order, one at a time.
     pub max_parallel_tools: usize,
@@ -151,6 +155,7 @@ impl Default for AgentConfig {
             reasoning_answer: false,
             answer_format_retry: true,
             verify_nudge: true,
+            syntax_check: true,
             max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
         }
     }
@@ -264,6 +269,20 @@ pub fn valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The workspace while a background command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Snapshot {
+    /// Its fingerprint.
+    Known(u64),
+    TooLarge,
+}
+
+impl Snapshot {
+    fn take(ws: &Workspace) -> Self {
+        verify::workspace_fingerprint(ws).map_or(Self::TooLarge, Self::Known)
+    }
+}
+
 pub struct Agent {
     ws: Workspace,
     provider: Box<dyn Provider>,
@@ -285,9 +304,10 @@ pub struct Agent {
     checkpoints: Checkpoints,
     pending_note: Option<String>,
     jobs: JobStore,
-    /// Workspace fingerprint after the last tool call, kept while a background
+    /// The workspace after the last tool call, kept while a background
     /// command may change files at any time.
-    background_fp: Option<u64>,
+    background: Option<Snapshot>,
+    syntax: SyntaxCheck,
     calibration: Calibration,
     /// Bytes of `read` output kept whole in the current turn.
     inline_read_bytes: usize,
@@ -419,7 +439,8 @@ impl Agent {
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
             jobs: JobStore::default(),
-            background_fp: None,
+            background: None,
+            syntax: SyntaxCheck::default(),
             config,
         };
         if resume.is_some() {
@@ -457,14 +478,21 @@ impl Agent {
     /// Record file changes a background command made since the last look, so a
     /// test run from before them does not count as verification.
     fn note_background_changes(&mut self) {
-        let Some(before) = self.background_fp else {
+        let Some(before) = self.background else {
             return;
         };
-        let now = verify::workspace_fingerprint(&self.ws);
-        if now != Some(before) {
-            self.verify.background_change();
+        // Asked first: a command may change a file and end while we look.
+        let running = self.jobs.running() > 0;
+        let now = match before {
+            Snapshot::Known(_) => Snapshot::take(&self.ws),
+            Snapshot::TooLarge => Snapshot::TooLarge,
+        };
+        match now {
+            Snapshot::TooLarge => self.verify.background_unknown(),
+            Snapshot::Known(_) if now != before => self.verify.background_change(),
+            Snapshot::Known(_) => {}
         }
-        self.background_fp = now.filter(|_| self.jobs.running() > 0);
+        self.background = running.then_some(now);
     }
 
     pub fn active_tools(&self) -> Vec<&str> {
@@ -755,9 +783,7 @@ impl Agent {
         self.cancel.store(false, Ordering::SeqCst);
         self.verify.reset();
         self.checkpoints.begin(task);
-        self.background_fp = (self.jobs.running() > 0)
-            .then(|| verify::workspace_fingerprint(&self.ws))
-            .flatten();
+        self.background = (self.jobs.running() > 0).then(|| Snapshot::take(&self.ws));
         // Reasoning only helps within the task it belongs to.
         self.drop_reasoning();
         let content = match self.pending_note.take() {
@@ -1229,8 +1255,13 @@ impl Agent {
             }
             Mode::Deny => false,
         };
+        // Another test run can't settle what a background command does in a
+        // workspace that is too large to compare.
+        let pointless =
+            self.background == Some(Snapshot::TooLarge) && self.verify.report().test_runs > 0;
         self.config.verify_nudge
             && can_run
+            && !pointless
             && self.verify.report().status == VerificationStatus::Unverified
     }
 
@@ -1533,10 +1564,14 @@ impl Agent {
         let old_text = shown
             .as_ref()
             .and_then(|real| fileio::display_text(&self.ws, real, MAX_DIFF_BYTES));
+        let unchanged = write_target
+            .as_ref()
+            .filter(|_| self.config.syntax_check)
+            .and_then(|real| self.syntax.before(&self.ws, real));
         let checkpoint_err = write_target
             .as_ref()
             .and_then(|real| self.checkpoints.before_write(&self.ws, real).err());
-        let out = match checkpoint_err {
+        let mut out = match checkpoint_err {
             Some(e) => ToolOutput::err(ErrorClass::Io, format!("error: {e}; file not changed")),
             None => self
                 .registry
@@ -1560,6 +1595,20 @@ impl Agent {
                 diff: changed.as_ref(),
             });
         }
+        if let (Some(real), Some(before), true) = (&write_target, &unchanged, out.mutated)
+            && let Some(note) = self
+                .syntax
+                .after(&self.ws, real, before, Some(&self.cancel))
+        {
+            let note = self.redactor.text(&note);
+            self.events.emit(
+                "syntax_check",
+                json!({"turn": turn, "path": self.ws.rel(real), "note": note}),
+            );
+            self.notify(UiEvent::Notice(note.trim_start_matches("[whim] ")));
+            out.text.push('\n');
+            out.text.push_str(&note);
+        }
         if tc.name == "exec" && out.mutated {
             self.checkpoints.note_command(&self.ws);
         }
@@ -1573,16 +1622,32 @@ impl Agent {
         if starts_job && out.mutated {
             match fp_before {
                 // Compared with the state before it started from here on.
-                Some(fp) => self.background_fp = Some(fp),
+                Some(fp) => self.background = Some(Snapshot::Known(fp)),
                 // Too large to compare: assume it changes files.
-                None => self.verify.background_change(),
+                None => {
+                    self.verify.background_change();
+                    self.background = Some(Snapshot::TooLarge);
+                }
             }
             self.note_background_changes();
-        } else if self.background_fp.is_some() && (out.mutated || local_external) {
-            // This call's own changes are recorded with the call.
-            self.background_fp = verify::workspace_fingerprint(&self.ws);
         }
-        self.finish_tool(turn, tc, out, fs_changed, halt)
+        let mut moved = false;
+        if let Some(before @ Snapshot::Known(_)) = self.background
+            && !starts_job
+            && (out.mutated || local_external)
+        {
+            let now = Snapshot::take(&self.ws);
+            moved = now != before;
+            self.background = Some(now);
+        }
+        let changes = self.verify.changes();
+        let text = self.finish_tool(turn, tc, out, fs_changed, halt);
+        // Files changed during a call that doesn't account for it, such as a
+        // test run: the tests may not have seen the final files.
+        if moved && self.verify.changes() == changes {
+            self.verify.background_change();
+        }
+        text
     }
 
     /// Tool limits, with `read` pages sized to about an eighth of the context

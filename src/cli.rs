@@ -81,6 +81,9 @@ OPTIONS:
       --verify-nudge <on|off>
                             When the model finishes with changes that no test has
                             covered, ask it once to run one (default: on)
+      --syntax-check <on|off>
+                            After an edit or write, parse the file and tell the
+                            model if the change broke it (default: on)
       --no-persist          Do not write session files under .whim/
       --json                (run) Print a JSON result
       --force               (undo) Restore files even if they changed since Whim
@@ -202,6 +205,13 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                     "on" => true,
                     "off" => false,
                     v => return Err(format!("--verify-nudge expects on or off (got {v:?})")),
+                })
+            }
+            "--syntax-check" => {
+                cli.overrides.syntax_check = Some(match value(&flag)?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--syntax-check expects on or off (got {v:?})")),
                 })
             }
             "--no-persist" => cli.no_persist = true,
@@ -617,6 +627,7 @@ fn build_agent(
         reasoning_answer: s.reasoning_answer,
         answer_format_retry: s.answer_format_retry,
         verify_nudge: s.verify_nudge,
+        syntax_check: s.syntax_check,
         ..Default::default()
     };
     let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
@@ -1516,6 +1527,10 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     println!(
         "verify_nudge  : {}",
         if s.verify_nudge { "on" } else { "off" }
+    );
+    println!(
+        "syntax_check  : {}",
+        if s.syntax_check { "on" } else { "off" }
     );
     println!(
         "presets       : {}",

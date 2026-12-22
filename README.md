@@ -134,7 +134,7 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 - Explicit permission policy per capability: `exec` (shell) and `write` (file changes), each `allow`, `ask`, or `deny`. Defaults: `exec=ask`, `write=allow`. With no terminal to ask, `ask` means refuse.
 - stdout and stderr are drained while the command runs into bounded head+tail buffers, so memory stays bounded however much a command prints.
 - Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call; use a background command for that). Unix uses `poll(2)` with no helper threads.
-- Background commands: `exec` with `background: true` starts a dev server, watcher or other long-running program and returns after a second with its first output, or with the error if it failed at once. The `job` tool returns new output, can wait for a text such as `listening on`, and stops it. Up to 8 run at a time, and the newest 64 KB of output is kept for each. `/jobs` lists them and `/jobs stop <id>` ends one. They need the same approval as any command and all end with the session: on exit, Ctrl-C, SIGTERM and a closed terminal. If one changes files after the last test run, the task is reported as `unverified`.
+- Background commands: `exec` with `background: true` starts a dev server, watcher or other long-running program and returns after a second with its first output, or with the error if it failed at once. The `job` tool returns new output, can wait for a text such as `listening on`, and stops it. Up to 8 run at a time, and the newest 64 KB of output is kept for each. `/jobs` lists them and `/jobs stop <id>` ends one. They need the same approval as any command and all end with the session: on exit, Ctrl-C, Ctrl-\, SIGTERM and a closed terminal. If files change during or after the last test run while one is running, the task is reported as `unverified`, and also when the workspace is too large to compare (over 20,000 files).
 - Environment variables whose names look like credentials are removed from child processes.
 
 **Runtime**
@@ -181,6 +181,14 @@ Whim adds project instruction files to the system prompt, the same files other c
 - `AGENTS.md` and `CLAUDE.md` in each directory from the repository root (the nearest parent with `.git`) down to the workspace. Outside a repository only the workspace root is searched.
 
 Files are added in that order, so the most specific comes last. Duplicates (for example `CLAUDE.md` symlinked to `AGENTS.md`) are loaded once, and the total is capped at 32 KiB with a visible truncation marker. The loaded files are listed when a session starts and in `whim tools`, with their prompt size. They are model instructions only: they cannot change settings or permissions, and a repository file that resolves outside the repository (a symlink to a file elsewhere) is not loaded, so it cannot be sent to the model provider. Turn them off with `--no-instructions` or `"instructions": false`.
+
+**Syntax check after each change**
+
+After every `edit` or `write`, Whim parses the changed file. If the change broke it, the parser's message is added to the tool result, so the model can fix it in its next step. A file that already did not parse before the change is not reported.
+
+- JSON is parsed by Whim itself. Python, JavaScript, Rust, Go, Ruby, PHP and shell files use `python3`, `node --check`, `rustfmt`, `gofmt`, `ruby -c`, `php -l` and `bash -n` when they are installed; other files are not checked. TypeScript and JSX are not covered.
+- The file is only parsed, never run, and each parse is stopped after 3 seconds. These parsers run even with `exec=deny`. Turn the check off with `--syntax-check off` or `"syntax_check": false`.
+- It finds text that does not parse. It does not find type errors, missing names or wrong behaviour, and it does not affect the verification status.
 
 **Verification report**
 
