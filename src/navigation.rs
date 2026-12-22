@@ -55,12 +55,16 @@ impl Connection {
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, McpError> {
         self.next += 1;
-        let pending = self.rpc.start(self.next, method, params, &[])?;
+        let pending = self
+            .rpc
+            .start_with_deadline(self.next, method, params, Some(deadline), cancel)?;
         match pending.wait(deadline, cancel) {
             Ok(Reply::Result(v)) => Ok(v),
             Ok(Reply::Error { message, .. }) => Err(McpError::Protocol(message)),
             Err(e) => {
-                self.rpc.cancel(self.next, "interrupted");
+                let cancel_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+                self.rpc
+                    .cancel_with_deadline(self.next, "interrupted", Some(cancel_deadline));
                 Err(e)
             }
         }
@@ -168,13 +172,18 @@ impl Navigation {
                 let root = uri(ws.root()).map_err(McpError::Protocol)?;
                 c.request("initialize",json!({"processId":std::process::id(),"rootUri":root,
                     "capabilities":{"textDocument":{"callHierarchy":{}}},"workspaceFolders":[{"uri":root,"name":"workspace"}]}),deadline,cancel)?;
-                c.rpc.notify("initialized", json!({}))?;
+                c.rpc
+                    .notify_with_deadline("initialized", json!({}), Some(deadline), cancel)?;
                 *slot = Some(c);
             }
             let c = slot.as_mut().unwrap();
             let file = json!({"uri":doc["uri"]});
-            c.rpc
-                .notify("textDocument/didOpen", json!({"textDocument":doc}))?;
+            c.rpc.notify_with_deadline(
+                "textDocument/didOpen",
+                json!({"textDocument":doc}),
+                Some(deadline),
+                cancel,
+            )?;
             let mut params =
                 json!({"textDocument":file,"position":{"line":line,"character":column}});
             if method == "textDocument/references" {
@@ -191,8 +200,12 @@ impl Navigation {
                     cancel,
                 )?;
             }
-            c.rpc
-                .notify("textDocument/didClose", json!({"textDocument":file}))?;
+            c.rpc.notify_with_deadline(
+                "textDocument/didClose",
+                json!({"textDocument":file}),
+                Some(deadline),
+                cancel,
+            )?;
             Ok(response)
         })();
         if result.is_err() {

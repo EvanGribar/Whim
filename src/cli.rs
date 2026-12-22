@@ -1335,6 +1335,9 @@ fn undo_summary(r: &crate::checkpoint::UndoReport) -> String {
             r.commands
         ));
     }
+    for w in &r.warnings {
+        s.push_str(&format!("\nwarning: {w}"));
+    }
     s
 }
 

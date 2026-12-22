@@ -509,6 +509,7 @@ fn delegated_edits_stay_in_the_new_worktree() {
             "-c",
             "user.name=Test",
             "commit",
+            "--no-gpg-sign",
             "-q",
             "--allow-empty",
             "-m",

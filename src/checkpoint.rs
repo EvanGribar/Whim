@@ -85,6 +85,8 @@ pub struct UndoReport {
     pub restored: Vec<String>,
     pub removed: Vec<String>,
     pub commands: u32,
+    /// Non-fatal errors from bookkeeping or cleanup after workspace files were changed.
+    pub warnings: Vec<String>,
 }
 
 impl UndoReport {
@@ -108,6 +110,34 @@ pub struct Checkpoints {
     next_id: u32,
 }
 
+const NEXT_ID_FILE: &str = "next_id";
+
+fn read_next_id(dir: &Path) -> Option<u32> {
+    fs::read_to_string(dir.join(NEXT_ID_FILE))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+fn load_dir(dir: &Path) -> Option<(Vec<Checkpoint>, Option<u32>)> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut done = Vec::new();
+    for e in rd.flatten() {
+        let Ok(raw) = fs::read(e.path().join("manifest.json")) else {
+            continue;
+        };
+        if let Ok(cp) = serde_json::from_slice::<Checkpoint>(&raw)
+            && e.file_name().to_string_lossy() == cp.id.to_string()
+            && !cp.files.is_empty()
+        {
+            done.push(cp);
+        }
+    }
+    done.sort_by_key(|c| c.id);
+    Some((done, read_next_id(dir)))
+}
+
 impl Checkpoints {
     /// Checkpoints stored under `dir` (created on first use), loading any saved ones.
     pub fn open(dir: Option<PathBuf>) -> Self {
@@ -115,24 +145,41 @@ impl Checkpoints {
             dir,
             ..Self::default()
         };
+        let mut stored_next = None;
         if let Some(d) = &cps.dir
-            && let Ok(rd) = fs::read_dir(d)
+            && let Some((done, next)) = load_dir(d)
         {
-            for e in rd.flatten() {
-                let Ok(raw) = fs::read(e.path().join("manifest.json")) else {
-                    continue;
-                };
-                if let Ok(cp) = serde_json::from_slice::<Checkpoint>(&raw)
-                    && e.file_name().to_string_lossy() == cp.id.to_string()
-                    && !cp.files.is_empty()
-                {
-                    cps.done.push(cp);
-                }
-            }
+            cps.done = done;
+            stored_next = next;
         }
-        cps.done.sort_by_key(|c| c.id);
-        cps.next_id = cps.done.last().map_or(1, |c| c.id + 1);
+        cps.next_id = cps
+            .done
+            .last()
+            .map_or(1, |c| c.id.saturating_add(1))
+            .max(stored_next.unwrap_or(1));
         cps
+    }
+
+    fn reload_from_disk(&mut self) {
+        let Some(d) = &self.dir else {
+            return;
+        };
+        let Some((done, stored_next)) = load_dir(d) else {
+            return;
+        };
+        self.done = done;
+        self.next_id = self
+            .next_id
+            .max(stored_next.unwrap_or(1))
+            .max(self.done.last().map_or(1, |c| c.id.saturating_add(1)));
+    }
+
+    fn save_next_id(&self, ws: &Workspace) -> Result<(), String> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        fileio::atomic_write(ws, &dir.join(NEXT_ID_FILE), self.next_id.to_string().as_bytes())
+            .map_err(|e| format!("cannot save checkpoint sequence: {e}"))
     }
 
     /// Checkpoints that can be undone, oldest first.
@@ -147,7 +194,7 @@ impl Checkpoints {
     pub fn begin(&mut self, task: &str) {
         self.finish();
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         self.current = Some(Checkpoint {
             id,
             task: crate::text::clip(task.lines().next().unwrap_or("").trim(), 80),
@@ -175,6 +222,7 @@ impl Checkpoints {
         if let Ok(data) = serde_json::to_vec_pretty(cp) {
             let _ = fileio::atomic_write(ws, &dir.join("manifest.json"), &data);
         }
+        let _ = self.save_next_id(ws);
     }
 
     /// Save `real`'s original content before Whim's first change to it in this task.
@@ -214,6 +262,7 @@ impl Checkpoints {
                 let name = format!("{index}-{}.orig", fastrand::u32(..));
                 fileio::atomic_write(ws, &dir.join(&name), &data)
                     .map_err(|e| format!("cannot checkpoint {}: {e}", entry.path))?;
+                let _ = self.save_next_id(ws);
                 entry.blob = Some(name);
             }
             (Some(data), None) => entry.original = Some(data),
@@ -287,6 +336,7 @@ impl Checkpoints {
         through: Option<u32>,
     ) -> Result<UndoReport, String> {
         self.finish();
+        self.reload_from_disk();
         let Some(last) = self.done.last() else {
             return Err("nothing to undo: no file changes from Whim's edit/write tools are recorded in this session".into());
         };
@@ -357,10 +407,12 @@ impl Checkpoints {
             restored: Vec::new(),
             removed: Vec::new(),
             commands: 0,
+            warnings: Vec::new(),
         };
         for (i, targets) in steps {
-            let cp = &self.done[i];
+            let cp = self.done[i].clone();
             report.commands = report.commands.saturating_add(cp.commands);
+            let mut done_paths = Vec::new();
             for (f, real) in cp
                 .files
                 .iter()
@@ -377,20 +429,45 @@ impl Checkpoints {
                     fs::remove_file(real).map_err(|e| format!("cannot remove {}: {e}", f.path))?;
                     report.removed.push(f.path.clone());
                 }
+                done_paths.push(f.path.clone());
             }
-            if targets.len() == cp.files.len() {
-                if let Some(d) = self.cp_dir(cp.id) {
-                    fs::remove_dir_all(d)
-                        .map_err(|e| format!("cannot retire restored checkpoint: {e}"))?;
+            let cp_dir = self.cp_dir(cp.id);
+            let mut remaining = cp_dir
+                .as_ref()
+                .and_then(|d| fs::read(d.join("manifest.json")).ok())
+                .and_then(|raw| serde_json::from_slice::<Checkpoint>(&raw).ok())
+                .unwrap_or_else(|| cp.clone());
+            remaining.files.retain(|f| !done_paths.contains(&f.path));
+            if remaining.files.is_empty() {
+                if let Err(e) = self.save_next_id(ws) {
+                    report.warnings.push(e);
+                }
+                if let Some(d) = cp_dir
+                    && let Err(e) = fs::remove_dir_all(&d)
+                {
+                    report
+                        .warnings
+                        .push(format!("cannot retire restored checkpoint {}: {e}", cp.id));
                 }
                 self.done.remove(i);
             } else {
-                let mut remaining = cp.clone();
-                remaining.files.retain(|f| !matches(f));
-                if let Some(d) = self.cp_dir(cp.id) {
-                    let bytes = serde_json::to_vec_pretty(&remaining).map_err(|e| e.to_string())?;
-                    fileio::atomic_write(ws, &d.join("manifest.json"), &bytes)
-                        .map_err(|e| e.to_string())?;
+                if let Some(d) = cp_dir {
+                    match serde_json::to_vec_pretty(&remaining) {
+                        Ok(bytes) => {
+                            if let Err(e) =
+                                fileio::atomic_write(ws, &d.join("manifest.json"), &bytes)
+                            {
+                                report.warnings.push(format!(
+                                    "cannot update checkpoint {} manifest: {e}",
+                                    cp.id
+                                ));
+                            }
+                        }
+                        Err(e) => report.warnings.push(format!(
+                            "cannot serialize checkpoint {} manifest: {e}",
+                            cp.id
+                        )),
+                    }
                 }
                 self.done[i] = remaining;
             }
@@ -560,5 +637,52 @@ mod tests {
         cps.begin("again");
         assert!(cps.list().is_empty());
         assert!(!ws.root().join(".whim/cp").exists());
+    }
+
+    #[test]
+    fn retired_checkpoint_ids_are_not_reused_after_reopen() {
+        let (_d, ws, mut cps) = setup(true);
+        let store = ws.root().join(".whim/cp");
+        cps.begin("first");
+        write(&mut cps, &ws, "a.txt", "1");
+        cps.begin("second");
+        write(&mut cps, &ws, "b.txt", "2");
+        let second_id = cps.list()[1].id;
+        assert_eq!(second_id, 2);
+        cps.undo(&ws, false).unwrap();
+        drop(cps);
+
+        let mut reopened = Checkpoints::open(Some(store.clone()));
+        reopened.begin("third");
+        write(&mut reopened, &ws, "c.txt", "3");
+        let third_id = reopened.list().last().unwrap().id;
+        assert!(third_id > second_id, "expected id > {second_id}, got {third_id}");
+        let err = reopened.restore(&ws, false, None, Some(second_id)).unwrap_err();
+        assert!(err.contains("no checkpoint"), "{err}");
+    }
+
+    #[test]
+    fn disjoint_selective_restores_across_handles_do_not_reinstate_entries() {
+        let (_d, ws, mut open_chat) = setup(true);
+        let store = ws.root().join(".whim/cp");
+        fs::write(ws.root().join("a.txt"), "a0").unwrap();
+        fs::write(ws.root().join("b.txt"), "b0").unwrap();
+        open_chat.begin("two files");
+        write(&mut open_chat, &ws, "a.txt", "a1");
+        write(&mut open_chat, &ws, "b.txt", "b1");
+
+        // Separate CLI handle restores only a.txt.
+        let mut cli = Checkpoints::open(Some(store.clone()));
+        cli.restore(&ws, false, Some("a.txt"), None).unwrap();
+        assert_eq!(read(&ws, "a.txt").as_deref(), Some("a0"));
+
+        // Open chat (with stale in-memory copy containing both a.txt and b.txt)
+        // restores only b.txt; it must not reinstate a.txt.
+        open_chat.restore(&ws, false, Some("b.txt"), None).unwrap();
+        assert_eq!(read(&ws, "b.txt").as_deref(), Some("b0"));
+        assert!(open_chat.list().is_empty());
+
+        let reopened = Checkpoints::open(Some(store));
+        assert!(reopened.list().is_empty());
     }
 }

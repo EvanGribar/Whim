@@ -583,7 +583,7 @@ impl Agent {
         let r = self.checkpoints.restore(&self.ws, force, file, through)?;
         self.events.emit(
             "undo",
-            json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force}),
+            json!({"task": r.task, "restored": r.restored, "removed": r.removed, "commands": r.commands, "force": force, "warnings": r.warnings}),
         );
         let note = r.model_note();
         self.pending_note = Some(match self.pending_note.take() {

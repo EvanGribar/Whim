@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::transport::{
-    Era, McpError, Pending, Reply, Transport, answer_server_request, notification_message,
-    request_message,
+    Era, McpError, Pending, Reply, Transport, answer_server_request, is_cancelled,
+    notification_message, request_message,
 };
 use crate::process::filtered_env;
 use crate::secret::Secret;
@@ -32,9 +32,15 @@ const EXIT_GRACE: Duration = Duration::from_millis(1500);
 
 type Waiters = Mutex<HashMap<u64, Sender<Result<Reply, McpError>>>>;
 
+struct WriteJob {
+    bytes: Vec<u8>,
+    done: Sender<Result<(), McpError>>,
+}
+
 struct Shared {
     lsp: bool,
-    stdin: Mutex<Option<ChildStdin>>,
+    writer: Mutex<Option<Sender<WriteJob>>>,
+    writer_busy: AtomicBool,
     waiters: Waiters,
     alive: AtomicBool,
     /// Last bytes the server wrote to stderr, plus any non-JSON stdout lines.
@@ -42,23 +48,72 @@ struct Shared {
 }
 
 impl Shared {
-    fn write(&self, msg: &Value) -> Result<(), McpError> {
+    fn encode(&self, msg: &Value) -> Result<Vec<u8>, McpError> {
         let mut line = serde_json::to_vec(msg).map_err(|e| McpError::Protocol(e.to_string()))?;
-        if !self.lsp {
-            line.push(b'\n');
-        }
-        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let stdin = guard
-            .as_mut()
-            .ok_or_else(|| McpError::Closed("server stdin is closed".into()))?;
         if self.lsp {
-            write!(stdin, "Content-Length: {}\r\n\r\n", line.len())
-                .map_err(|e| McpError::Closed(e.to_string()))?;
+            let mut framed = format!("Content-Length: {}\r\n\r\n", line.len()).into_bytes();
+            framed.append(&mut line);
+            Ok(framed)
+        } else {
+            line.push(b'\n');
+            Ok(line)
         }
-        stdin
-            .write_all(&line)
-            .and_then(|_| stdin.flush())
-            .map_err(|e| McpError::Closed(format!("writing to server: {e}")))
+    }
+
+    fn write(&self, msg: &Value) -> Result<(), McpError> {
+        self.write_deadline(msg, None, None)
+    }
+
+    fn write_deadline(
+        &self,
+        msg: &Value,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), McpError> {
+        if is_cancelled(cancel) {
+            return Err(McpError::Cancelled);
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(McpError::Timeout);
+        }
+        let bytes = self.encode(msg)?;
+        let (tx, rx) = channel();
+        {
+            let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let writer = guard
+                .as_ref()
+                .ok_or_else(|| McpError::Closed("server stdin is closed".into()))?;
+            writer
+                .send(WriteJob { bytes, done: tx })
+                .map_err(|_| McpError::Closed("server stdin is closed".into()))?;
+        }
+        if deadline.is_none() && cancel.is_none() {
+            return rx
+                .recv()
+                .unwrap_or_else(|_| Err(McpError::Closed("server stdin is closed".into())));
+        }
+        loop {
+            if is_cancelled(cancel) {
+                return Err(McpError::Cancelled);
+            }
+            let wait = match deadline {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return Err(McpError::Timeout);
+                    }
+                    (d - now).min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+            match rx.recv_timeout(wait) {
+                Ok(res) => return res,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(McpError::Closed("server stdin is closed".into()));
+                }
+            }
+        }
     }
 
     fn note(&self, bytes: &[u8]) {
@@ -110,8 +165,8 @@ type JobHandle = ();
 
 /// Give a server whose stdin is closed a grace period to exit, then kill
 /// whatever is left of its process group or job.
-fn reap(mut child: Child, _job: JobHandle) {
-    let deadline = Instant::now() + EXIT_GRACE;
+fn reap(mut child: Child, _job: JobHandle, grace: Duration) {
+    let deadline = Instant::now() + grace;
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
@@ -209,13 +264,22 @@ impl StdioTransport {
         #[cfg(windows)]
         let job = Mutex::new(crate::process::Job::new().filter(|j| j.assign(&child)));
 
+        let (write_tx, write_rx) = channel::<WriteJob>();
         let shared = Arc::new(Shared {
             lsp,
-            stdin: Mutex::new(child.stdin.take()),
+            writer: Mutex::new(Some(write_tx)),
+            writer_busy: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
             diag: Mutex::new(VecDeque::new()),
         });
+        if let Some(mut stdin) = child.stdin.take() {
+            let s = shared.clone();
+            thread::Builder::new()
+                .name("whim-mcp-write".into())
+                .spawn(move || write_loop(&mut stdin, write_rx, &s))
+                .map_err(|e| McpError::Closed(format!("cannot start writer thread: {e}")))?;
+        }
         if let Some(out) = child.stdout.take() {
             let s = shared.clone();
             thread::spawn(move || read_loop(out, &s));
@@ -238,6 +302,26 @@ impl StdioTransport {
             #[cfg(windows)]
             job,
         })
+    }
+}
+
+fn write_loop(
+    stdin: &mut ChildStdin,
+    rx: std::sync::mpsc::Receiver<WriteJob>,
+    shared: &Shared,
+) {
+    while let Ok(job) = rx.recv() {
+        shared.writer_busy.store(true, Ordering::SeqCst);
+        let res = stdin
+            .write_all(&job.bytes)
+            .and_then(|_| stdin.flush())
+            .map_err(|e| McpError::Closed(format!("writing to server: {e}")));
+        shared.writer_busy.store(false, Ordering::SeqCst);
+        let failed = res.is_err();
+        let _ = job.done.send(res);
+        if failed {
+            break;
+        }
     }
 }
 
@@ -327,13 +411,14 @@ fn read_loop(out: impl Read, shared: &Shared) {
     shared.fail_all(&why);
 }
 
-impl Transport for StdioTransport {
-    fn start(
+impl StdioTransport {
+    pub(crate) fn start_with_deadline(
         &self,
         id: u64,
         method: &str,
         params: Value,
-        _headers: &[(String, String)],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Pending, McpError> {
         if !self.alive() {
             return Err(McpError::Closed("server is not running".into()));
@@ -344,7 +429,10 @@ impl Transport for StdioTransport {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
-        if let Err(e) = self.shared.write(&request_message(id, method, params)) {
+        if let Err(e) =
+            self.shared
+                .write_deadline(&request_message(id, method, params), deadline, cancel)
+        {
             self.shared
                 .waiters
                 .lock()
@@ -355,24 +443,52 @@ impl Transport for StdioTransport {
         Ok(Pending { id, rx })
     }
 
-    fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
-        self.shared.write(&notification_message(method, params))
+    pub(crate) fn notify_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), McpError> {
+        self.shared
+            .write_deadline(&notification_message(method, params), deadline, cancel)
     }
 
-    fn cancel(&self, id: u64, reason: &str) {
+    pub(crate) fn cancel_with_deadline(&self, id: u64, reason: &str, deadline: Option<Instant>) {
         self.shared
             .waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
-        if self.shared.lsp {
-            let _ = self.notify("$/cancelRequest", json!({"id":id}));
-            return;
-        }
-        let _ = self.notify(
-            "notifications/cancelled",
-            json!({"requestId": id, "reason": reason}),
-        );
+        let (method, params) = if self.shared.lsp {
+            ("$/cancelRequest", json!({"id": id}))
+        } else {
+            (
+                "notifications/cancelled",
+                json!({"requestId": id, "reason": reason}),
+            )
+        };
+        let _ = self.notify_with_deadline(method, params, deadline, None);
+    }
+}
+
+impl Transport for StdioTransport {
+    fn start(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        _headers: &[(String, String)],
+    ) -> Result<Pending, McpError> {
+        self.start_with_deadline(id, method, params, None, None)
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
+        self.notify_with_deadline(method, params, None, None)
+    }
+
+    fn cancel(&self, id: u64, reason: &str) {
+        self.cancel_with_deadline(id, reason, None);
     }
 
     fn set_era(&self, _era: &Era) {}
@@ -388,9 +504,10 @@ impl Transport for StdioTransport {
     }
 
     fn close(&self) {
-        // Closing stdin is the graceful shutdown signal.
+        // Closing the writer channel signals EOF once any in-flight write finishes.
+        // The writer thread owns ChildStdin, so this never blocks on a stuck write.
         self.shared
-            .stdin
+            .writer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
@@ -402,10 +519,16 @@ impl Transport for StdioTransport {
         let job: JobHandle = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
         #[cfg(not(windows))]
         let job: JobHandle = ();
+        // If a write is blocked on a full pipe, terminate immediately to unblock it.
+        let grace = if self.shared.writer_busy.load(Ordering::SeqCst) {
+            Duration::ZERO
+        } else {
+            EXIT_GRACE
+        };
         // If no thread can be started, the child still sees EOF on stdin.
         if let Ok(h) = thread::Builder::new()
             .name("whim-mcp-reap".into())
-            .spawn(move || reap(child, job))
+            .spawn(move || reap(child, job, grace))
         {
             CLOSING.lock().unwrap_or_else(|e| e.into_inner()).push(h);
         }
