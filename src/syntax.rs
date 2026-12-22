@@ -115,10 +115,14 @@ fn run(mut cmd: Command, dir: &Path, cancel: Option<&AtomicBool>) -> Option<(boo
     // Version managers such as rustup look for settings in the current folder
     // and the ones above it, and those can name a program to run instead. The
     // temporary folder may be below the workspace or a folder others can write
-    // to, so start where the program itself is.
-    let home = Path::new(cmd.get_program()).parent()?.to_path_buf();
+    // to, so start where only an administrator can put files.
+    let start = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot")?)
+    } else {
+        PathBuf::from("/")
+    };
     let mut child = cmd
-        .current_dir(home)
+        .current_dir(start)
         .stdout(log.try_clone().ok()?)
         .stderr(log.try_clone().ok()?)
         .spawn()
@@ -442,9 +446,13 @@ mod tests {
         let below = ws.root().join("tmp");
         fs::create_dir(&below).unwrap();
         // `cargo test` has already picked a toolchain, which would win.
-        let mut cmd = Command::new(program(&ws, "rustup").unwrap().with_file_name("rustfmt"));
-        cmd.stdin(Stdio::null()).env_remove("RUSTUP_TOOLCHAIN");
-        run(cmd, &below, None);
+        let finished = (0..3).any(|_| {
+            let rustup = program(&ws, "rustup").unwrap();
+            let mut cmd = Command::new(rustup.with_file_name("rustfmt"));
+            cmd.stdin(Stdio::null()).env_remove("RUSTUP_TOOLCHAIN");
+            run(cmd, &below, None).is_some()
+        });
+        assert!(finished, "rustup did not finish");
         assert!(!ran.exists());
     }
 

@@ -301,8 +301,8 @@ const NEVER_OFFER: &[&str] = &[
     "expect",
 ];
 
-/// Programs that run a command given to them as one string.
-const TAKES_COMMAND_STRING: &[&str] = &[
+/// Shells, which run a command given to them as one string (`sh -c "..."`).
+const SHELLS: &[&str] = &[
     "sh",
     "bash",
     "zsh",
@@ -312,10 +312,6 @@ const TAKES_COMMAND_STRING: &[&str] = &[
     "cmd",
     "powershell",
     "pwsh",
-    "eval",
-    "ssh",
-    "watch",
-    "parallel",
 ];
 
 /// Python modules that run another program's code.
@@ -471,8 +467,10 @@ fn covers(rule: &[String], words: &[String]) -> bool {
 /// Whether `rule` appears as consecutive words anywhere, with the program
 /// compared by file name (`/usr/bin/git push` matches `git push`).
 fn appears(rule: &[String], words: &[String]) -> bool {
+    // A rule that names a folder means that program only.
+    let qualified = rule[0].contains(['/', '\\']);
     words.windows(rule.len()).any(|win| {
-        (win[0] == rule[0] || program_name(&win[0]) == program_name(&rule[0]))
+        (win[0] == rule[0] || (!qualified && program_name(&win[0]) == program_name(&rule[0])))
             && win[1..] == rule[1..]
     })
 }
@@ -516,16 +514,22 @@ impl CommandRules {
         }
         // A shell or a construct we can't parse may hide the command in a
         // string, so those are searched loosely.
+        // `docker exec web sh -c "..."`: a shell further along, with an option.
+        let nested_shell = |s: &Segment| {
+            s.words.windows(2).any(|w| {
+                SHELLS.contains(&program_name(&w[0]).as_str()) && w[1].starts_with(['-', '/'])
+            })
+        };
         let hides = |s: &Segment| {
-            let runs_strings =
-                |w: &String| TAKES_COMMAND_STRING.contains(&program_name(w).as_str());
-            s.words.iter().any(|w| w.contains(' '))
-                && (suggest(s).is_none() || s.words.iter().any(runs_strings))
+            s.words.iter().any(|w| w.contains(char::is_whitespace))
+                && (suggest(s).is_none() || nested_shell(s))
         };
-        let words: Vec<Vec<String>> = match parse(cmd, cfg!(windows)) {
-            Some(segs) if !segs.iter().any(hides) => segs.into_iter().map(|s| s.words).collect(),
-            _ => vec![loose_words(cmd)],
-        };
+        let mut words: Vec<Vec<String>> = Vec::new();
+        let parsed = parse(cmd, cfg!(windows));
+        if parsed.as_ref().is_none_or(|segs| segs.iter().any(hides)) {
+            words.push(loose_words(cmd));
+        }
+        words.extend(parsed.into_iter().flatten().map(|s| s.words));
         self.deny
             .iter()
             .find(|r| words.iter().any(|w| appears(r, w)))
@@ -708,6 +712,7 @@ mod tests {
             "git.exe push",
             "docker exec web sh -c \"rm -rf /data\"",
             "watch \"git push\"",
+            "watch \"git\tpush\"",
         ] {
             assert!(r.denied(no).is_some(), "{no}");
         }
@@ -718,6 +723,18 @@ mod tests {
         ] {
             assert_eq!(r.denied(ok), None, "{ok}");
         }
+    }
+
+    #[test]
+    fn deny_rules_match_what_they_say() {
+        // A quoted operand still matches when the command is also searched loosely.
+        let r = rules(&[], &["rm \"old data\"", "/opt/bin/tool", "git push"]);
+        assert!(r.denied("watch rm \"old data\"").is_some());
+        // A rule with a folder is about that program only.
+        assert!(r.denied("/opt/bin/tool x").is_some());
+        assert_eq!(r.denied("tool x"), None);
+        // `sh` is a file name here.
+        assert_eq!(r.denied("git diff -- sh \"git push\""), None);
     }
 
     #[test]
