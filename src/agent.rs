@@ -18,6 +18,7 @@ use crate::context::{
     Calibration, CompactionReport, ContextBudget, ObservationStore, estimate_messages_tokens,
     estimate_schema_tokens, is_context_overflow,
 };
+use crate::diff::{Diff, diff};
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
 use crate::loop_guard::{self, Action, LoopGuard};
@@ -116,6 +117,9 @@ impl Default for AgentConfig {
     }
 }
 
+/// Files larger than this are changed without showing a diff.
+const MAX_DIFF_BYTES: u64 = 1024 * 1024;
+
 /// Default cap on concurrent read-only tool calls.
 pub const DEFAULT_PARALLEL_TOOLS: usize = 8;
 
@@ -184,6 +188,13 @@ pub enum UiEvent<'a> {
     ToolStart {
         name: &'a str,
         args: &'a Value,
+    },
+    /// `edit` or `write` changed a file. Sent before that call's `ToolEnd`.
+    /// `diff` is `None` when the file is binary or too large to compare.
+    FileChanged {
+        path: &'a str,
+        created: bool,
+        diff: Option<&'a Diff>,
     },
     ToolEnd {
         name: &'a str,
@@ -1305,6 +1316,12 @@ impl Agent {
             ("edit" | "write", Some(p)) => self.ws.resolve(p).ok(),
             _ => None,
         };
+        // Only a front end shows diffs, so only then is the old text read.
+        let shown = write_target.clone().filter(|_| self.observer.is_some());
+        let existed = shown.as_ref().is_some_and(|real| real.exists());
+        let old_text = shown
+            .as_ref()
+            .and_then(|real| fileio::display_text(&self.ws, real, MAX_DIFF_BYTES));
         let checkpoint_err = write_target
             .as_ref()
             .and_then(|real| self.checkpoints.before_write(&self.ws, real).err());
@@ -1320,6 +1337,17 @@ impl Agent {
             } else {
                 self.checkpoints.cancel_write(real, &self.ws);
             }
+        }
+        if let Some(real) = shown.filter(|_| out.mutated) {
+            let changed = fileio::display_text(&self.ws, &real, MAX_DIFF_BYTES)
+                .filter(|_| old_text.is_some() || !existed)
+                .map(|new| diff(old_text.as_deref().unwrap_or(""), &new));
+            let path = self.ws.rel(&real);
+            self.notify(UiEvent::FileChanged {
+                path: &path,
+                created: !existed,
+                diff: changed.as_ref(),
+            });
         }
         if tc.name == "exec" && out.exit_code.is_some() {
             self.checkpoints.note_command(&self.ws);

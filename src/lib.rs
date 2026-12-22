@@ -7,6 +7,7 @@ pub mod cli;
 pub mod command_rules;
 pub mod config;
 pub mod context;
+pub mod diff;
 pub mod events;
 pub mod fileio;
 pub mod instructions;

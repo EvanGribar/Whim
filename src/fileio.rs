@@ -168,6 +168,18 @@ pub fn read_limited(reader: &mut impl Read, limit: u64) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// A file's text for showing to a person, or `None` when it is missing,
+/// binary, unreadable or larger than `limit`. Invalid UTF-8 is replaced.
+pub fn display_text(ws: &Workspace, real: &Path, limit: u64) -> Option<String> {
+    let (mut file, _) = ws.open_file(real).ok()?;
+    let data = read_limited(&mut file, limit).ok()?;
+    if looks_binary(&data) {
+        return None;
+    }
+    let body = TextBody::decode(&data).ok()?.body;
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// One line yielded by [`BoundedLines`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {

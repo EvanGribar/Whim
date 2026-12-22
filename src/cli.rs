@@ -14,7 +14,9 @@ use crate::agent::{
 use crate::command_rules::{CommandRules, parse_rule};
 use crate::config::{self, Overrides, PRESETS, Settings};
 use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
+use crate::diff::{Diff, LineKind, diff};
 use crate::events::{load_events, summarize};
+use crate::fileio;
 use crate::instructions::{self, Instructions};
 use crate::mcp;
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
@@ -23,6 +25,7 @@ use crate::redact::Redactor;
 use crate::text;
 use crate::tools::{ToolOutput, default_registry};
 use crate::verify::{Verification, VerificationStatus};
+use crate::workspace::Workspace;
 
 const USAGE: &str = "\
 whim - compact, local-first coding agent
@@ -336,11 +339,60 @@ fn tool_summary(name: &str, args: &Value) -> String {
         "exec" => format!("$ {}", s("cmd")),
         _ => format!("{name} {}", serde_json::to_string(args).unwrap_or_default()),
     };
-    text::clip(&line.replace('\n', " "), 140)
+    text::clip(&text::printable(&line.replace('\n', " ")), 140)
+}
+
+/// Diff lines shown after a change, and before one that needs approval.
+const DIFF_LINES: usize = 40;
+const DIFF_LINES_APPROVAL: usize = 400;
+
+fn render_diff(style: &Style, d: &Diff, max: usize) -> String {
+    let width = d.lines.iter().map(|l| l.number).max().unwrap_or(0);
+    let width = width.to_string().len();
+    let mut out = String::new();
+    for (i, l) in d.lines.iter().take(max).enumerate() {
+        let body = text::printable(&l.text);
+        let body = text::clip(&body, 240);
+        let line = match l.kind {
+            LineKind::Hunk if i == 0 => continue,
+            LineKind::Hunk => style.dim(&format!("    {:>width$}", "⋮")),
+            LineKind::Context => style.dim(&format!("    {:>width$}   {body}", l.number)),
+            LineKind::Removed => style.red(&format!("    {:>width$} - {body}", l.number)),
+            LineKind::Added => style.green(&format!("    {:>width$} + {body}", l.number)),
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if d.lines.len() > max {
+        let more = d.lines.len() - max;
+        out.push_str(&style.yellow(&format!("    … {more} more diff lines not shown\n")));
+    }
+    out
+}
+
+/// What an `edit` or `write` waiting for approval would change.
+fn proposed_diff(ws: &Workspace, tool: &str, args: &Value) -> Option<Diff> {
+    let s = |k: &str| args.get(k).and_then(Value::as_str);
+    let real = ws.resolve(s("path")?).ok()?;
+    let current = fileio::display_text(ws, &real, 1024 * 1024);
+    match tool {
+        "write" if current.is_none() && real.exists() => None,
+        "write" => Some(diff(current.as_deref().unwrap_or(""), s("content")?)),
+        "edit" => {
+            let (old, new) = (s("old")?, s("new")?);
+            let current = current?.replace("\r\n", "\n");
+            let old = old.replace("\r\n", "\n");
+            // An edit that won't match exactly once will be refused anyway.
+            (!old.is_empty() && current.matches(&old).count() == 1)
+                .then(|| diff(&current, &current.replacen(&old, new, 1)))
+        }
+        _ => None,
+    }
 }
 
 fn result_summary(out: &ToolOutput) -> String {
-    let first = out.text.lines().next().unwrap_or("");
+    let first = text::printable(out.text.lines().next().unwrap_or(""));
+    let first = first.as_ref();
     let lines = out.text.lines().count();
     if out.ok {
         format!("ok · {} line(s) · {}", lines, text::clip(first, 80))
@@ -404,7 +456,10 @@ fn parse_approval(line: &str, rules: Option<Vec<Vec<String>>>) -> Approval {
     }
 }
 
-fn tty_approver(rules: Arc<Mutex<CommandRules>>) -> crate::permissions::Approver {
+fn tty_approver(
+    ws: Option<Workspace>,
+    rules: Arc<Mutex<CommandRules>>,
+) -> crate::permissions::Approver {
     let style = Style::new();
     Box::new(move |cap, tool, args| {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
@@ -416,6 +471,14 @@ fn tty_approver(rules: Arc<Mutex<CommandRules>>) -> crate::permissions::Approver
                 text::clip(&serde_json::to_string(args).unwrap_or_default(), 400)
             ),
         };
+        if cap == Capability::Write
+            && let Some(ws) = &ws
+        {
+            match proposed_diff(ws, tool, args) {
+                Some(d) => eprint!("{}", render_diff(&style, &d, DIFF_LINES_APPROVAL)),
+                None => eprintln!("{}", style.yellow("    (no preview of this change)")),
+            }
+        }
         let offer = (cap == Capability::Exec)
             .then(|| {
                 let rules = rules.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,7 +548,7 @@ fn build_agent(
     }
     if approver_available() {
         let rules = perms.shared_rules();
-        perms = perms.with_approver(tty_approver(rules));
+        perms = perms.with_approver(tty_approver(Workspace::new(&workspace).ok(), rules));
     }
     let instructions = load_instructions(&workspace, s);
     if interactive_ui && !instructions.is_empty() {
@@ -555,6 +618,27 @@ fn build_agent(
                         style.dim(&format!("  → {}", tool_summary(name, args)))
                     );
                 }
+                UiEvent::FileChanged {
+                    path,
+                    created,
+                    diff,
+                } => {
+                    let what = if created { "created" } else { "changed" };
+                    let head = match diff {
+                        Some(d) if d.lines.is_empty() => format!("    {path}: no visible change"),
+                        Some(d) => format!("    {what} {path} (+{} -{})", d.added, d.removed),
+                        None => format!("    {what} {path}"),
+                    };
+                    eprintln!("{}", style.dim(&text::printable(&head)));
+                    if let Some(d) = diff {
+                        eprint!("{}", render_diff(&style, d, DIFF_LINES));
+                    }
+                }
+                // The change itself was just shown.
+                UiEvent::ToolEnd {
+                    name: "edit" | "write",
+                    output,
+                } if output.ok => {}
                 UiEvent::ToolEnd { output, .. } => {
                     let line = format!("    {}", result_summary(output));
                     eprintln!(
@@ -1432,6 +1516,34 @@ mod tests {
 
     fn args(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn proposed_changes_are_shown_before_they_happen() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let style = Style { color: false };
+        let show = |tool: &str, args: Value| {
+            proposed_diff(&ws, tool, &args).map(|d| render_diff(&style, &d, 10))
+        };
+        let edit = show(
+            "edit",
+            json!({"path": "a.txt", "old": "two", "new": "2\u{1b}[2J"}),
+        );
+        assert_eq!(
+            edit.unwrap(),
+            "    1   one\n    2 - two\n    2 + 2\\u{1b}[2J\n"
+        );
+        let write = show("write", json!({"path": "new.txt", "content": "x\n"}));
+        assert_eq!(write.unwrap(), "    1 + x\n");
+        assert_eq!(
+            show("edit", json!({"path": "a.txt", "old": "zz", "new": ""})),
+            None
+        );
+        assert_eq!(show("write", json!({"path": "../a", "content": ""})), None);
+        std::fs::write(dir.path().join("bin"), b"\0\0\x01").unwrap();
+        assert_eq!(show("write", json!({"path": "bin", "content": "x"})), None);
     }
 
     #[test]

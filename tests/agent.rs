@@ -1580,3 +1580,51 @@ fn tool_call_cut_off_by_max_tokens_is_not_replayed_as_invalid_json() {
     assert!(text.contains("not valid JSON"), "{text}");
     assert!(text.contains("output token limit"), "{text}");
 }
+
+#[test]
+fn front_ends_get_a_diff_for_each_file_change() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![
+            call(
+                "1",
+                "edit",
+                json!({"path": "a.txt", "old": "two", "new": "2"}),
+            ),
+            call("2", "write", json!({"path": "b.txt", "content": "x\ny\n"})),
+            call(
+                "3",
+                "edit",
+                json!({"path": "a.txt", "old": "nope", "new": "2"}),
+            ),
+        ]),
+        text_response("done"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    a.set_observer(Box::new(move |ev| {
+        if let UiEvent::FileChanged {
+            path,
+            created,
+            diff,
+        } = ev
+        {
+            let d = diff.unwrap();
+            s2.lock()
+                .unwrap()
+                .push((path.to_string(), created, d.added, d.removed));
+        }
+    }));
+    a.run("x");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("a.txt".into(), false, 1, 1), ("b.txt".into(), true, 2, 0)]
+    );
+}
