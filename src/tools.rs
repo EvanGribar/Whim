@@ -937,7 +937,7 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     if old.is_empty() {
         return ToolOutput::err(
             ErrorClass::InvalidArgs,
-            "error: non-empty 'old' string is required",
+            "error: 'old' must not be empty. To insert text, set 'old' to an existing line next to the spot and repeat that line in 'new'.",
         );
     }
     let real = match env.ws.resolve(raw) {
