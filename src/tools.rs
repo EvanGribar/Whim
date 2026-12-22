@@ -1040,30 +1040,174 @@ fn locate_edit(body: &[u8], old: &str, new: &str) -> Located {
     }
 }
 
-/// `current` after an edit, exactly as `edit` would write it, or `None` when
-/// `edit` would refuse.
-pub(crate) fn preview_edit(current: &str, old: &str, new: &str) -> Option<String> {
-    if old.is_empty() {
-        return None;
+/// One replacement asked of `edit`.
+struct Change<'a> {
+    old: &'a str,
+    new: &'a str,
+    /// Replace every match instead of requiring exactly one.
+    all: bool,
+}
+
+/// The replacements in the arguments of one `edit` call, in order.
+fn requested_changes(args: &Map<String, Value>) -> Result<Vec<Change<'_>>, ToolOutput> {
+    let bad = |m: String| ToolOutput::err(ErrorClass::InvalidArgs, format!("error: {m}"));
+    let mut objects = vec![args];
+    match args.get("more") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                objects.push(item.as_object().ok_or_else(|| {
+                    bad("each entry of 'more' must be an object with 'old' and 'new'".into())
+                })?);
+            }
+        }
+        Some(_) => {
+            return Err(bad(
+                "'more' must be a list of objects with 'old' and 'new'".into()
+            ));
+        }
     }
-    let l = locate_edit(current.as_bytes(), old, new);
-    let [pos] = l.hits[..] else { return None };
-    let mut out = current.as_bytes()[..pos].to_vec();
-    out.extend_from_slice(l.new.as_bytes());
-    out.extend_from_slice(&current.as_bytes()[pos + l.old_len..]);
-    Some(String::from_utf8_lossy(&out).into_owned())
+    let count = objects.len();
+    let mut changes = Vec::with_capacity(count);
+    for (i, o) in objects.into_iter().enumerate() {
+        let change = req_str(o, "old").and_then(|old| {
+            let (new, all) = (req_str(o, "new")?, opt_bool(o, "all")?);
+            if old.is_empty() {
+                return Err(bad("'old' must not be empty. To insert text, set 'old' to an existing line next to the spot and repeat that line in 'new'.".into()));
+            }
+            Ok(Change { old, new, all })
+        });
+        changes.push(change.map_err(|e| in_edit(e, i, count))?);
+    }
+    Ok(changes)
+}
+
+/// Say which of several edits an error is about, and that none was made.
+fn in_edit(mut e: ToolOutput, index: usize, count: usize) -> ToolOutput {
+    if count > 1 {
+        let text = e.text.trim_start_matches("error: ");
+        e.text = format!(
+            "error: edit {} of {count} failed, so none was made: {text}",
+            index + 1
+        );
+    }
+    e
+}
+
+/// A change that was applied, for the report to the model.
+struct Applied {
+    /// Where the (first) replacement starts in the text as it is now.
+    pos: usize,
+    count: usize,
+    old_lines: String,
+    new_lines: String,
+    adjusted: bool,
+}
+
+/// Apply `changes` one after the other, each to the result of the previous one.
+/// The first that doesn't fit ends it, with its index and an error.
+fn apply_changes(
+    rel: &str,
+    body: &[u8],
+    changes: &[Change<'_>],
+    max_bytes: u64,
+) -> Result<(Vec<u8>, Vec<Applied>), (usize, ToolOutput)> {
+    let mut body = body.to_vec();
+    let mut applied: Vec<Applied> = Vec::with_capacity(changes.len());
+    for (i, c) in changes.iter().enumerate() {
+        let l = locate_edit(&body, c.old, c.new);
+        if l.hits.is_empty() || (l.hits.len() > 1 && !c.all) {
+            return Err((i, edit_refused(rel, &body, c, &l.hits)));
+        }
+        let grown = l.new.len().saturating_sub(l.old_len) as u64 * l.hits.len() as u64;
+        if body.len() as u64 + grown > max_bytes {
+            return Err((
+                i,
+                ToolOutput::err(
+                    ErrorClass::TooLarge,
+                    format!("error: edited {rel} would exceed the size limit"),
+                ),
+            ));
+        }
+        let mut updated = Vec::with_capacity(body.len() + grown as usize);
+        let mut from = 0;
+        for &pos in &l.hits {
+            updated.extend_from_slice(&body[from..pos]);
+            updated.extend_from_slice(l.new.as_bytes());
+            from = pos + l.old_len;
+        }
+        updated.extend_from_slice(&body[from..]);
+
+        // Earlier changes further down have moved.
+        for a in &mut applied {
+            let before = l.hits.iter().filter(|&&p| p < a.pos).count();
+            a.pos = (a.pos + before * l.new.len()).saturating_sub(before * l.old_len);
+        }
+        let pos = l.hits[0];
+        applied.push(Applied {
+            pos,
+            count: l.hits.len(),
+            old_lines: whole_lines(&body, pos, pos + l.old_len),
+            new_lines: whole_lines(&updated, pos, pos + l.new.len()),
+            adjusted: l.adjusted,
+        });
+        body = updated;
+    }
+    Ok((body, applied))
+}
+
+/// The lines that `from..to` touches.
+fn whole_lines(buf: &[u8], from: usize, to: usize) -> String {
+    let start = buf[..from]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let end = buf[to..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(buf.len(), |i| to + i);
+    String::from_utf8_lossy(&buf[start..end]).replace('\r', "")
+}
+
+/// Why `old` can't be replaced, and what to do about it.
+fn edit_refused(rel: &str, body: &[u8], c: &Change<'_>, hits: &[usize]) -> ToolOutput {
+    if hits.is_empty() {
+        let mut msg = format!("error: 'old' not found in {rel}.");
+        match best_edit_match(&String::from_utf8_lossy(body), c.old) {
+            Some((line, snippet, ratio)) => msg.push_str(&format!(
+                " Closest region (~{}% similar) near L{line}:\n{snippet}\nCopy the exact text (including indentation) and retry.",
+                (ratio * 100.0) as u32
+            )),
+            None => msg.push_str(" Read the file to verify the exact lines before retrying."),
+        }
+        return ToolOutput::err(ErrorClass::EditMiss, msg);
+    }
+    let lines: Vec<String> = hits
+        .iter()
+        .take(5)
+        .map(|&p| format!("L{}", line_of(body, p)))
+        .collect();
+    ToolOutput::err(
+        ErrorClass::EditAmbiguous,
+        format!(
+            "error: 'old' matched {} locations in {rel} ({}). Add the line before or after it to both 'old' and 'new' so it matches once, or set all: true to replace every one.",
+            hits.len(),
+            lines.join(", ")
+        ),
+    )
+}
+
+/// `current` after an `edit` with these arguments, exactly as it would be
+/// written, or `None` when the edit would be refused.
+pub(crate) fn preview_edit(current: &str, args: &Value) -> Option<String> {
+    let changes = requested_changes(args.as_object()?).ok()?;
+    let (body, _) = apply_changes("", current.as_bytes(), &changes, u64::MAX).ok()?;
+    Some(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let raw = tri!(req_str(args, "path"));
-    let old = tri!(req_str(args, "old"));
-    let new = tri!(req_str(args, "new"));
-    if old.is_empty() {
-        return ToolOutput::err(
-            ErrorClass::InvalidArgs,
-            "error: 'old' must not be empty. To insert text, set 'old' to an existing line next to the spot and repeat that line in 'new'.",
-        );
-    }
+    let changes = tri!(requested_changes(args));
     let real = match env.ws.resolve(raw) {
         Ok(p) => p,
         Err(e) => return path_err(e),
@@ -1093,74 +1237,13 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
         Ok(tb) => tb,
         Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: cannot edit {rel}: {e}")),
     };
-    let Located {
-        hits,
-        old_len,
-        new: new_s,
-        adjusted,
-    } = locate_edit(&tb.body, old, new);
-    let note = if adjusted {
-        " (indentation adjusted to match the file)"
-    } else {
-        ""
-    };
-
-    if hits.is_empty() {
-        let lossy = String::from_utf8_lossy(&tb.body);
-        let mut msg = format!("error: 'old' not found in {rel}.");
-        match best_edit_match(&lossy, old) {
-            Some((line, snippet, ratio)) => msg.push_str(&format!(
-                " Closest region (~{}% similar) near L{line}:\n{snippet}\nCopy the exact text (including indentation) and retry.",
-                (ratio * 100.0) as u32
-            )),
-            None => msg.push_str(" Read the file to verify the exact lines before retrying."),
+    let applied = match apply_changes(&rel, &tb.body, &changes, env.limits.max_edit_bytes) {
+        Ok((body, applied)) => {
+            tb.body = body;
+            applied
         }
-        return ToolOutput::err(ErrorClass::EditMiss, msg);
-    }
-    if hits.len() > 1 {
-        let lines: Vec<String> = hits
-            .iter()
-            .take(5)
-            .map(|&p| format!("L{}", line_of(&tb.body, p)))
-            .collect();
-        return ToolOutput::err(
-            ErrorClass::EditAmbiguous,
-            format!(
-                "error: 'old' matched {} locations in {rel} ({}). Add the line before or after it to both 'old' and 'new' so it matches once.",
-                hits.len(),
-                lines.join(", ")
-            ),
-        );
-    }
-
-    let pos = hits[0];
-    let line_start = tb.body[..pos]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1);
-    let line_end = |buf: &[u8], from: usize| {
-        buf[from..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(buf.len(), |i| from + i)
+        Err((i, e)) => return in_edit(e, i, changes.len()),
     };
-    let old_lines =
-        String::from_utf8_lossy(&tb.body[line_start..line_end(&tb.body, pos + old_len)])
-            .replace('\r', "");
-    let mut updated = Vec::with_capacity(tb.body.len() + new_s.len());
-    updated.extend_from_slice(&tb.body[..pos]);
-    updated.extend_from_slice(new_s.as_bytes());
-    updated.extend_from_slice(&tb.body[pos + old_len..]);
-    if updated.len() as u64 > env.limits.max_edit_bytes {
-        return ToolOutput::err(
-            ErrorClass::TooLarge,
-            format!("error: edited {rel} would exceed the size limit"),
-        );
-    }
-    let new_lines =
-        String::from_utf8_lossy(&updated[line_start..line_end(&updated, pos + new_s.len())])
-            .replace('\r', "");
-    tb.body = updated;
     let bytes = match tb.encode() {
         Ok(b) => b,
         Err(e) => return ToolOutput::err(ErrorClass::Io, format!("error: {e}")),
@@ -1168,12 +1251,22 @@ fn handle_edit(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     if let Err(e) = fileio::atomic_write(env.ws, &real, &bytes) {
         return path_err(e);
     }
-    let line = line_of(&tb.body, pos);
-    ToolOutput::ok(format!(
-        "edited {rel}{note}\n{}",
-        edit_preview(&rel, line, &old_lines, &new_lines)
-    ))
-    .mutated()
+    let mut text = format!("edited {rel}");
+    if applied.len() > 1 {
+        text.push_str(&format!(" ({} edits)", applied.len()));
+    }
+    if applied.iter().any(|a| a.adjusted) {
+        text.push_str(" (indentation adjusted to match the file)");
+    }
+    for a in &applied {
+        let line = line_of(&tb.body, a.pos.min(tb.body.len()));
+        text.push('\n');
+        text.push_str(&edit_preview(&rel, line, &a.old_lines, &a.new_lines));
+        if a.count > 1 {
+            text.push_str(&format!("\n(and {} more like this)", a.count - 1));
+        }
+    }
+    ToolOutput::ok(text).mutated()
 }
 
 // ---------- write ----------
@@ -1650,9 +1743,9 @@ pub fn default_registry() -> ToolRegistry {
         },
         ToolSpec {
             name: "edit",
-            description: "Replace exact unique text in a file. To insert, repeat an existing line in old and new.",
+            description: "Replace exact unique text in a file. To insert, repeat an existing line in old and new. all: replace every match. more: further edits to the same file.",
             parameters: path_obj(
-                json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}),
+                json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "all": {"type": "boolean"}, "more": {"type": "array", "items": path_obj(json!({"old": {"type": "string"}, "new": {"type": "string"}}), &["old", "new"])}}),
                 &["path", "old", "new"],
             ),
             capability: Some(Capability::Write),

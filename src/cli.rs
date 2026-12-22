@@ -361,7 +361,14 @@ fn tool_summary(name: &str, args: &Value) -> String {
             };
             format!("read {}{range}", s("path"))
         }
-        "edit" => format!("edit {}", s("path")),
+        "edit" => match args
+            .get("more")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+        {
+            0 => format!("edit {}", s("path")),
+            n => format!("edit {} ({} places)", s("path"), n + 1),
+        },
         "write" => format!("write {} ({} bytes)", s("path"), s("content").len()),
         "find" => {
             let mut parts = vec!["find".to_string()];
@@ -421,7 +428,7 @@ fn proposed_diff(ws: &Workspace, tool: &str, args: &Value) -> Option<Diff> {
         "write" => Some(diff(current.as_deref().unwrap_or(""), s("content")?)),
         "edit" => {
             let current = current?;
-            preview_edit(&current, s("old")?, s("new")?).map(|new| diff(&current, &new))
+            preview_edit(&current, args).map(|new| diff(&current, &new))
         }
         _ => None,
     }
@@ -1638,6 +1645,13 @@ mod tests {
             json!({"path": "b.py", "old": "a()\nb()", "new": "c()\nb()"}),
         );
         assert!(edit.unwrap().contains("+     c()"));
+        let args = json!({"path": "b.py", "old": "a()", "new": "c()", "more": [{"old": "b()", "new": "d()"}]});
+        assert_eq!(tool_summary("edit", &args), "edit b.py (2 places)");
+        let edit = show("edit", args).unwrap();
+        assert!(
+            edit.contains("+     c()") && edit.contains("+     d()"),
+            "{edit}"
+        );
         let write = show("write", json!({"path": "new.txt", "content": "x\n"}));
         assert_eq!(write.unwrap(), "    1 + x\n");
         assert_eq!(

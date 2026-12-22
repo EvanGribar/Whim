@@ -156,7 +156,73 @@ fn edit_miss_and_ambiguous_are_actionable() {
         json!({"path": "dup.py", "old": "x = 1", "new": "x = 2"}),
     );
     assert_eq!(a.error_class, ErrorClass::EditAmbiguous);
-    assert!(a.text.contains("L1") && a.text.contains("L3"));
+    assert!(a.text.contains("L1") && a.text.contains("L3") && a.text.contains("all: true"));
+}
+
+#[test]
+fn several_edits_to_a_file_are_made_together_or_not_at_all() {
+    let mut fx = Fx::new();
+    let body = "import a\n\ndef f():\n    return a.x\n\ndef g():\n    return a.x\n";
+    fs::write(fx.path("m.py"), body).unwrap();
+    let r = fx.run(
+        "edit",
+        json!({"path": "m.py", "old": "def g():\n    return a.x", "new": "def g():\n    return b.y", "more": [
+            {"old": "import a\n", "new": "import a\nimport b\n"},
+            // Matches only because the first edit changed the other one.
+            {"old": "return a.x", "new": "return a.z"},
+        ]}),
+    );
+    assert!(r.ok && r.mutated, "{}", r.text);
+    assert!(r.text.starts_with("edited m.py (3 edits)\n"), "{}", r.text);
+    // Lines are those of the finished file: the import moved g down.
+    assert!(r.text.contains("@@ m.py L7 @@\n-def g():"), "{}", r.text);
+    let edited = "import a\nimport b\n\ndef f():\n    return a.z\n\ndef g():\n    return b.y\n";
+    assert_eq!(fs::read_to_string(fx.path("m.py")).unwrap(), edited);
+
+    let r = fx.run(
+        "edit",
+        json!({"path": "m.py", "old": "import b\n", "new": "", "more": [{"old": "nope()", "new": ""}]}),
+    );
+    assert_eq!(r.error_class, ErrorClass::EditMiss);
+    assert!(
+        r.text
+            .starts_with("error: edit 2 of 2 failed, so none was made: 'old' not found"),
+        "{}",
+        r.text
+    );
+    for more in [
+        json!("x"),
+        json!(["x"]),
+        json!([{"old": "import a"}]),
+        json!([{"old": "", "new": "x"}]),
+    ] {
+        let args = json!({"path": "m.py", "old": "import b\n", "new": "", "more": more});
+        let r = fx.run("edit", args);
+        assert_eq!(r.error_class, ErrorClass::InvalidArgs, "{}", r.text);
+    }
+    assert_eq!(fs::read_to_string(fx.path("m.py")).unwrap(), edited);
+}
+
+#[test]
+fn edit_can_replace_every_match() {
+    let mut fx = Fx::new();
+    let mut edit = |body: &str, args: serde_json::Value| {
+        fs::write(fx.path("a.txt"), body).unwrap();
+        let mut full = json!({"path": "a.txt", "all": true});
+        full.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let r = fx.run("edit", full);
+        (r.text, fs::read_to_string(fx.path("a.txt")).unwrap())
+    };
+    let (text, after) = edit("n = 1\r\nm = n\r\n", json!({"old": "n", "new": "num"}));
+    assert_eq!(after, "num = 1\r\nm = num\r\n");
+    assert!(text.contains("(and 1 more like this)"), "{text}");
+    // Matches that could overlap, and a single match.
+    assert_eq!(edit("aaaaa", json!({"old": "aa", "new": "b"})).1, "bba");
+    assert_eq!(edit("abc", json!({"old": "b", "new": ""})).1, "ac");
+    let (text, after) = edit("abc", json!({"old": "x", "new": ""}));
+    assert!(text.contains("not found") && after == "abc", "{text}");
 }
 
 #[test]
