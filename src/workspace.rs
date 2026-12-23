@@ -196,7 +196,7 @@ impl Workspace {
 }
 
 #[cfg(unix)]
-fn open_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .read(true)
@@ -205,7 +205,7 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     // Open the link itself rather than its target, then refuse it if it is one.
@@ -220,11 +220,21 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow(path: &Path) -> io::Result<File> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(io::Error::other("refusing to follow symlink"));
     }
     File::open(path)
+}
+
+/// Open a regular file without following symlinks and without blocking on FIFOs.
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let file = open_nofollow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    clear_nonblocking(&file);
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -280,7 +290,7 @@ pub fn file_id(_file: &File) -> io::Result<(u64, u64)> {
 
 /// True when `path` currently refers to the same file as the open `file`.
 fn same_file(file: &File, path: &Path) -> bool {
-    match (file_id(file), File::open(path).and_then(|f| file_id(&f))) {
+    match (file_id(file), open_nofollow(path).and_then(|f| file_id(&f))) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -377,5 +387,30 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let real = w.resolve("pipe").unwrap();
         assert!(matches!(w.open_file(&real), Err(PathError::NotRegular(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_file_rejects_symlinks_and_fifos_without_blocking() {
+        let (_d, w) = ws();
+        let target = w.root().join("a.txt");
+        fs::write(&target, "hello").unwrap();
+        let file = File::open(&target).unwrap();
+
+        let link = w.root().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            !same_file(&file, &link),
+            "same_file must not follow symlinks"
+        );
+
+        let fifo = w.root().join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid C string path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(
+            !same_file(&file, &fifo),
+            "same_file must reject FIFOs without blocking"
+        );
     }
 }
