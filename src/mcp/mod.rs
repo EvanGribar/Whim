@@ -201,6 +201,9 @@ fn parameters_of(tool: &Value) -> Value {
     if let Some(m) = schema.as_object_mut() {
         m.remove("$schema");
         m.entry("type").or_insert(json!("object"));
+        if m.get("type").and_then(Value::as_str) == Some("object") {
+            m.entry("properties").or_insert_with(|| json!({}));
+        }
     }
     schema
 }
@@ -570,9 +573,13 @@ fn start_one(
     let deadline = Instant::now() + cfg.startup_timeout;
     let server = Arc::new(Server::new(cfg, workspace));
     let client = server.client(cancel).map_err(|e| e.to_string())?;
-    let tools = client
-        .list_tools_cancellable(deadline, cancel)
-        .map_err(|e| format!("tools/list: {e}"))?;
+    let tools = if client.has_tools() {
+        client
+            .list_tools_cancellable(deadline, cancel)
+            .map_err(|e| format!("tools/list: {e}"))?
+    } else {
+        Vec::new()
+    };
     let (tools, skipped) = map_tools(&server.cfg, &tools);
     Ok(Connected {
         protocol: client.protocol(),
@@ -692,8 +699,18 @@ mod tests {
             json!({"type": "object", "properties": {}})
         );
         assert_eq!(ok[0].description, "[gh] A tool");
-        assert_eq!(ok[1].parameters["type"], "object");
+        assert_eq!(
+            ok[1].parameters,
+            json!({"type": "object", "properties": {}})
+        );
         assert_eq!(skipped.len(), 2);
+        // Zero-argument object schema without "properties" gets normalized.
+        let zero_arg = vec![json!({"name": "ping", "inputSchema": {"type": "object"}})];
+        let (mapped, _) = map_tools(&c, &zero_arg);
+        assert_eq!(
+            mapped[0].parameters,
+            json!({"type": "object", "properties": {}})
+        );
         c.tools = Some(vec!["b".into()]);
         assert_eq!(map_tools(&c, &tools).0.len(), 1);
     }
