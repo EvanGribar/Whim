@@ -42,6 +42,9 @@ pub fn estimate_schema_tokens(schemas: &[serde_json::Value]) -> usize {
     }
 }
 
+/// Maximum bytes per line returned by [`ObservationStore::read_range`].
+const OBS_READ_LINE_MAX: usize = 2000;
+
 /// True when `id` has the exact shape `obs_` + 4..=9 ASCII digits.
 pub fn valid_obs_id(id: &str) -> bool {
     match id.strip_prefix("obs_") {
@@ -162,7 +165,7 @@ impl ObservationStore {
         let mut total = 0usize;
         let mut push = |n: usize, line: &str| {
             if n >= start && n <= end {
-                out.push(format!("{n}: {}", text::clip(line, 2000)));
+                out.push(format!("{n}: {}", text::clip(line, OBS_READ_LINE_MAX)));
             }
         };
         match &self.dir {
@@ -456,12 +459,19 @@ fn align_cutoff(messages: &[Message], mut cutoff: usize) -> usize {
     cutoff
 }
 
-/// Index of the last assistant message that made tool calls (or the end).
+/// Index of the active trailing tool step (an assistant message with tool calls
+/// followed only by zero or more tool results at the end), or `messages.len()`
+/// when the conversation does not end in an active tool step.
 fn last_step_start(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .rposition(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
-        .unwrap_or(messages.len())
+    let mut i = messages.len();
+    while i > 0 && messages[i - 1].role == Role::Tool {
+        i -= 1;
+    }
+    if i > 0 && is_step(&messages[i - 1]) {
+        i - 1
+    } else {
+        messages.len()
+    }
 }
 
 fn first_user(messages: &[Message]) -> usize {
@@ -490,6 +500,108 @@ fn drop_reasoning(
     n
 }
 
+/// Extract the `obs_NNNN` ID from a preview produced by [`ObservationStore::maybe_spill`].
+fn spilled_obs_id(content: &str) -> Option<&str> {
+    for line in content.lines() {
+        let Some(inner) = line
+            .strip_prefix("...[")
+            .and_then(|s| s.strip_suffix(" for lines]..."))
+        else {
+            continue;
+        };
+        let Some((omitted, rest)) = inner.split_once(" bytes spilled -> ") else {
+            continue;
+        };
+        if omitted.is_empty() || !omitted.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some((id1, id2)) = rest.split_once("; `read` path=") else {
+            continue;
+        };
+        if id1 == id2 && valid_obs_id(id1) {
+            return Some(id1);
+        }
+    }
+    None
+}
+
+/// Append `line` to `out`, wrapping on UTF-8 character boundaries so every
+/// emitted line is at most `max_bytes` bytes (excluding the trailing `\n`).
+fn push_wrapped_line(out: &mut String, mut line: &str, max_bytes: usize) {
+    if line.is_empty() {
+        out.push('\n');
+        return;
+    }
+    while !line.is_empty() {
+        if line.len() <= max_bytes {
+            out.push_str(line);
+            out.push('\n');
+            break;
+        }
+        let mut cut = text::floor_boundary(line, max_bytes);
+        if cut == 0 {
+            cut = line.chars().next().map_or(line.len(), char::len_utf8);
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+        line = &line[cut..];
+    }
+}
+
+/// Append `text` to `out` with `prefix` on its first line, wrapping every line
+/// to at most `max_bytes` bytes.
+fn push_prefixed_wrapped(out: &mut String, prefix: &str, text: &str, max_bytes: usize) {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    if prefix.is_empty() {
+        push_wrapped_line(out, first, max_bytes);
+    } else {
+        let mut combined = String::with_capacity(prefix.len() + first.len());
+        combined.push_str(prefix);
+        combined.push_str(first);
+        push_wrapped_line(out, &combined, max_bytes);
+    }
+    for line in lines {
+        push_wrapped_line(out, line, max_bytes);
+    }
+}
+
+/// Format JSON tool arguments into unescaped multi-line text whose lines each
+/// fit within [`OBS_READ_LINE_MAX`] bytes so [`ObservationStore::read_range`]
+/// retrieves them losslessly.
+fn format_arguments_for_store(args: &str) -> String {
+    let mut out = String::new();
+    match serde_json::from_str::<serde_json::Value>(args) {
+        Ok(serde_json::Value::Object(map)) if !map.is_empty() => {
+            for (k, v) in map {
+                let prefix = format!("{k}: ");
+                match v {
+                    serde_json::Value::String(s) => {
+                        push_prefixed_wrapped(&mut out, &prefix, &s, OBS_READ_LINE_MAX);
+                    }
+                    other => {
+                        let rendered = serde_json::to_string_pretty(&other)
+                            .unwrap_or_else(|_| other.to_string());
+                        push_prefixed_wrapped(&mut out, &prefix, &rendered, OBS_READ_LINE_MAX);
+                    }
+                }
+            }
+        }
+        Ok(serde_json::Value::String(s)) => {
+            push_prefixed_wrapped(&mut out, "", &s, OBS_READ_LINE_MAX);
+        }
+        Ok(other) => {
+            let rendered =
+                serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string());
+            push_prefixed_wrapped(&mut out, "", &rendered, OBS_READ_LINE_MAX);
+        }
+        Err(_) => {
+            push_prefixed_wrapped(&mut out, "", args, OBS_READ_LINE_MAX);
+        }
+    }
+    out
+}
+
 fn compact_outputs(
     messages: &mut [Message],
     cutoff: usize,
@@ -513,9 +625,15 @@ fn compact_outputs(
             continue;
         }
         let first_line = text::clip(content.lines().next().unwrap_or(""), 120);
-        let reference = match obs.store(content) {
-            Ok(id) => format!("; full text: read path={id}"),
-            Err(_) => String::new(),
+        let existing_id = spilled_obs_id(content)
+            .filter(|id| obs.known.contains(*id))
+            .map(str::to_string);
+        let reference = match existing_id {
+            Some(id) => format!("; full text: read path={id}"),
+            None => match obs.store(content) {
+                Ok(id) => format!("; full text: read path={id}"),
+                Err(_) => String::new(),
+            },
         };
         let stub = format!(
             "[compacted] {first_line} ({} bytes{reference})",
@@ -588,7 +706,8 @@ fn compact_arguments(
             if args.len() <= 300 || stub_arguments(args, None).is_none() {
                 continue;
             }
-            let id = obs.store(args).ok();
+            let formatted = format_arguments_for_store(args);
+            let id = obs.store(&formatted).ok();
             let Some(new) = stub_arguments(args, id.as_deref()) else {
                 continue;
             };
@@ -707,13 +826,15 @@ fn elision_note(removed: &[Message], obs: &mut ObservationStore) -> String {
         match m.role {
             Role::Assistant => {
                 if let Some(c) = m.content.as_deref().filter(|c| !c.trim().is_empty()) {
-                    record.push_str(&format!("assistant: {c}\n"));
+                    push_prefixed_wrapped(&mut record, "assistant: ", c, OBS_READ_LINE_MAX);
                 }
                 for tc in &m.tool_calls {
-                    record.push_str(&format!(
-                        "call {} {}: {}\n",
-                        tc.id, tc.function.name, tc.function.arguments
-                    ));
+                    push_wrapped_line(
+                        &mut record,
+                        &format!("call {} {}:", tc.id, tc.function.name),
+                        OBS_READ_LINE_MAX,
+                    );
+                    record.push_str(&format_arguments_for_store(&tc.function.arguments));
                     let result = removed
                         .iter()
                         .find(|r| r.role == Role::Tool && r.tool_call_id.as_deref() == Some(&tc.id))
@@ -721,11 +842,15 @@ fn elision_note(removed: &[Message], obs: &mut ObservationStore) -> String {
                     lines.push(step_line(&tc.function.name, &tc.function.arguments, result));
                 }
             }
-            Role::Tool => record.push_str(&format!(
-                "result {}: {}\n",
-                m.tool_call_id.as_deref().unwrap_or(""),
-                m.content.as_deref().unwrap_or("")
-            )),
+            Role::Tool => {
+                let prefix = format!("result {}: ", m.tool_call_id.as_deref().unwrap_or(""));
+                push_prefixed_wrapped(
+                    &mut record,
+                    &prefix,
+                    m.content.as_deref().unwrap_or(""),
+                    OBS_READ_LINE_MAX,
+                );
+            }
             _ => {}
         }
     }
@@ -1083,5 +1208,343 @@ mod tests {
         assert!(msgs[2].reasoning.is_none());
         assert!(msgs[12].reasoning.is_some());
         assert_eq!(rep.tokens_after, estimate_messages_tokens(&msgs));
+    }
+
+    #[test]
+    fn forced_compaction_compacts_finished_step_before_reply_and_user_turn() {
+        let mut obs = ObservationStore::new(None, 10_000);
+        let budget = ContextBudget {
+            max_tokens: 100_000,
+            keep_recent_messages: 50,
+            ..Default::default()
+        };
+        let mut msgs = long_session(1);
+        msgs.push(Message::assistant(Some("all done".into()), vec![]));
+        msgs.push(Message::user("follow-up question"));
+        let before = estimate_messages_tokens(&msgs);
+        let rep = budget.compact_to(&mut msgs, &[], &mut obs, 1.0, before / 3, false);
+        assert!(rep.changed(), "{rep:?}");
+        assert!(rep.tokens_after < before, "{rep:?}");
+        assert_valid(&msgs);
+        assert_eq!(
+            msgs.last().unwrap().content.as_deref(),
+            Some("follow-up question")
+        );
+    }
+
+    #[test]
+    fn forced_compaction_compacts_finished_step_before_trailing_reply() {
+        let mut obs = ObservationStore::new(None, 10_000);
+        let budget = ContextBudget {
+            max_tokens: 100_000,
+            keep_recent_messages: 50,
+            ..Default::default()
+        };
+        let mut msgs = long_session(1);
+        msgs.push(Message::assistant(Some("final answer".into()), vec![]));
+        let before = estimate_messages_tokens(&msgs);
+        let rep = budget.compact_to(&mut msgs, &[], &mut obs, 1.0, before / 3, false);
+        assert!(rep.changed(), "{rep:?}");
+        assert!(rep.tokens_after < before, "{rep:?}");
+        assert_valid(&msgs);
+        assert!(
+            msgs.last()
+                .unwrap()
+                .content
+                .as_deref()
+                .is_some_and(|c| c.ends_with("final answer"))
+        );
+    }
+
+    #[test]
+    fn last_step_start_protects_active_trailing_steps_and_handles_boundaries() {
+        // Boundary: empty slice.
+        assert_eq!(last_step_start(&[]), 0);
+        // Boundary: trailing orphan Role::Tool messages without a preceding tool call.
+        let orphans = vec![Message::tool("c0", "a"), Message::tool("c1", "b")];
+        assert_eq!(last_step_start(&orphans), orphans.len());
+        let user_then_tool = vec![Message::user("hi"), Message::tool("c0", "a")];
+        assert_eq!(last_step_start(&user_then_tool), user_then_tool.len());
+
+        // Active trailing step with pending tool_calls and zero Role::Tool results.
+        let pending = vec![
+            Message::system("sys"),
+            Message::user("task"),
+            Message::assistant(
+                None,
+                vec![call("c0", "read", serde_json::json!({"path": "a.rs"}))],
+            ),
+        ];
+        assert_eq!(last_step_start(&pending), 2);
+
+        // Active trailing step with multiple parallel Role::Tool results.
+        let mut parallel = vec![
+            Message::system("sys"),
+            Message::user("task"),
+            Message::assistant(
+                None,
+                vec![
+                    call("c0", "read", serde_json::json!({"path": "a.rs"})),
+                    call("c1", "read", serde_json::json!({"path": "b.rs"})),
+                ],
+            ),
+            Message::tool("c0", "a".repeat(1200)),
+            Message::tool("c1", "b".repeat(1200)),
+        ];
+        assert_eq!(last_step_start(&parallel), 2);
+        let mut obs = ObservationStore::new(None, 10_000);
+        let budget = ContextBudget {
+            max_tokens: 100_000,
+            keep_recent_messages: 50,
+            ..Default::default()
+        };
+        let rep = budget.compact_to(&mut parallel, &[], &mut obs, 1.0, 10, false);
+        assert!(!rep.changed(), "{rep:?}");
+        assert_eq!(parallel[3].content.as_deref().unwrap().len(), 1200);
+        assert_eq!(parallel[4].content.as_deref().unwrap().len(), 1200);
+        assert_valid(&parallel);
+    }
+
+    /// Helper: strip the `[{id} L...]` header and `N: ` line prefixes from `read_range` output.
+    fn read_all_lines(obs: &ObservationStore, id: &str) -> Vec<String> {
+        let out = obs.read_range(id, 1, 100_000);
+        assert!(out.ok, "read_range failed: {}", out.text);
+        out.text
+            .lines()
+            .skip(1)
+            .map(|l| l.split_once(": ").map_or(l, |(_, body)| body).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn compacted_large_arguments_read_back_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = [
+            ObservationStore::new(None, 10_000),
+            ObservationStore::new(Some(dir.path().join("obs")), 10_000),
+        ];
+        let payload = format!("{}END_MARKER_5K", "a".repeat(5200));
+        for mut obs in stores {
+            let mut msgs = vec![
+                Message::system("sys"),
+                Message::user("write big file"),
+                Message::assistant(
+                    None,
+                    vec![call(
+                        "c0",
+                        "write_file",
+                        serde_json::json!({"path": "big.txt", "content": payload}),
+                    )],
+                ),
+                Message::tool("c0", "ok"),
+                Message::assistant(Some("done".into()), vec![]),
+            ];
+            let budget = ContextBudget {
+                max_tokens: 100_000,
+                keep_recent_messages: 50,
+                ..Default::default()
+            };
+            let rep = budget.compact_to(&mut msgs, &[], &mut obs, 1.0, 200, false);
+            assert!(rep.arguments > 0, "{rep:?}");
+            let stubbed = &msgs[2].tool_calls[0].function.arguments;
+            let v: serde_json::Value = serde_json::from_str(stubbed).unwrap();
+            let id = v["content"]
+                .as_str()
+                .unwrap()
+                .split("read path=")
+                .nth(1)
+                .unwrap()
+                .trim_end_matches(']');
+            let lines = read_all_lines(&obs, id);
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| !l.ends_with("...") && l.len() <= OBS_READ_LINE_MAX),
+                "unexpected truncation in {lines:?}"
+            );
+            let reconstructed: String = lines
+                .iter()
+                .take_while(|l| !l.starts_with("path: "))
+                .enumerate()
+                .map(|(i, l)| {
+                    if i == 0 {
+                        l.strip_prefix("content: ").unwrap_or(l)
+                    } else {
+                        l.as_str()
+                    }
+                })
+                .collect();
+            assert_eq!(reconstructed, payload);
+            assert!(lines.iter().any(|l| l == "path: big.txt"));
+
+            // Also verify invalid JSON and non-object JSON > 5,000 bytes wrap losslessly.
+            let raw_invalid = format!("not-json-{}TAIL", "q".repeat(5100));
+            let inv_id = obs
+                .store(&format_arguments_for_store(&raw_invalid))
+                .unwrap();
+            let inv_lines = read_all_lines(&obs, &inv_id);
+            assert!(inv_lines.iter().all(|l| !l.ends_with("...")));
+            assert_eq!(inv_lines.concat(), raw_invalid);
+
+            let arr_json = serde_json::json!([format!("{}ARR_END", "r".repeat(5100))]).to_string();
+            let arr_id = obs.store(&format_arguments_for_store(&arr_json)).unwrap();
+            let arr_lines = read_all_lines(&obs, &arr_id);
+            assert!(arr_lines.iter().all(|l| !l.ends_with("...")));
+            assert!(arr_lines.concat().contains("ARR_END"));
+        }
+    }
+
+    #[test]
+    fn elision_note_large_uncompacted_tool_call_reads_back_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = [
+            ObservationStore::new(None, 10_000),
+            ObservationStore::new(Some(dir.path().join("obs")), 10_000),
+        ];
+        let assistant_long = format!("{}ASST_END", "m".repeat(5100));
+        let arg_long = format!("{}ARG_END", "n".repeat(5200));
+        let tool_long = format!("{}TOOL_END", "p".repeat(5300));
+        let removed = vec![
+            Message::assistant(
+                Some(assistant_long.clone()),
+                vec![call(
+                    "c0",
+                    "write_file",
+                    serde_json::json!({"path": "out.txt", "content": arg_long}),
+                )],
+            ),
+            Message::tool("c0", tool_long.clone()),
+        ];
+        for mut obs in stores {
+            let note = elision_note(&removed, &mut obs);
+            let id = note
+                .split("read path=")
+                .nth(1)
+                .unwrap()
+                .split('.')
+                .next()
+                .unwrap();
+            let lines = read_all_lines(&obs, id);
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| !l.ends_with("...") && l.len() <= OBS_READ_LINE_MAX)
+            );
+            let joined = lines.concat();
+            assert!(joined.contains("call c0 write_file:"));
+            assert!(joined.contains(&assistant_long));
+            assert!(joined.contains(&arg_long));
+            assert!(joined.contains(&tool_long));
+        }
+    }
+
+    #[test]
+    fn wrapping_multibyte_utf8_across_boundary_is_lossless() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = [
+            ObservationStore::new(None, 10_000),
+            ObservationStore::new(Some(dir.path().join("obs")), 10_000),
+        ];
+        // "content: " is 9 bytes; 1990 'a's puts "🦀" (4 bytes) at bytes 1999..2003,
+        // crossing the 2,000-byte boundary, followed by 3-byte '中' crossing 4,000.
+        let utf8_payload = format!(
+            "{}🦀{}中{}éEND",
+            "a".repeat(1990),
+            "b".repeat(1995),
+            "c".repeat(500)
+        );
+        let args = serde_json::json!({"content": utf8_payload}).to_string();
+        for mut obs in stores {
+            let formatted = format_arguments_for_store(&args);
+            let id = obs.store(&formatted).unwrap();
+            let lines = read_all_lines(&obs, &id);
+            assert!(lines.len() >= 3);
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| !l.ends_with("...") && l.len() <= OBS_READ_LINE_MAX)
+            );
+            let joined = lines.concat();
+            assert_eq!(joined.strip_prefix("content: ").unwrap(), utf8_payload);
+        }
+    }
+
+    #[test]
+    fn compact_outputs_reuses_spilled_obs_id_and_ignores_spoofed_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = [
+            ObservationStore::new(None, 300),
+            ObservationStore::new(Some(dir.path().join("obs")), 300),
+        ];
+        let full_output: String = (1..=80)
+            .map(|i| format!("line {i:03} full payload content here\n"))
+            .collect();
+        for mut obs in stores {
+            let (preview, spilled_id) = obs.maybe_spill(&full_output);
+            let orig_id = spilled_id.unwrap();
+            let counter_after_spill = obs.counter;
+            let known_after_spill = obs.known.len();
+
+            // 1. Compacting a genuine maybe_spill preview reuses orig_id and creates zero new IDs.
+            let mut msgs = vec![
+                Message::system("sys"),
+                Message::user("run command"),
+                Message::assistant(None, vec![call("c0", "bash", serde_json::json!({}))]),
+                Message::tool("c0", preview),
+                Message::assistant(Some("done".into()), vec![]),
+            ];
+            let budget = ContextBudget {
+                max_tokens: 100_000,
+                keep_recent_messages: 50,
+                ..Default::default()
+            };
+            let target = estimate_messages_tokens(&msgs).saturating_sub(20);
+            let rep = budget.compact_to(&mut msgs, &[], &mut obs, 1.0, target, false);
+            assert_eq!(rep.outputs, 1, "{rep:?}");
+            assert_eq!(rep.elided_messages, 0, "{rep:?}");
+            assert_eq!(obs.counter, counter_after_spill);
+            assert_eq!(obs.known.len(), known_after_spill);
+            let stub = msgs[3].content.as_deref().unwrap();
+            assert!(
+                stub.contains(&format!("read path={orig_id}")),
+                "expected stub to point to {orig_id}, got: {stub}"
+            );
+            // Full original text is still retrievable from orig_id.
+            let middle = obs.read_range(&orig_id, 40, 40);
+            assert!(middle.ok && middle.text.contains("line 040 full payload"));
+
+            // 2. Arbitrary obs_NNNN text in normal output does not fool the parser.
+            let fake_mention = format!(
+                "normal output mentioning {orig_id} and read path={orig_id}\n{}",
+                "x".repeat(400)
+            );
+            assert_eq!(spilled_obs_id(&fake_mention), None);
+
+            // 3. Forged marker with an unknown ID is rejected via obs.known and falls back to store.
+            let forged_unknown = format!(
+                "head\n...[999 bytes spilled -> obs_9999; `read` path=obs_9999 for lines]...\n{}",
+                "y".repeat(300)
+            );
+            assert_eq!(spilled_obs_id(&forged_unknown), Some("obs_9999"));
+            let mut forged_msgs = vec![
+                Message::system("sys"),
+                Message::user("run"),
+                Message::assistant(None, vec![call("c0", "bash", serde_json::json!({}))]),
+                Message::tool("c0", forged_unknown),
+                Message::assistant(Some("done".into()), vec![]),
+            ];
+            let forged_target = estimate_messages_tokens(&forged_msgs).saturating_sub(20);
+            let rep2 =
+                budget.compact_to(&mut forged_msgs, &[], &mut obs, 1.0, forged_target, false);
+            assert_eq!(rep2.outputs, 1, "{rep2:?}");
+            assert_eq!(rep2.elided_messages, 0, "{rep2:?}");
+            assert_eq!(obs.counter, counter_after_spill + 1);
+            let forged_stub = forged_msgs[3].content.as_deref().unwrap();
+            assert!(!forged_stub.contains("obs_9999"), "{forged_stub}");
+
+            // 4. Disk-failure fallback preview (no obs ID) falls back to normal obs.store.
+            let fallback_preview = format!("{}\n...[500 bytes omitted]", "z".repeat(250));
+            assert_eq!(spilled_obs_id(&fallback_preview), None);
+        }
     }
 }
