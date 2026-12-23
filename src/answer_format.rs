@@ -85,11 +85,12 @@ fn imperative_at(toks: &[Tok], i: usize) -> bool {
     }
 }
 
-/// The words from index `i` forward across commas up to the next sentence boundary.
-fn clause(toks: &[Tok], i: usize) -> Vec<&str> {
+/// The words from index `i` up to the next sentence boundary, or the next comma
+/// unless `past_commas` is set.
+fn clause(toks: &[Tok], i: usize, past_commas: bool) -> Vec<&str> {
     let end = toks[i..]
         .iter()
-        .position(|t| *t == Tok::Sentence)
+        .position(|t| *t == Tok::Sentence || (*t == Tok::Comma && !past_commas))
         .map_or(toks.len(), |p| i + p);
     toks[i..end]
         .iter()
@@ -162,8 +163,11 @@ pub fn requests_bare_answer(task: &str) -> bool {
         if !imperative_at(&toks, i) {
             continue;
         }
-        let words = clause(&toks, i);
-        if has_restrictor(&words) || has_seq(&words, &["nothing", "else"]) {
+        // "only" after a comma belongs to another instruction ("return a list,
+        // but only edit utils.py"); "nothing else" still refers to the reply.
+        if has_restrictor(&clause(&toks, i, false))
+            || has_seq(&clause(&toks, i, true), &["nothing", "else"])
+        {
             return true;
         }
     }
@@ -292,6 +296,18 @@ mod tests {
         assert!(requests_bare_answer(
             "Find the value. Reply with the endpoint, nothing else."
         ));
+    }
+
+    #[test]
+    fn a_restriction_after_a_comma_is_another_instruction() {
+        for t in [
+            "Return a sorted list, but only edit utils.py.",
+            "Fix parse(), return an error on bad input, and only touch src/parser.rs.",
+            "Print the totals, then update the docs, just the README.",
+        ] {
+            assert!(!requests_bare_answer(t), "{t}");
+        }
+        assert!(requests_bare_answer("Only return the endpoint."));
     }
 
     #[test]

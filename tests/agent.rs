@@ -2104,3 +2104,28 @@ fn a_workspace_too_large_to_compare_is_not_verified_beside_a_background_command(
         "{v}"
     );
 }
+
+#[test]
+fn a_call_that_failed_in_an_earlier_task_may_be_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |id: &str| tool_response(vec![call(id, "read", json!({"path": "late.txt"}))]);
+    let p = ScriptedProvider::new(vec![
+        read("1"),
+        text_response("missing"),
+        read("2"),
+        text_response("found"),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    a.run("read late.txt");
+    fs::write(dir.path().join("late.txt"), "here now\n").unwrap();
+    let r = a.run("I added it, try again");
+    assert_eq!((r.status, r.guard_interventions), (Status::Completed, 0));
+    let reqs = p.requests.lock().unwrap();
+    let last = reqs[3].0.last().unwrap().content.as_deref().unwrap();
+    assert!(last.contains("here now"), "{last}");
+}

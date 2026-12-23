@@ -146,6 +146,12 @@ impl Default for LoopGuard {
 }
 
 impl LoopGuard {
+    /// Forget failed calls when the user starts a new task: they may have fixed
+    /// the cause themselves, so trying again is not a loop.
+    pub fn new_task(&mut self) {
+        self.failed_at.clear();
+    }
+
     pub fn pre_check(&mut self, tool: &str, args: &Value) -> Decision {
         let fp = fingerprint(tool, args);
         if let Some((epoch, count)) = self.failed_at.get_mut(&fp)

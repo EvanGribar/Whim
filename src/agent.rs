@@ -850,6 +850,7 @@ impl Agent {
         let t0 = Instant::now();
         self.cancel.store(false, Ordering::SeqCst);
         self.verify.reset();
+        self.guard.new_task();
         self.checkpoints.begin(task);
         self.background = (self.jobs.running() > 0).then(|| Snapshot::take(&self.ws));
         // Reasoning only helps within the task it belongs to.
