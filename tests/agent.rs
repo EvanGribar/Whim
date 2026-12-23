@@ -2129,3 +2129,177 @@ fn a_call_that_failed_in_an_earlier_task_may_be_tried_again() {
     let last = reqs[3].0.last().unwrap().content.as_deref().unwrap();
     assert!(last.contains("here now"), "{last}");
 }
+
+/// Passes when a.txt contains "good".
+const CHECK: &str = if cfg!(windows) {
+    "findstr good a.txt"
+} else {
+    "grep good a.txt"
+};
+
+fn write_a(id: &str, text: &str) -> ModelResponse {
+    tool_response(vec![call(
+        id,
+        "write",
+        json!({"path": "a.txt", "content": text}),
+    )])
+}
+
+fn until(cmd: &str) -> AgentConfig {
+    AgentConfig {
+        until: Some(cmd.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_failing_check_sends_the_model_back_to_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        write_a("1", "bad\n"),
+        text_response("All done."),
+        write_a("2", "good\n"),
+        text_response("Fixed."),
+    ]);
+    // The user's own command runs even though the model may run none.
+    let perms = PermissionPolicy::new(Mode::Deny, Mode::Allow);
+    let mut a = agent(dir.path(), &p, until(CHECK), perms);
+    let r = a.run("fix a.txt");
+    assert_eq!(r.status, Status::Completed, "{}", r.stop_reason);
+    assert_eq!(r.final_answer, "Fixed.");
+    assert_eq!(r.verification.status, VerificationStatus::Verified);
+    let check = r.check.unwrap();
+    assert_eq!((check.runs, check.passed), (2, true));
+    let reqs = p.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4, "a passing check costs no model turn");
+    let last = reqs[2].0.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    let text = last.content.as_deref().unwrap();
+    assert!(text.contains(CHECK) && text.contains("exit 1"), "{text}");
+    drop(reqs);
+    // One task, so one undo takes back every attempt.
+    a.undo(false).unwrap();
+    assert!(!dir.path().join("a.txt").exists());
+}
+
+#[test]
+fn a_check_that_never_passes_ends_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    // No file changes: stop after the third identical result.
+    let p = ScriptedProvider::new((0..10).map(|_| text_response("Done!")).collect());
+    let mut a = agent(dir.path(), &p, until(CHECK), PermissionPolicy::allow_all());
+    let r = a.run("fix a.txt");
+    assert_eq!(r.status, Status::CheckFailed);
+    assert_eq!(r.verification.status, VerificationStatus::Failed);
+    assert_eq!(r.check.unwrap().runs, 3);
+    assert_eq!(r.final_answer, "Done!");
+
+    // The turn limit still applies.
+    let p = ScriptedProvider::new(vec![text_response("Done!"), text_response("Done!")]);
+    let cfg = AgentConfig {
+        max_turns: 1,
+        ..until(CHECK)
+    };
+    let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::allow_all());
+    let r = a.run("fix a.txt");
+    assert_eq!((r.status, r.turns), (Status::CheckFailed, 1));
+}
+
+#[test]
+fn a_fix_on_the_last_turn_is_still_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![write_a("1", "good\n")]);
+    let cfg = AgentConfig {
+        max_turns: 1,
+        ..until(CHECK)
+    };
+    let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::allow_all());
+    let r = a.run("fix a.txt");
+    assert_eq!(r.status, Status::Completed);
+    assert!(r.check.unwrap().passed);
+}
+
+#[test]
+fn planning_runs_no_check_and_results_without_one_do_not_mention_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![text_response("plan"), text_response("hi")]);
+    let mut a = agent(dir.path(), &p, until(CHECK), PermissionPolicy::allow_all());
+    assert_eq!(a.plan("think").status, Status::Completed);
+    a.config.until = None;
+    let r = serde_json::to_value(a.run("hello")).unwrap();
+    assert_eq!(r.get("check"), None);
+}
+
+fn png(dir: &std::path::Path) -> whim::image::Image {
+    let path = dir.join("shot.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\nrest").unwrap();
+    whim::image::Image::load(&path).unwrap()
+}
+
+#[test]
+fn images_survive_resume_and_fork_without_bloating_the_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![text_response("a button")]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    let image = png(dir.path());
+    a.attach_image(image.clone()).unwrap();
+    a.run("what is this?");
+    let sent = p.requests.lock().unwrap()[0].0.last().unwrap().clone();
+    assert_eq!(sent.images, std::slice::from_ref(&image));
+    let id = a.session_id().to_string();
+    let session = |id: &str| a.workspace().root().join(".whim/sessions").join(id);
+    let saved = fs::read_to_string(session(&id).join("transcript.json")).unwrap();
+    assert!(saved.contains("shot.png") && !saved.contains("iVBOR"));
+
+    let fork = whim::agent::fork_session(a.workspace(), &id).unwrap();
+    let resume = |id: &str| {
+        let p = ScriptedProvider::new(vec![]);
+        Agent::resume(
+            dir.path(),
+            Box::new(p),
+            AgentConfig::default(),
+            PermissionPolicy::allow_all(),
+            Redactor::default(),
+            id,
+        )
+        .unwrap()
+    };
+    for id in [&id, &fork] {
+        assert_eq!(
+            resume(id).messages()[1].images,
+            std::slice::from_ref(&image)
+        );
+    }
+    fs::remove_dir_all(session(&fork).join("images")).unwrap();
+    let m = resume(&fork).messages()[1].clone();
+    assert!(m.images.is_empty());
+    assert!(m.content.unwrap().contains("no longer available"));
+}
+
+#[test]
+fn a_refused_image_does_not_break_the_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::with_results(vec![
+        Err(ProviderError::Http {
+            status: 404,
+            detail: "No endpoints found that support image input".into(),
+        }),
+        Ok(text_response("hello")),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    a.attach_image(png(dir.path())).unwrap();
+    assert_eq!(a.run("look").status, Status::ProviderError);
+    assert_eq!(a.run("hi").status, Status::Completed);
+    let reqs = p.requests.lock().unwrap();
+    assert!(reqs[1].0.iter().all(|m| m.images.is_empty()));
+}

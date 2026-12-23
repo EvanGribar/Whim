@@ -1167,3 +1167,63 @@ fn pasted_lines_are_one_message_and_history_is_kept() {
     t.wait_for("resume with");
     assert_eq!(last(1), last(0));
 }
+
+#[test]
+fn image_and_effort_reach_the_server_and_until_decides_the_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("shot.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let (base, seen) = fake_server_capturing(vec![completion(json!({"content": "A button."}))]);
+    let args = ["run", "--base-url", &base, "--no-stream", "--json"];
+    let extra = [
+        "--image", "shot.png", "--effort", "high", "--until", "exit 0", "what?",
+    ];
+    let out = whim(dir.path(), &[&args[..], &extra[..]].concat());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["check"],
+        json!({"command": "exit 0", "runs": 1, "passed": true})
+    );
+    let body = seen.lock().unwrap()[0].clone();
+    assert_eq!(body["reasoning_effort"], "high");
+    let m = &body["messages"][1];
+    assert_eq!(m["content"][0], json!({"type": "text", "text": "what?"}));
+    assert_eq!(
+        m["content"][1]["image_url"]["url"],
+        "data:image/png;base64,iVBORw0KGgpyZXN0"
+    );
+    assert_eq!(m.get("images"), None);
+
+    let base = fake_server(
+        (0..3)
+            .map(|_| completion(json!({"content": "x"})))
+            .collect(),
+    );
+    let out = whim(
+        dir.path(),
+        &[
+            "run",
+            "--base-url",
+            &base,
+            "--no-stream",
+            "--until",
+            "exit 3",
+            "go",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+
+    for bad in [
+        &["plan", "--until", "exit 0", "x"][..],
+        &["run", "--until", "git push", "--deny-cmd", "git push", "x"],
+        &["run", "--effort", "hard", "x"],
+        &["run", "--image", "missing.png", "x"],
+        &["chat", "--image", "shot.png"],
+    ] {
+        assert_eq!(whim(dir.path(), bad).status.code(), Some(1), "{bad:?}");
+    }
+}

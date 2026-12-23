@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use crate::command_rules::CommandRules;
+use crate::compat::parse_effort;
 use crate::mcp::config::{McpServerConfig, McpServerFile, resolve_servers};
 use crate::permissions::Mode;
 use crate::provider::{is_loopback_url, url_origin};
@@ -101,6 +102,10 @@ pub struct FileConfig {
     pub verify_nudge: Option<bool>,
     /// Parse a file after each change to it and report new syntax errors (default: true).
     pub syntax_check: Option<bool>,
+    /// Reasoning effort for models that have the setting.
+    pub effort: Option<String>,
+    /// Extra attempts after a temporary provider failure (default 3).
+    pub retries: Option<u32>,
 }
 
 /// Resolved settings. `Debug` is safe to print: `api_key` is a redacted [`Secret`].
@@ -146,6 +151,9 @@ pub struct Settings {
     pub verify_nudge: bool,
     /// Default: on.
     pub syntax_check: bool,
+    /// Sent only when set.
+    pub effort: Option<String>,
+    pub retries: u32,
     pub config_path: Option<PathBuf>,
 }
 
@@ -181,6 +189,8 @@ impl Default for Settings {
             answer_format_retry: true,
             verify_nudge: true,
             syntax_check: true,
+            effort: None,
+            retries: 3,
             config_path: None,
         }
     }
@@ -240,6 +250,8 @@ pub struct Overrides {
     pub answer_format_retry: Option<bool>,
     pub verify_nudge: Option<bool>,
     pub syntax_check: Option<bool>,
+    pub effort: Option<String>,
+    pub retries: Option<u32>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -386,6 +398,11 @@ pub fn resolve(
     s.seed = o.seed.or(f.seed).or(s.seed);
     s.cache_prompt = !o.no_cache && f.cache_prompt.unwrap_or(true);
     s.stream = !o.no_stream && f.stream.unwrap_or(true);
+    s.effort = match o.effort.as_ref().or(f.effort.as_ref()) {
+        Some(e) => Some(parse_effort(e)?),
+        None => None,
+    };
+    s.retries = o.retries.or(f.retries).unwrap_or(s.retries).min(10);
     s.max_turns = o.max_turns.or(f.max_turns).unwrap_or(s.max_turns);
     s.context_budget = o
         .context_budget

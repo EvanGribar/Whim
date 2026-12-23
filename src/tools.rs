@@ -1656,6 +1656,13 @@ fn matches_elsewhere(lines: &[String]) -> String {
 
 // ---------- exec ----------
 
+/// Run a command the user gave to Whim directly, without a permission check.
+pub(crate) fn run_user_command(env: &ToolEnv<'_>, cmd: &str) -> ToolOutput {
+    let mut args = Map::new();
+    args.insert("cmd".into(), json!(cmd));
+    handle_exec(env, &args)
+}
+
 fn handle_exec(env: &ToolEnv<'_>, args: &Map<String, Value>) -> ToolOutput {
     let cmd = tri!(req_str(args, "cmd"));
     if cmd.trim().is_empty() {

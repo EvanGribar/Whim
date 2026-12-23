@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use crate::compat::{self, Compat};
 use crate::message::{Message, ToolCall};
 use crate::repetition::{Loop, RepetitionDetector, find_loop};
 use crate::secret::Secret;
@@ -74,6 +75,8 @@ pub enum StreamEvent<'a> {
     Text(&'a str),
     /// Generation counters; also sent periodically while waiting, as a heartbeat.
     Progress(Progress),
+    /// Something the user should know, such as a retry.
+    Notice(&'a str),
 }
 
 /// Receives stream events (streaming providers send text; all may send progress).
@@ -95,6 +98,12 @@ pub trait Provider: Send {
     /// `None` when the limit was set by the user or was already raised.
     fn raise_output_limit(&mut self) -> Option<u32> {
         None
+    }
+
+    /// Change the reasoning effort for later requests (`None` leaves it to the
+    /// model). Returns false when the provider has no such setting.
+    fn set_effort(&mut self, _effort: Option<&str>) -> bool {
+        false
     }
 }
 
@@ -298,7 +307,8 @@ struct PartialCall {
 
 fn has_complete_json_object(s: &str) -> bool {
     let trimmed = s.trim();
-    !trimmed.is_empty() && matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::Object(_)))
+    // Checked for every chunk, so parse only text that can be complete.
+    trimmed.ends_with('}') && matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::Object(_)))
 }
 
 /// Incrementally assembles streamed chat-completion chunks (SSE `data:` payloads).
@@ -556,6 +566,12 @@ pub struct OpenAiConfig {
     /// Maximum idle time waiting for response bytes (prompt evaluation on CPU can be slow).
     pub read_timeout: Duration,
     pub max_response_bytes: u64,
+    /// One of [`compat::EFFORTS`]. `None` sends nothing.
+    pub effort: Option<String>,
+    /// Extra attempts after a temporary failure (rate limit, overload).
+    pub retries: u32,
+    /// Wait before the first retry; it doubles each time.
+    pub retry_base: Duration,
 }
 
 impl Default for OpenAiConfig {
@@ -574,6 +590,9 @@ impl Default for OpenAiConfig {
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(600),
             max_response_bytes: 16 * 1024 * 1024,
+            effort: None,
+            retries: 3,
+            retry_base: Duration::from_secs(1),
         }
     }
 }
@@ -637,6 +656,7 @@ pub fn is_loopback_url(url: &str) -> bool {
 pub struct OpenAiProvider {
     cfg: OpenAiConfig,
     agent: ureq::Agent,
+    compat: Compat,
 }
 
 pub(crate) fn install_crypto_provider() {
@@ -667,7 +687,11 @@ impl OpenAiProvider {
             builder = builder.proxy(None);
         }
         let agent: ureq::Agent = builder.build().into();
-        Self { cfg, agent }
+        Self {
+            cfg,
+            agent,
+            compat: Compat::default(),
+        }
     }
 
     pub fn config(&self) -> &OpenAiConfig {
@@ -678,15 +702,18 @@ impl OpenAiProvider {
         let mut payload = json!({
             "model": self.cfg.model,
             "messages": messages,
-            "temperature": self.cfg.temperature,
-            "max_tokens": self.cfg.max_tokens,
             "stream": self.cfg.stream,
         });
+        compat::attach_images(messages, &mut payload["messages"]);
+        payload[self.compat.max_tokens_field()] = json!(self.cfg.max_tokens);
+        if !self.compat.no_temperature {
+            payload["temperature"] = json!(self.cfg.temperature);
+        }
         if !tools.is_empty() {
             payload["tools"] = Value::Array(tools.to_vec());
             payload["tool_choice"] = json!("auto");
         }
-        if let Some(seed) = self.cfg.seed {
+        if let Some(seed) = self.cfg.seed.filter(|_| !self.compat.no_seed) {
             payload["seed"] = json!(seed);
         }
         if self.cfg.stream {
@@ -694,6 +721,19 @@ impl OpenAiProvider {
         }
         if self.cfg.cache_prompt && is_loopback_url(&self.cfg.base_url) {
             payload["cache_prompt"] = json!(true);
+        }
+        let openrouter = compat::is_openrouter(&self.cfg.base_url);
+        if self.cfg.cache_prompt && openrouter && compat::is_claude(&self.cfg.model) {
+            // Claude caches nothing unless asked to. The breakpoint moves with
+            // the conversation, so each step re-reads the earlier ones.
+            payload["cache_control"] = json!({"type": "ephemeral"});
+        }
+        if let Some(effort) = &self.cfg.effort {
+            if openrouter {
+                payload["reasoning"] = json!({"effort": effort});
+            } else {
+                payload["reasoning_effort"] = json!(effort);
+            }
         }
         payload
     }
@@ -706,6 +746,8 @@ impl OpenAiProvider {
 }
 
 enum WorkerMsg {
+    /// The server said how long to wait. Sent before the failed `Done`.
+    RetryAfter(Duration),
     Text(String),
     Progress(Progress),
     Done(Result<ModelResponse, ProviderError>),
@@ -735,6 +777,7 @@ fn http_exchange(
         .send(body)
         .map_err(|e| ProviderError::Connection(format!("{url}: {e}")))?;
     let status = resp.status().as_u16();
+    let retry_after = compat::retry_after(resp.headers());
     let mut reader = resp
         .into_body()
         .into_with_config()
@@ -747,6 +790,9 @@ fn http_exchange(
         });
     }
     if !(200..300).contains(&status) {
+        if let Some(wait) = retry_after {
+            let _ = tx.send(WorkerMsg::RetryAfter(wait));
+        }
         return Err(ProviderError::Http {
             status,
             detail: OpenAiProvider::read_error_detail(&mut reader),
@@ -924,26 +970,26 @@ pub fn mark_repetition(mut r: ModelResponse) -> ModelResponse {
     r
 }
 
-impl Provider for OpenAiProvider {
-    fn raise_output_limit(&mut self) -> Option<u32> {
-        let limit = self.cfg.raised_max_tokens.take()?;
-        self.cfg.max_tokens = limit;
-        Some(limit)
-    }
+/// What one attempt showed or learned, for deciding whether to try again.
+#[derive(Default)]
+struct Attempt {
+    /// Answer text already reached the user, so a retry would repeat it.
+    showed_text: bool,
+    retry_after: Option<Duration>,
+}
 
+impl OpenAiProvider {
     /// The HTTP exchange runs on a worker thread so that cancellation is
     /// observed within ~50 ms even while connecting or while a stream is
     /// stalled. On cancel the worker is told to stop and abandoned; a worker
     /// blocked in a socket read exits at its next read or at `read_timeout`.
-    fn complete(
-        &mut self,
-        messages: &[Message],
-        tools: &[Value],
-        on_text: TextSink<'_>,
+    fn attempt(
+        &self,
+        body: Arc<Vec<u8>>,
+        on_text: &mut dyn FnMut(StreamEvent<'_>),
         cancel: Option<&AtomicBool>,
+        seen: &mut Attempt,
     ) -> Result<ModelResponse, ProviderError> {
-        let body = serde_json::to_vec(&self.build_payload(messages, tools))
-            .map_err(|e| ProviderError::Malformed(e.to_string()))?;
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let (agent, cfg, stop2) = (self.agent.clone(), self.cfg.clone(), stop.clone());
@@ -968,7 +1014,11 @@ impl Provider for OpenAiProvider {
                 last_emit = Instant::now();
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(WorkerMsg::Text(t)) => on_text(StreamEvent::Text(&t)),
+                Ok(WorkerMsg::Text(t)) => {
+                    seen.showed_text = true;
+                    on_text(StreamEvent::Text(&t));
+                }
+                Ok(WorkerMsg::RetryAfter(wait)) => seen.retry_after = Some(wait),
                 Ok(WorkerMsg::Progress(p)) => progress = p,
                 Ok(WorkerMsg::Done(r)) => {
                     let _ = worker.join();
@@ -980,6 +1030,80 @@ impl Provider for OpenAiProvider {
                         "request thread ended unexpectedly".into(),
                     ));
                 }
+            }
+        }
+    }
+}
+
+impl Provider for OpenAiProvider {
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        let limit = self.cfg.raised_max_tokens.take()?;
+        self.cfg.max_tokens = limit;
+        Some(limit)
+    }
+
+    fn set_effort(&mut self, effort: Option<&str>) -> bool {
+        self.cfg.effort = effort.map(str::to_string);
+        true
+    }
+
+    /// Temporary failures are retried with a growing delay, and a parameter the
+    /// model does not accept is left out from then on. Nothing is retried once
+    /// answer text was shown.
+    fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[Value],
+        on_text: TextSink<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ModelResponse, ProviderError> {
+        let encode = |p: &Self| {
+            serde_json::to_vec(&p.build_payload(messages, tools))
+                .map(Arc::new)
+                .map_err(|e| ProviderError::Malformed(e.to_string()))
+        };
+        let mut body = encode(self)?;
+        let mut retry = 0;
+        loop {
+            let mut seen = Attempt::default();
+            let started = Instant::now();
+            let err = match self.attempt(body.clone(), on_text, cancel, &mut seen) {
+                Ok(r) => return Ok(r),
+                Err(e) => e,
+            };
+            if seen.showed_text {
+                return Err(err);
+            }
+            if let ProviderError::Http { status, detail } = &err
+                && let Some(note) = self.compat.adapt(*status, detail)
+            {
+                on_text(StreamEvent::Notice(note));
+                body = encode(self)?;
+                continue;
+            }
+            let local = is_loopback_url(&self.cfg.base_url);
+            if retry >= self.cfg.retries || !compat::is_temporary(&err, local, started.elapsed()) {
+                return Err(err);
+            }
+            let wait = match seen.retry_after {
+                // Better to say so now than to sit there for minutes.
+                Some(w) if w > compat::MAX_RETRY_AFTER => return Err(err),
+                Some(w) => w,
+                None => compat::backoff(self.cfg.retry_base, retry),
+            };
+            retry += 1;
+            on_text(StreamEvent::Notice(&format!(
+                "{}; retry {retry} of {} in {:.1}s",
+                crate::text::clip(&err.to_string().replace('\n', " "), 160),
+                self.cfg.retries,
+                wait.as_secs_f64()
+            )));
+            let until = Instant::now() + wait;
+            while let Some(left) = until.checked_duration_since(Instant::now()) {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Err(ProviderError::Interrupted);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
             }
         }
     }
