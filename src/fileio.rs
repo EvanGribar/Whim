@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::workspace::{PathError, Workspace};
 
@@ -277,22 +277,100 @@ fn default_file_mode() -> u32 {
     })
 }
 
+/// Verify that `parent` (and every missing trailing component to be created)
+/// stays inside `ws` before calling `fs::create_dir_all`.
+fn validate_parent_before_create(ws: &Workspace, parent: &Path) -> Result<(), PathError> {
+    let comps: Vec<Component<'_>> = parent.components().collect();
+    let mut split = comps.len();
+    let mut base: Option<PathBuf> = None;
+    while split > 0 {
+        let prefix: PathBuf = comps[..split].iter().collect();
+        match fs::canonicalize(&prefix) {
+            Ok(real) => {
+                base = Some(real);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => split -= 1,
+            Err(_) => split -= 1,
+        }
+    }
+    let mut resolved =
+        base.ok_or_else(|| PathError::Invalid(format!("cannot resolve {}", ws.rel(parent))))?;
+    if !ws.contains(&resolved) {
+        return Err(PathError::Escape(format!(
+            "{} (parent directory)",
+            ws.rel(parent)
+        )));
+    }
+    for comp in &comps[split..] {
+        match comp {
+            Component::Normal(part) => {
+                let next = resolved.join(part);
+                if fs::symlink_metadata(&next).is_ok() {
+                    return Err(PathError::Escape(format!(
+                        "{} (dangling or unreadable link)",
+                        ws.rel(parent)
+                    )));
+                }
+                resolved = next;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(PathError::Invalid(format!(
+                    "'..' after a missing directory in {}",
+                    ws.rel(parent)
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(PathError::Invalid(format!(
+                    "unexpected root component in {}",
+                    ws.rel(parent)
+                )));
+            }
+        }
+    }
+    if !ws.contains(&resolved) {
+        return Err(PathError::Escape(format!(
+            "{} (parent directory)",
+            ws.rel(parent)
+        )));
+    }
+    Ok(())
+}
+
 /// Atomically replace `target` (an already-resolved in-workspace path) with `data`.
 ///
+/// - Parent containment is verified before creating any missing directories.
 /// - The temp file is created by `tempfile` in the same directory with
 ///   `O_CREAT|O_EXCL`, an unpredictable name and mode 0600 while written.
 /// - Data is fsync'd before the rename, so readers see the old or the new
 ///   content, never a partial file.
-/// - Permission bits of an existing file are preserved (umask-derived for new
-///   files). Ownership, ACLs, xattrs and hard links are not preserved.
+/// - Permission bits of an existing regular file are preserved (umask-derived
+///   for new files, or `0600` on Unix for files under `.whim/`). Ownership,
+///   ACLs, xattrs and hard links are not preserved.
 /// - The parent directory's containment is re-checked right before the rename.
 pub fn atomic_write(ws: &Workspace, target: &Path, data: &[u8]) -> Result<(), PathError> {
+    atomic_write_impl(ws, target, data, false)
+}
+
+/// Like [`atomic_write`], but enforces owner-only (`0600`) permissions on Unix.
+pub fn atomic_write_private(ws: &Workspace, target: &Path, data: &[u8]) -> Result<(), PathError> {
+    atomic_write_impl(ws, target, data, true)
+}
+
+fn atomic_write_impl(
+    ws: &Workspace,
+    target: &Path,
+    data: &[u8],
+    private: bool,
+) -> Result<(), PathError> {
     let parent = target
         .parent()
         .ok_or_else(|| PathError::Invalid("no parent directory".into()))?;
     let io_err = |e: io::Error| PathError::Io(e.to_string());
+    validate_parent_before_create(ws, parent)?;
     fs::create_dir_all(parent).map_err(io_err)?;
-    let check_parent = || -> Result<(), PathError> {
+    let check_parent = || -> Result<PathBuf, PathError> {
         let real = fs::canonicalize(parent).map_err(io_err)?;
         if !ws.contains(&real) {
             return Err(PathError::Escape(format!(
@@ -300,11 +378,15 @@ pub fn atomic_write(ws: &Workspace, target: &Path, data: &[u8]) -> Result<(), Pa
                 ws.rel(parent)
             )));
         }
-        Ok(())
+        Ok(real)
     };
-    check_parent()?;
+    let real_parent = check_parent()?;
+    let is_private = private || real_parent.starts_with(ws.root().join(".whim"));
 
-    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+    let existing_perms = fs::symlink_metadata(target)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions());
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -316,14 +398,21 @@ pub fn atomic_write(ws: &Workspace, target: &Path, data: &[u8]) -> Result<(), Pa
         .map_err(io_err)?;
     tmp.write_all(data).map_err(io_err)?;
     tmp.as_file().sync_all().map_err(io_err)?;
-    // New files get the umask-derived mode (tempfile creates them 0600).
+    // Private files stay 0600; new workspace files get the umask-derived mode.
     #[cfg(unix)]
-    let existing_perms = existing_perms.or_else(|| {
+    let perms = if is_private {
         use std::os::unix::fs::PermissionsExt;
-        Some(fs::Permissions::from_mode(default_file_mode()))
-    });
-    if let Some(p) = existing_perms {
-        fs::set_permissions(tmp.path(), p).map_err(io_err)?;
+        Some(fs::Permissions::from_mode(0o600))
+    } else {
+        existing_perms.or_else(|| {
+            use std::os::unix::fs::PermissionsExt;
+            Some(fs::Permissions::from_mode(default_file_mode()))
+        })
+    };
+    #[cfg(not(unix))]
+    let perms = if is_private { None } else { existing_perms };
+    if let Some(p) = perms {
+        tmp.as_file().set_permissions(p).map_err(io_err)?;
     }
     check_parent()?;
     tmp.persist(target).map_err(|e| io_err(e.error))?;
@@ -413,5 +502,70 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1, "temp file left behind: {names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_rejects_symlinked_parent_without_creating_outside_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.root().join("escape")).unwrap();
+
+        let target = ws.root().join("escape/nested/sub/pwn.txt");
+        let err = atomic_write(&ws, &target, b"bad").unwrap_err();
+        assert!(matches!(err, PathError::Escape(_)), "{err:?}");
+        assert!(
+            !outside.path().join("nested").exists(),
+            "outside directory must not be created before parent containment check"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_creates_nested_in_workspace_dirs_and_enforces_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+
+        let nested = ws.root().join("a/b/c.txt");
+        atomic_write(&ws, &nested, b"hello").unwrap();
+        assert_eq!(fs::read(&nested).unwrap(), b"hello");
+
+        let priv_file = ws.root().join("priv/secret.json");
+        atomic_write_private(&ws, &priv_file, b"{}").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&priv_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let transcript = ws.root().join(".whim/sessions/s1/transcript.json");
+        atomic_write(&ws, &transcript, b"{}").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&transcript)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Symlink at target must not cause its target's mode to be inherited.
+        let exec_file = ws.root().join("exec.sh");
+        fs::write(&exec_file, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_target = ws.root().join("link.txt");
+        std::os::unix::fs::symlink(&exec_file, &link_target).unwrap();
+        atomic_write(&ws, &link_target, b"replaced").unwrap();
+        let link_mode = fs::symlink_metadata(&link_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(link_mode & 0o111, 0, "must not inherit symlink target mode");
     }
 }
