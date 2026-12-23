@@ -342,18 +342,24 @@ pub fn is_context_overflow(status: u16, detail: &str) -> bool {
     let d = detail.to_ascii_lowercase();
     [
         "context_length_exceeded",
+        "context length exceeded",
         "context length",
         "context window",
         "maximum context",
         "context size",
         "exceeds the available context",
+        "exceeds context",
         "exceed_context_size",
         "n_ctx",
         "prompt is too long",
+        "prompt too long",
         "too many tokens",
         "input is too long",
         "reduce the length",
         "maximum input length",
+        "exceeds the maximum number of tokens",
+        "token count exceeds",
+        "input token count",
     ]
     .iter()
     .any(|p| d.contains(p))
@@ -1019,8 +1025,41 @@ mod tests {
             400,
             "prompt is too long: 210000 tokens > 200000 maximum"
         ));
+        // Gemini / Vertex overflow wording
+        assert!(is_context_overflow(
+            400,
+            "The input token count (1050000) exceeds the maximum number of tokens allowed (1048576)."
+        ));
+        assert!(is_context_overflow(
+            400,
+            "Request token count exceeds model limit"
+        ));
+        assert!(is_context_overflow(
+            400,
+            "Invalid input token count for model"
+        ));
+        // Ollama / LM Studio overflow wording
+        assert!(is_context_overflow(
+            400,
+            "prompt too long; truncating disabled"
+        ));
+        assert!(is_context_overflow(
+            400,
+            "Context length exceeded: 9000 > 8192"
+        ));
+        assert!(is_context_overflow(
+            500,
+            "Cannot process request: prompt exceeds context limit"
+        ));
+        // Negative cases: auth and model errors must not trigger compaction
         assert!(!is_context_overflow(400, "invalid model name"));
+        assert!(!is_context_overflow(400, "invalid api key provided"));
         assert!(!is_context_overflow(401, "context length"));
+        assert!(!is_context_overflow(
+            403,
+            "exceeds the maximum number of tokens"
+        ));
+        assert!(!is_context_overflow(404, "model not found"));
     }
 
     #[test]

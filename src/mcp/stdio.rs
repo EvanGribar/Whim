@@ -125,13 +125,11 @@ impl Shared {
     }
 
     fn fail_all(&self, why: &str) {
-        self.alive.store(false, Ordering::SeqCst);
-        let waiters: Vec<_> = self
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .collect();
+        let waiters: Vec<_> = {
+            let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            self.alive.store(false, Ordering::SeqCst);
+            guard.drain().collect()
+        };
         for (_, tx) in waiters {
             let _ = tx.send(Err(McpError::Closed(why.to_string())));
         }
@@ -416,15 +414,18 @@ impl StdioTransport {
         deadline: Option<Instant>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Pending, McpError> {
-        if !self.alive() {
-            return Err(McpError::Closed("server is not running".into()));
-        }
         let (tx, rx) = channel();
-        self.shared
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+        {
+            let mut waiters = self
+                .shared
+                .waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.shared.alive.load(Ordering::SeqCst) {
+                return Err(McpError::Closed("server is not running".into()));
+            }
+            waiters.insert(id, tx);
+        }
         if let Err(e) =
             self.shared
                 .write_deadline(&request_message(id, method, params), deadline, cancel)
@@ -538,8 +539,50 @@ impl Drop for StdioTransport {
 }
 
 #[cfg(test)]
-mod framing_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn start_fails_immediately_when_server_exits_concurrently() {
+        for _ in 0..64 {
+            let shared = Arc::new(Shared {
+                lsp: false,
+                writer: Mutex::new(None),
+                writer_busy: AtomicBool::new(false),
+                waiters: Mutex::new(HashMap::new()),
+                alive: AtomicBool::new(true),
+                diag: Mutex::new(VecDeque::new()),
+            });
+            let transport = Arc::new(StdioTransport {
+                shared: shared.clone(),
+                child: Mutex::new(None),
+                #[cfg(windows)]
+                job: Mutex::new(None),
+            });
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let s2 = shared.clone();
+            let b2 = barrier.clone();
+            let killer = thread::spawn(move || {
+                b2.wait();
+                s2.fail_all("server exited");
+            });
+            barrier.wait();
+            let res = transport.start(1, "tools/call", json!({}), &[]);
+            killer.join().unwrap();
+            match res {
+                Err(McpError::Closed(_)) => {}
+                Ok(pending) => {
+                    let reply = pending.wait(Instant::now() + Duration::from_millis(200), None);
+                    assert!(
+                        matches!(reply, Err(McpError::Closed(_))),
+                        "expected immediate Closed, got {reply:?}"
+                    );
+                }
+                Err(other) => panic!("expected Closed, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn lsp_uses_byte_lengths_and_preserves_the_next_message() {
         let mut input = &b"Content-Length: 4\r\nContent-Type: application/json\r\n\r\n\"\xc3\xa9\"Content-Length: 2\r\n\r\n{}"[..];

@@ -25,22 +25,22 @@ impl Reply {
         if v.get("method").is_some() {
             return None; // a request from the server
         }
-        if let Some(r) = v.get("result") {
-            return Some((id, Reply::Result(r.clone())));
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            return Some((
+                id,
+                Reply::Error {
+                    code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    message: e
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    data: e.get("data").cloned(),
+                },
+            ));
         }
-        let e = v.get("error")?;
-        Some((
-            id,
-            Reply::Error {
-                code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                message: e
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                data: e.get("data").cloned(),
-            },
-        ))
+        let r = v.get("result")?;
+        Some((id, Reply::Result(r.clone())))
     }
 }
 
@@ -185,6 +185,22 @@ mod tests {
             Reply::from_message(&json!({"id": "x", "error": {"code": -32601, "message": "nope"}}))
                 .unwrap();
         assert!(matches!(e, Reply::Error { code: -32601, .. }));
+        // Error takes precedence when a server also includes "result": null.
+        let (_, e_with_null_result) = Reply::from_message(
+            &json!({"jsonrpc": "2.0", "id": 4, "result": null, "error": {"code": -32601, "message": "method not found"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            e_with_null_result,
+            Reply::Error { code: -32601, .. }
+        ));
+        // "error": null alongside a result still decodes as Result.
+        let (_, r_with_null_err) = Reply::from_message(
+            &json!({"jsonrpc": "2.0", "id": 5, "result": {"ok": true}, "error": null}),
+        )
+        .unwrap();
+        assert_eq!(r_with_null_err, Reply::Result(json!({"ok": true})));
+        assert!(Reply::from_message(&json!({"id": 6, "error": null})).is_none());
         assert!(Reply::from_message(&json!({"id": 1, "method": "ping"})).is_none());
         assert!(Reply::from_message(&json!({"method": "notifications/progress"})).is_none());
         let pong = answer_server_request(&json!({"id": 9, "method": "ping"})).unwrap();

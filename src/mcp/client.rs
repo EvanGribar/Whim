@@ -35,6 +35,7 @@ pub struct Client {
     pub server_name: String,
     pub server_version: String,
     pub instructions: Option<String>,
+    has_tools: bool,
 }
 
 fn client_info() -> Value {
@@ -118,6 +119,7 @@ impl Client {
             server_name: String::new(),
             server_version: String::new(),
             instructions: None,
+            has_tools: false,
         };
         match c.negotiate(deadline, cancel) {
             Ok(()) => Ok(c),
@@ -269,10 +271,23 @@ impl Client {
             .get("instructions")
             .and_then(Value::as_str)
             .map(str::to_string);
+        self.has_tools = Self::advertises_tools(&v);
         self.era = Era::Legacy(Some(version));
         self.transport.set_era(&self.era);
         self.transport
             .notify("notifications/initialized", json!({}))
+    }
+
+    fn advertises_tools(payload: &Value) -> bool {
+        match payload.get("capabilities") {
+            Some(caps) => caps
+                .get("tools")
+                .is_some_and(|t| !t.is_null() && *t != Value::Bool(false)),
+            // Minimal `server/discover` responses may omit `capabilities` entirely;
+            // only skip `tools/list` when a server explicitly declares capabilities
+            // without `tools`.
+            None => true,
+        }
     }
 
     fn read_identity(&mut self, discover: &Value) {
@@ -283,6 +298,7 @@ impl Client {
             .get("instructions")
             .and_then(Value::as_str)
             .map(str::to_string);
+        self.has_tools = Self::advertises_tools(discover);
     }
 
     fn read_info(&mut self, info: &Value) {
@@ -301,6 +317,10 @@ impl Client {
             Era::Modern(v) => v.clone(),
             Era::Legacy(v) => v.clone().unwrap_or_default(),
         }
+    }
+
+    pub fn has_tools(&self) -> bool {
+        self.has_tools
     }
 
     pub fn alive(&self) -> bool {

@@ -309,6 +309,15 @@ impl Shared {
         reader
             .read_to_end(&mut body)
             .map_err(|e| McpError::Closed(format!("reading reply: {e}")))?;
+        // HTTP 404 on Streamable HTTP signals an expired legacy session (even
+        // when the body holds a JSON-RPC error object), so surface it as Http
+        // rather than Reply::Error for Client::is_http_session_expired.
+        if status == 404 {
+            return Err(McpError::Http {
+                status,
+                detail: crate::text::clip(String::from_utf8_lossy(&body).trim(), 300),
+            });
+        }
         let parsed: Option<Value> = serde_json::from_slice(&body).ok();
         if let Some((_, reply)) = parsed.as_ref().and_then(Reply::from_message) {
             return Ok(reply);
@@ -440,13 +449,14 @@ impl Transport for HttpTransport {
         if !self.shared.alive.swap(false, Ordering::SeqCst) {
             return;
         }
-        let session = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .session
-            .take();
+        let (session, protocol_version) = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let version = match &st.era {
+                Era::Legacy(v) => v.clone(),
+                Era::Modern(_) => None,
+            };
+            (st.session.take(), version)
+        };
         if let Some(sid) = session {
             // End the legacy session (best effort, bounded).
             let shared = self.shared.clone();
@@ -456,6 +466,9 @@ impl Transport for HttpTransport {
                     .agent
                     .delete(&shared.url)
                     .header("Mcp-Session-Id", &sid);
+                if let Some(version) = &protocol_version {
+                    req = req.header("MCP-Protocol-Version", version);
+                }
                 for (k, v) in &shared.auth {
                     req = req.header(k, v.expose());
                 }

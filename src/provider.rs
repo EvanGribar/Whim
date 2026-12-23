@@ -183,22 +183,38 @@ fn unique_ids(calls: &mut [ToolCall]) {
     }
 }
 
+/// Extract an HTTP-style provider error from an embedded `"error"` field.
+/// Returns `None` when `"error"` is absent or `null`.
+fn extract_embedded_error(v: &Value) -> Option<ProviderError> {
+    let err = v.get("error").filter(|e| !e.is_null())?;
+    let status = err
+        .get("code")
+        .and_then(|c| {
+            c.as_u64()
+                .or_else(|| c.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&s| (400..600).contains(&s))
+        .unwrap_or(500);
+    let detail = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| err.to_string());
+    Some(ProviderError::Http {
+        status,
+        detail: crate::text::clip(&detail, 500),
+    })
+}
+
 /// Parse a non-streaming chat completion body, rejecting structural problems
 /// with a clear error instead of panicking or silently returning nothing.
 pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
     let obj = body
         .as_object()
         .ok_or_else(|| ProviderError::Malformed("response is not a JSON object".into()))?;
-    if let Some(err) = obj.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| err.to_string());
-        return Err(ProviderError::Malformed(format!(
-            "server error: {}",
-            crate::text::clip(&msg, 500)
-        )));
+    if let Some(err) = extract_embedded_error(body) {
+        return Err(err);
     }
     let choice = obj
         .get("choices")
@@ -261,6 +277,8 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
         finish_reason: choice
             .get("finish_reason")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("stop")
             .to_string(),
     })
@@ -271,12 +289,25 @@ pub const MAX_TOOL_CALLS: usize = 64;
 pub const MAX_ID_BYTES: usize = 256;
 pub const MAX_NAME_BYTES: usize = 128;
 
+#[derive(Debug, Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn has_complete_json_object(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::Object(_)))
+}
+
 /// Incrementally assembles streamed chat-completion chunks (SSE `data:` payloads).
 #[derive(Debug, Default)]
 pub struct StreamAssembler {
     content: String,
     reasoning: String,
-    calls: BTreeMap<u64, (String, String, String)>, // index -> (id, name, arguments)
+    calls: Vec<PartialCall>,
+    index_slots: BTreeMap<u64, usize>,
     finish_reason: Option<String>,
     usage: Usage,
     pub max_bytes: usize,
@@ -295,18 +326,47 @@ impl StreamAssembler {
         }
     }
 
+    pub fn has_finish_reason(&self) -> bool {
+        self.finish_reason.is_some()
+    }
+
+    fn allocate_slot(&mut self) -> Result<usize, ProviderError> {
+        if self.calls.len() >= MAX_TOOL_CALLS {
+            return Err(ProviderError::Malformed(format!(
+                "more than {MAX_TOOL_CALLS} tool calls in one response"
+            )));
+        }
+        let slot = self.calls.len();
+        self.calls.push(PartialCall::default());
+        Ok(slot)
+    }
+
+    fn should_start_new_slot(
+        slot: &PartialCall,
+        chunk_id: Option<&str>,
+        chunk_name: Option<&str>,
+        chunk_args: &str,
+    ) -> bool {
+        if chunk_id.is_some_and(|id| !slot.id.is_empty() && slot.id != id) {
+            return true;
+        }
+        if has_complete_json_object(&slot.arguments) {
+            let same_id_noop = chunk_id.is_some_and(|id| id == slot.id)
+                && chunk_args.is_empty()
+                && chunk_name.is_none_or(|n| n == slot.name);
+            if !same_id_noop
+                && (chunk_id.is_some() || chunk_name.is_some() || !chunk_args.is_empty())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Feed one parsed chunk; returns the text delta (if any) for display.
     pub fn feed(&mut self, chunk: &Value) -> Result<Option<String>, ProviderError> {
-        if let Some(err) = chunk.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| err.to_string());
-            return Err(ProviderError::Malformed(format!(
-                "server error: {}",
-                crate::text::clip(&msg, 500)
-            )));
+        if let Some(err) = extract_embedded_error(chunk) {
+            return Err(err);
         }
         let u = parse_usage(chunk);
         if u != Usage::default() {
@@ -323,7 +383,12 @@ impl StreamAssembler {
         else {
             return Ok(None);
         };
-        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+        if let Some(fr) = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             self.finish_reason = Some(fr.to_string());
         }
         let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
@@ -337,44 +402,81 @@ impl StreamAssembler {
         self.reasoning.push_str(&reasoning);
         self.plain_reasoning |= is_plain_reasoning(delta);
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for (pos, tc) in calls.iter().enumerate() {
-                let idx = tc
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(pos as u64);
-                if !self.calls.contains_key(&idx) && self.calls.len() >= MAX_TOOL_CALLS {
-                    return Err(ProviderError::Malformed(format!(
-                        "more than {MAX_TOOL_CALLS} tool calls in one response"
-                    )));
-                }
-                let entry = self.calls.entry(idx).or_default();
-                if let Some(id) = tc.get("id").and_then(Value::as_str)
-                    && entry.0.is_empty()
+            for tc in calls {
+                let chunk_idx = tc.get("index").and_then(Value::as_u64);
+                let chunk_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let func = tc.get("function");
+                let chunk_name = func
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let chunk_args = func
+                    .map(|f| arguments_text(f.get("arguments")))
+                    .unwrap_or_default();
+
+                let slot_idx = match chunk_idx {
+                    Some(idx) => match self.index_slots.get(&idx).copied() {
+                        Some(existing)
+                            if !Self::should_start_new_slot(
+                                &self.calls[existing],
+                                chunk_id,
+                                chunk_name,
+                                &chunk_args,
+                            ) =>
+                        {
+                            existing
+                        }
+                        _ => {
+                            let new_slot = self.allocate_slot()?;
+                            self.index_slots.insert(idx, new_slot);
+                            new_slot
+                        }
+                    },
+                    None => match self.calls.len().checked_sub(1) {
+                        Some(last)
+                            if !Self::should_start_new_slot(
+                                &self.calls[last],
+                                chunk_id,
+                                chunk_name,
+                                &chunk_args,
+                            ) =>
+                        {
+                            last
+                        }
+                        _ => self.allocate_slot()?,
+                    },
+                };
+
+                let entry = &mut self.calls[slot_idx];
+                if let Some(id) = chunk_id
+                    && entry.id.is_empty()
                 {
                     if id.len() > MAX_ID_BYTES {
                         return Err(ProviderError::Malformed("tool call id too long".into()));
                     }
                     self.bytes += id.len();
-                    entry.0 = id.to_string();
+                    entry.id = id.to_string();
                 }
-                if let Some(func) = tc.get("function") {
-                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                        // Most servers send the name once; some repeat it in every chunk.
-                        if entry.1.is_empty() {
-                            entry.1 = name.to_string();
-                            self.bytes += name.len();
-                        } else if entry.1 != name {
-                            entry.1.push_str(name);
-                            self.bytes += name.len();
-                        }
-                        if entry.1.len() > MAX_NAME_BYTES {
-                            return Err(ProviderError::Malformed("tool name too long".into()));
-                        }
+                if let Some(name) = chunk_name {
+                    // Most servers send the name once; some repeat it in every chunk.
+                    if entry.name.is_empty() {
+                        entry.name = name.to_string();
+                        self.bytes += name.len();
+                    } else if entry.name != name {
+                        entry.name.push_str(name);
+                        self.bytes += name.len();
                     }
-                    let args = arguments_text(func.get("arguments"));
-                    self.bytes += args.len();
-                    self.repeat_args.push(&args);
-                    entry.2.push_str(&args);
+                    if entry.name.len() > MAX_NAME_BYTES {
+                        return Err(ProviderError::Malformed("tool name too long".into()));
+                    }
+                }
+                if !chunk_args.is_empty() {
+                    self.bytes += chunk_args.len();
+                    self.repeat_args.push(&chunk_args);
+                    entry.arguments.push_str(&chunk_args);
                 }
             }
         }
@@ -399,8 +501,8 @@ impl StreamAssembler {
             reasoning_bytes: self.reasoning.len(),
             tool_bytes: self
                 .calls
-                .values()
-                .map(|(_, name, args)| name.len() + args.len())
+                .iter()
+                .map(|c| c.name.len() + c.arguments.len())
                 .sum(),
         }
     }
@@ -416,9 +518,9 @@ impl StreamAssembler {
     pub fn finish(self) -> ModelResponse {
         let mut tool_calls: Vec<ToolCall> = self
             .calls
-            .into_values()
-            .filter(|(_, name, _)| !name.trim().is_empty())
-            .map(|(id, name, args)| ToolCall::from_raw(id, name.trim(), &args))
+            .into_iter()
+            .filter(|c| !c.name.trim().is_empty())
+            .map(|c| ToolCall::from_raw(c.id, c.name.trim(), &c.arguments))
             .collect();
         unique_ids(&mut tool_calls);
         ModelResponse {
@@ -668,8 +770,51 @@ fn http_exchange(
     let mut asm = StreamAssembler::new(cfg.max_response_bytes as usize);
     let mut lines = BufReader::new(reader);
     let mut line = Vec::new();
+    let mut event_data: Option<String> = None;
     let mut saw_data = false;
+    let mut saw_done = false;
     let mut last_progress = Progress::default();
+
+    enum SseAction {
+        Continue,
+        Done,
+        Repetition,
+    }
+
+    let dispatch = |raw_data: &str,
+                    asm: &mut StreamAssembler,
+                    saw_data: &mut bool,
+                    saw_done: &mut bool,
+                    last_progress: &mut Progress|
+     -> Result<SseAction, ProviderError> {
+        let data = raw_data.trim();
+        if data.is_empty() {
+            return Ok(SseAction::Continue);
+        }
+        *saw_data = true;
+        if data == "[DONE]" {
+            *saw_done = true;
+            return Ok(SseAction::Done);
+        }
+        let chunk: Value = serde_json::from_str(data)
+            .map_err(|e| ProviderError::Malformed(format!("invalid stream chunk: {e}")))?;
+        if let Some(delta) = asm.feed(&chunk)?
+            && tx.send(WorkerMsg::Text(delta)).is_err()
+        {
+            return Err(ProviderError::Interrupted);
+        }
+        let progress = asm.progress();
+        if progress != *last_progress {
+            *last_progress = progress;
+            // Never block the stream on a slow consumer; drop if the queue is full.
+            let _ = tx.try_send(WorkerMsg::Progress(progress));
+        }
+        if asm.repetition().is_some() {
+            return Ok(SseAction::Repetition);
+        }
+        Ok(SseAction::Continue)
+    };
+
     loop {
         if stopped() {
             return Err(ProviderError::Interrupted);
@@ -680,20 +825,58 @@ fn http_exchange(
             .read_until(b'\n', &mut line)
             .map_err(|e| ProviderError::Connection(e.to_string()))?;
         if n == 0 {
+            if let Some(data) = event_data.take() {
+                match dispatch(
+                    &data,
+                    &mut asm,
+                    &mut saw_data,
+                    &mut saw_done,
+                    &mut last_progress,
+                )? {
+                    SseAction::Continue | SseAction::Done => {}
+                    SseAction::Repetition => {
+                        let mut r = asm.finish();
+                        r.finish_reason = FINISH_REPETITION.into();
+                        return Ok(r);
+                    }
+                }
+            }
             break;
         }
         if !line.ends_with(b"\n") && n >= 1 << 20 {
             return Err(ProviderError::Malformed("SSE line exceeds 1 MiB".into()));
         }
-        let text = String::from_utf8_lossy(&line);
-        let text = text.trim();
-        if text.is_empty() || text.starts_with(':') {
+        let raw = String::from_utf8_lossy(&line);
+        let text = raw.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            if let Some(data) = event_data.take() {
+                match dispatch(
+                    &data,
+                    &mut asm,
+                    &mut saw_data,
+                    &mut saw_done,
+                    &mut last_progress,
+                )? {
+                    SseAction::Continue => {}
+                    SseAction::Done => break,
+                    SseAction::Repetition => {
+                        // Closing the connection makes llama.cpp-style servers stop generating.
+                        let mut r = asm.finish();
+                        r.finish_reason = FINISH_REPETITION.into();
+                        return Ok(r);
+                    }
+                }
+            }
             continue;
         }
-        let Some(data) = text.strip_prefix("data:") else {
+        if text.starts_with(':') {
+            continue;
+        }
+        let Some(rest) = text.strip_prefix("data:") else {
             // A server that ignored stream=true and returned a plain JSON body.
-            if !saw_data && text.starts_with('{') {
-                let mut rest = text.to_string();
+            let trimmed = text.trim();
+            if !saw_data && event_data.is_none() && trimmed.starts_with('{') {
+                let mut rest = trimmed.to_string();
                 lines
                     .read_to_string(&mut rest)
                     .map_err(|e| ProviderError::Connection(e.to_string()))?;
@@ -703,33 +886,22 @@ fn http_exchange(
             }
             continue; // event:, id:, retry: fields
         };
-        let data = data.trim();
-        saw_data = true;
-        if data == "[DONE]" {
-            break;
-        }
-        let chunk: Value = serde_json::from_str(data)
-            .map_err(|e| ProviderError::Malformed(format!("invalid stream chunk: {e}")))?;
-        if let Some(delta) = asm.feed(&chunk)?
-            && tx.send(WorkerMsg::Text(delta)).is_err()
-        {
-            return Err(ProviderError::Interrupted);
-        }
-        let progress = asm.progress();
-        if progress != last_progress {
-            last_progress = progress;
-            // Never block the stream on a slow consumer; drop if the queue is full.
-            let _ = tx.try_send(WorkerMsg::Progress(progress));
-        }
-        if asm.repetition().is_some() {
-            // Closing the connection makes llama.cpp-style servers stop generating.
-            let mut r = asm.finish();
-            r.finish_reason = FINISH_REPETITION.into();
-            return Ok(r);
+        let payload = rest.strip_prefix(' ').unwrap_or(rest);
+        match &mut event_data {
+            Some(buf) => {
+                buf.push('\n');
+                buf.push_str(payload);
+            }
+            None => event_data = Some(payload.to_string()),
         }
     }
     if !saw_data {
         return Err(ProviderError::Malformed("empty stream".into()));
+    }
+    if !saw_done && !asm.has_finish_reason() {
+        return Err(ProviderError::Connection(
+            "stream ended before completion".into(),
+        ));
     }
     Ok(asm.finish())
 }
@@ -940,6 +1112,123 @@ mod tests {
         assert_eq!(ids.len(), 3, "ids must be unique: {ids:?}");
         assert_eq!(r.usage.prompt_tokens, 12);
         assert_eq!(r.usage.completion_tokens, 0);
+    }
+
+    #[test]
+    fn error_null_ignored_and_embedded_error_maps_to_http() {
+        // Non-streaming: "error": null succeeds.
+        let ok = json!({
+            "error": null,
+            "choices": [{"message": {"content": "fine"}, "finish_reason": "stop"}]
+        });
+        assert_eq!(parse_completion(&ok).unwrap().content, "fine");
+
+        // Non-streaming: embedded error with 400..600 code maps to ProviderError::Http.
+        let rate_limited = json!({"error": {"code": 429, "message": "rate limited"}});
+        assert_eq!(
+            parse_completion(&rate_limited),
+            Err(ProviderError::Http {
+                status: 429,
+                detail: "rate limited".into(),
+            })
+        );
+
+        // Non-streaming: non-HTTP or missing code defaults to 500.
+        let overflow = json!({"error": {"code": "context_length_exceeded", "message": "too long"}});
+        assert_eq!(
+            parse_completion(&overflow),
+            Err(ProviderError::Http {
+                status: 500,
+                detail: "too long".into(),
+            })
+        );
+
+        // Streaming: "error": null succeeds, non-null error maps to ProviderError::Http.
+        let mut a = StreamAssembler::new(0);
+        assert_eq!(
+            a.feed(&json!({"error": null, "choices": [{"delta": {"content": "ok"}}]}))
+                .unwrap(),
+            Some("ok".into())
+        );
+        let err = a.feed(&json!({"error": {"code": "503", "message": "upstream overloaded"}}));
+        assert_eq!(
+            err,
+            Err(ProviderError::Http {
+                status: 503,
+                detail: "upstream overloaded".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn stream_assembler_disambiguates_repeated_and_omitted_tool_indexes() {
+        // Repeated index: 0 with changing ids (Ollama / proxy pattern).
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}}
+        ]}}]}))
+            .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_2", "function": {"name": "find", "arguments": "{\"glob\":\"*.rs\"}"}}
+        ]}}]}))
+            .unwrap();
+        let r = a.finish();
+        assert_eq!(r.tool_calls.len(), 2);
+        assert_eq!(r.tool_calls[0].name, "read");
+        assert_eq!(r.tool_calls[0].arguments, json!({"path": "a.rs"}));
+        assert_eq!(r.tool_calls[1].name, "find");
+        assert_eq!(r.tool_calls[1].arguments, json!({"glob": "*.rs"}));
+
+        // Repeated index: 0 without ids, separated by complete JSON arguments (including "{}").
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"name": "status", "arguments": "{}"}}
+        ]}}]}))
+        .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"name": "read", "arguments": "{\"pa"}}
+        ]}}]}))
+        .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "th\":\"b.rs\"}"}}
+        ]}}]}))
+        .unwrap();
+        let r = a.finish();
+        assert_eq!(r.tool_calls.len(), 2);
+        assert_eq!(r.tool_calls[0].name, "status");
+        assert_eq!(r.tool_calls[0].arguments, json!({}));
+        assert_eq!(r.tool_calls[1].name, "read");
+        assert_eq!(r.tool_calls[1].arguments, json!({"path": "b.rs"}));
+
+        // Omitted index across sequential chunks and multiple calls in one chunk.
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"id": "c1", "function": {"name": "read", "arguments": "{\"path\":\"x\"}"}},
+            {"id": "c2", "function": {"name": "find", "arguments": "{\"glob\":\"*\"}"}}
+        ]}}]}))
+        .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"function": {"name": "edit", "arguments": "{\"path\":\"y\"}"}}
+        ]}}]}))
+        .unwrap();
+        let r = a.finish();
+        assert_eq!(r.tool_calls.len(), 3);
+        assert_eq!(r.tool_calls[0].name, "read");
+        assert_eq!(r.tool_calls[1].name, "find");
+        assert_eq!(r.tool_calls[2].name, "edit");
+    }
+
+    #[test]
+    fn empty_finish_reason_does_not_overwrite_earlier_reason() {
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "tool_calls"}]}))
+            .unwrap();
+        a.feed(&json!({"choices": [{"delta": {}, "finish_reason": ""}]}))
+            .unwrap();
+        a.feed(&json!({"choices": [{"delta": {}, "finish_reason": "   "}]}))
+            .unwrap();
+        assert!(a.has_finish_reason());
+        assert_eq!(a.finish().finish_reason, "tool_calls");
     }
 
     #[test]
