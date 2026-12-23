@@ -40,6 +40,9 @@ whim                                  # interactive session in the current direc
 whim run "fix the failing test in src/parser.rs"   # one task, then exit
 whim run --json "..."                 # machine-readable result
 whim plan "where should retries go?"  # one read-only task
+whim run --until "cargo test" "fix the parser"  # keep going until the command passes
+whim run --image shot.png "match this layout"   # send an image
+whim run --effort high "find the race"          # reasoning effort
 whim map retry                       # local source outline, no model
 whim tests src/provider.rs           # suggest related tests
 whim run --map --skill review "review retries"  # add only requested context
@@ -60,7 +63,7 @@ In the interactive session, assistant text streams as it is generated and each t
 
 On a terminal the prompt is a line editor. Up and Down recall earlier messages (kept per workspace in `.whim/history`, with known secret values removed), Ctrl-R searches them, and Tab completes `/commands` and `@paths`. Text pasted over several lines stays one message; Alt-Enter or a trailing `\` starts a new line. Every file change is shown as a diff, and with `--write ask` the diff comes before the question.
 
-See [On-demand workflows](docs/WORKFLOWS.md) for language server navigation, model routing, user skills, selective undo, worktrees and the costs of each option. Normal tasks have no mandatory planning step.
+See [On-demand workflows](docs/WORKFLOWS.md) for goal loops, images, reasoning effort, language server navigation, model routing, user skills, selective undo, worktrees and the costs of each option. Normal tasks have no mandatory planning step.
 
 ## Configuration
 
@@ -88,7 +91,7 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
 | `vllm` | local (or your own server) | `http://127.0.0.1:8000/v1` | none |
 | `custom` | anywhere | `--base-url` | `--api-key-env VAR` or `WHIM_API_KEY` |
 
-`custom` covers any other OpenAI-compatible endpoint, hosted or self-hosted. Every preset goes through the same agent loop, tools, permission policy and context handling. The only provider-specific behavior is that llama.cpp's `cache_prompt` hint is sent to loopback servers (turn it off with `--no-cache`).
+`custom` covers any other OpenAI-compatible endpoint, hosted or self-hosted. Every preset goes through the same agent loop, tools, permission policy and context handling. Provider-specific behavior is limited to a few request fields: llama.cpp's `cache_prompt` hint for loopback servers, `cache_control` for Claude models on OpenRouter (both turned off by `--no-cache`), and the field that carries `--effort`. See [Model options](docs/WORKFLOWS.md#model-options-and-failures).
 
 Some built-in defaults still date from the research phase, which used small local models, and are not a recommendation: with no provider set Whim uses the `llamacpp` preset with model name `local`, `context_budget` is 12,288 tokens and `max_tokens` is 1,024. If you don't set `max_tokens`, Whim raises it to 4,096 for the rest of the session after the first reply that gets cut off, and retries that reply; a value you set is never raised. With a larger model, hosted or local, set `-m`, `--context-budget` and `--max-tokens` (or their config keys) to match it.
 
@@ -150,6 +153,7 @@ Their tools appear as `mcp__<server>__<tool>` and need approval by default (`mcp
 - Reasoning from thinking models (`reasoning_content` or `reasoning`) is collected separately, never displayed and never sent back to the model. If a model finishes with no answer text and only reasoning, Whim can use that reasoning as the answer, labelled as such (`answer_from_reasoning` in `--json` output). Reasoning channels are not guaranteed to be user-facing, so this is on by default only for local (loopback) servers; set it with `--reasoning-answer on|off` or `"reasoning_answer": true|false` in the config file. Reasoning cut off by `max_tokens` is never used.
 - When a task explicitly asks for only a value ("return only the endpoint", "reply with just the number", "no explanation") and the model's final reply looks explained (more than one line, more than six words, or Markdown bold), Whim asks the model once to restate its answer with nothing else. The restatement is the model's own text; Whim never trims or extracts the answer itself. It is used only if it is a finished, non-empty reply without tool calls; otherwise the original answer stands. It costs at most one extra turn, is recorded as `answer_format_retry` events, sets `answer_reformatted: true` in `--json` output, and can be turned off with `--answer-format-retry off` or `"answer_format_retry": false`. The system prompt also asks for exactly the requested format. Whether this improves results has not been measured yet.
 - Streaming responses with incremental assembly of interleaved tool calls; defensive parsing of malformed responses; invalid tool-argument JSON is returned to the model as an error instead of being executed with empty arguments.
+- Temporary provider failures (HTTP 408, 429, 502, 503, 504, 529, and lost connections to a remote server) are retried up to 3 times with a growing delay, or after the server's `Retry-After`. Set `--retries N` or `"retries"`, 0 to turn it off. Nothing is retried after answer text was shown.
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
 - Progress indicator: while a model request is in flight, an interactive terminal shows one self-erasing stderr line, `waiting for model… 12s`, `thinking… ~300 tokens, 25s`, or `writing tool call… ~80 tokens, 31s`. It is built from byte counts only; reasoning text is never displayed. It updates at most every 200 ms, also while the server is still reading the prompt, and is off when stderr is not a terminal, in `--json` mode, and with `TERM=dumb`.
 - Repetition stop: if the newest streamed output (answer text, reasoning, or tool-call arguments) is one block repeated back to back at least 4 times and at least 1,536 bytes in total, Whim closes the stream, keeps one copy of the text, runs none of that response's tool calls, and ends with status `repetition`. The check is exact (KMP over the last 4 KB, every 128 bytes), so near-repeats such as an incrementing counter are not caught, and a file the model writes that legitimately ends in many identical lines would be stopped too. Non-streamed responses are checked after they arrive.
@@ -223,6 +227,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 ## Limitations
 
 - **`exec` is not sandboxed.** An approved command runs with your full user privileges, filesystem and network access. Workspace path checks apply only to Whim's own file tools. Use `exec=ask` (the default) and read each command, or `exec=deny`.
+- A command given to `--until` or `/until` runs without a question, also with `exec=deny`, because you typed it. It runs code the model may just have changed.
 - Path checks cannot defeat a concurrent process running as you that swaps directories between check and use; they prevent accidents and model mistakes, not a local attacker.
 - Secret redaction only covers values Whim knows about (credential-looking environment variables and the configured API key).
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.

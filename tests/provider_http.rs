@@ -270,7 +270,7 @@ fn cancel_is_responsive_during_a_stalled_stream() {
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
     );
     let mut p = provider(&base, true, None);
-    let flag = cancel_after(300);
+    let flag = cancel_after(1000);
     let mut shown = String::new();
     let mut beats = 0;
     let t = std::time::Instant::now();
@@ -280,6 +280,7 @@ fn cancel_is_responsive_during_a_stalled_stream() {
         &mut |ev| match ev {
             StreamEvent::Text(s) => shown.push_str(s),
             StreamEvent::Progress(_) => beats += 1,
+            StreamEvent::Notice(_) => {}
         },
         Some(&flag),
     );
@@ -378,6 +379,171 @@ fn looping_reasoning_stream_is_cut_short() {
     assert_eq!(r.finish_reason, whim::provider::FINISH_REPETITION);
     assert!(r.reasoning.len() < 3_000, "{}", r.reasoning.len());
 }
+
+fn quick(base: &str) -> OpenAiProvider {
+    OpenAiProvider::new(OpenAiConfig {
+        base_url: base.into(),
+        stream: false,
+        retry_base: std::time::Duration::from_millis(5),
+        ..Default::default()
+    })
+}
+
+fn ok_reply() -> String {
+    let body = json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]});
+    http("200 OK", "application/json", &body.to_string())
+}
+
+#[test]
+fn temporary_failures_are_retried_and_others_are_not() {
+    let busy = || http("503 Service Unavailable", "text/plain", "Loading model");
+    let (base, seen) = serve(vec![busy(), busy(), ok_reply()]);
+    let mut p = quick(&base);
+    let mut notices = Vec::new();
+    let r = p.complete(
+        &[Message::user("hi")],
+        &[],
+        &mut |ev| {
+            if let StreamEvent::Notice(n) = ev {
+                notices.push(n.to_string());
+            }
+        },
+        None,
+    );
+    assert_eq!(r.unwrap().content, "ok");
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[0].contains("503") && notices[0].contains("retry 1 of 3"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].body, seen[2].body, "the same request is sent");
+    drop(seen);
+
+    // The limit holds.
+    let (base, seen) = serve(vec![busy(), busy(), busy(), busy(), ok_reply()]);
+    let r = ask(&mut quick(&base)).0;
+    assert!(matches!(r, Err(ProviderError::Http { status: 503, .. })));
+    assert_eq!(seen.lock().unwrap().len(), 4);
+
+    for (status, body) in [
+        ("401 Unauthorized", "bad key"),
+        ("429 Too Many Requests", "insufficient_quota"),
+    ] {
+        let (base, seen) = serve(vec![http(status, "text/plain", body), ok_reply()]);
+        assert!(ask(&mut quick(&base)).0.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1, "{status}");
+    }
+}
+
+#[test]
+fn retry_after_is_honoured_and_a_long_one_is_reported_at_once() {
+    let limited = |wait: u32| {
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {wait}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow"
+        )
+    };
+    let (base, _) = serve(vec![limited(1), ok_reply()]);
+    let start = std::time::Instant::now();
+    assert!(ask(&mut quick(&base)).0.is_ok());
+    assert!(start.elapsed().as_millis() >= 1000);
+
+    let (base, seen) = serve(vec![limited(3600), ok_reply()]);
+    let start = std::time::Instant::now();
+    assert!(ask(&mut quick(&base)).0.is_err());
+    assert!(start.elapsed().as_secs() < 5);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn waiting_for_a_retry_can_be_interrupted() {
+    let wait =
+        "HTTP/1.1 429 Slow\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (base, _) = serve(vec![wait.into()]);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let start = std::time::Instant::now();
+    let r = quick(&base).complete(
+        &[Message::user("hi")],
+        &[],
+        &mut |ev| {
+            if let StreamEvent::Notice(_) = ev {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        },
+        Some(&cancel),
+    );
+    assert_eq!(r, Err(ProviderError::Interrupted));
+    assert!(start.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn text_already_shown_is_never_requested_again() {
+    // The stream breaks after some text, in a way that is otherwise retried.
+    let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}]}\n\n";
+    let broken = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n{chunk}"
+    );
+    let (base, seen) = serve(vec![broken, ok_reply()]);
+    let mut p = provider(&base, true, None);
+    let (r, shown) = ask(&mut p);
+    assert!(r.is_err());
+    assert_eq!(shown, "par");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn refused_parameters_are_left_out_from_then_on() {
+    let refuse = |msg: &str| http("400 Bad Request", "application/json", msg);
+    let (base, seen) = serve(vec![
+        refuse(
+            "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+        ),
+        refuse("Unsupported value: 'temperature' does not support 0 with this model."),
+        ok_reply(),
+        ok_reply(),
+    ]);
+    let mut p = quick(&base);
+    assert!(ask(&mut p).0.is_ok());
+    assert!(ask(&mut p).0.is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[0].body["max_tokens"], 1024);
+    for s in &seen[2..] {
+        assert_eq!(s.body["max_completion_tokens"], 1024);
+        assert_eq!(s.body.get("max_tokens"), None);
+        assert_eq!(s.body.get("temperature"), None);
+        assert_eq!(s.body["seed"], 0, "only what was refused is dropped");
+    }
+}
+
+#[test]
+fn effort_and_cache_hints_follow_the_service() {
+    let payload = |base: &str, model: &str, effort: Option<&str>, cache: bool| {
+        OpenAiProvider::new(OpenAiConfig {
+            base_url: base.into(),
+            model: model.into(),
+            effort: effort.map(str::to_string),
+            cache_prompt: cache,
+            ..Default::default()
+        })
+        .build_payload(&[Message::user("hi")], &[])
+    };
+    let router = "https://openrouter.ai/api/v1";
+    let p = payload(router, "anthropic/claude-opus-5.6", Some("high"), true);
+    assert_eq!(p["reasoning"], json!({"effort": "high"}));
+    assert_eq!(p["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(p.get("reasoning_effort"), None);
+    for p in [
+        payload(router, "anthropic/claude-opus-5.6", None, false),
+        payload(router, "openai/gpt-6", None, true),
+        payload("https://api.openai.com/v1", "anthropic/x", None, true),
+    ] {
+        assert_eq!(p.get("cache_control"), None);
+        assert_eq!(p.get("reasoning"), None);
+        assert_eq!(p.get("reasoning_effort"), None);
+    }
+    let p = payload("https://api.openai.com/v1", "gpt-6", Some("low"), true);
+    assert_eq!(p["reasoning_effort"], "low");
+}
+
 #[test]
 fn ollama_repeated_and_omitted_tool_call_indexes_assemble_distinct_calls() {
     let sse = concat!(

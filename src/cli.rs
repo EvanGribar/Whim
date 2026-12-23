@@ -12,11 +12,13 @@ use crate::agent::{
     Agent, AgentConfig, AgentResult, SYSTEM_PROMPT, Status, UiEvent, valid_session_id,
 };
 use crate::command_rules::{CommandRules, parse_rule};
+use crate::compat::parse_effort;
 use crate::config::{self, Overrides, PRESETS, Settings};
 use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
 use crate::diff::{Diff, LineKind, diff};
 use crate::events::{load_events, summarize};
 use crate::fileio;
+use crate::image::Image;
 use crate::input::{Input, LineInput};
 use crate::instructions::{self, Instructions};
 use crate::jobs::{self, JobState};
@@ -58,6 +60,12 @@ USAGE:
 OPTIONS:
       --skill NAME          Load user skills/NAME/SKILL.md for a task
       --route MODE          fast | strong | auto (uses WHIM_FAST_MODEL on same endpoint)
+      --until <COMMAND>     When the model says it is done, run COMMAND; if it fails,
+                            give the output back and let the model continue
+      --image <FILE>        Send a PNG, JPEG, GIF or WebP with the task (repeatable)
+      --effort <LEVEL>      Reasoning effort: none | minimal | low | medium | high |
+                            xhigh | max (which ones work depends on the model)
+      --retries <N>         Extra attempts after a rate limit or overload (default: 3)
       --map                 Attach a ranked outline to a task
       --lsp-server PATH     Absolute language server executable for nav or agent tools
       --lsp-arg ARG         Argument for the server, repeatable
@@ -85,7 +93,7 @@ OPTIONS:
       --temperature <F>     Sampling temperature (default: 0)
       --seed <N>            Sampling seed (default: 0)
       --no-stream           Disable streaming responses
-      --no-cache            Do not send llama.cpp cache_prompt
+      --no-cache            Do not send prompt cache hints (llama.cpp, Claude on OpenRouter)
       --allow-insecure-http Allow sending an API key over http:// to a non-local host
       --reasoning-answer <on|off>
                             Use a thinking model's reasoning as the answer when it
@@ -122,6 +130,9 @@ pub(crate) const CHAT_HELP: &str = "\
 /reset  clear the conversation
 /plan TASK  investigate with read-only tools for one task
 /skill NAME TASK  apply a user skill
+/until COMMAND  after each task run COMMAND and continue until it passes; `off` stops
+/image PATH  send an image with the next message
+/effort LEVEL  change reasoning effort; `default` leaves it to the model
 /fork  copy the current saved conversation to a new session
 /delegate NAME TASK  run a separate agent in a new Git worktree
 /map [QUERY]  show ranked source symbols
@@ -159,6 +170,8 @@ pub struct Cli {
     pub map: bool,
     pub lsp_server: Option<String>,
     pub lsp_args: Vec<String>,
+    pub until: Option<String>,
+    pub images: Vec<PathBuf>,
     pub help: bool,
     pub version: bool,
 }
@@ -255,6 +268,10 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--skill" => cli.skill = Some(value(&flag)?),
             "--route" => cli.route = Some(value(&flag)?),
             "--map" => cli.map = true,
+            "--until" => cli.until = Some(value(&flag)?),
+            "--image" => cli.images.push(PathBuf::from(value(&flag)?)),
+            "--effort" => cli.overrides.effort = Some(parse_effort(&value(&flag)?)?),
+            "--retries" => cli.overrides.retries = Some(parse_num(&flag, &value(&flag)?)?),
             "--lsp-server" => cli.lsp_server=Some(value(&flag)?),
             "--lsp-arg" => cli.lsp_args.push(value(&flag)?),
             "--" => rest_is_task = true,
@@ -277,12 +294,23 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     if (cli.file.is_some() || cli.checkpoint.is_some()) && cli.command != "undo" {
         return Err("--file and --checkpoint require undo".into());
     }
-    if (cli.skill.is_some() || cli.route.is_some() || cli.map)
+    if (cli.skill.is_some() || cli.route.is_some() || cli.map || !cli.images.is_empty())
         && !(matches!(cli.command.as_str(), "run" | "plan" | "delegate")
             || cli.command == "resume" && cli.positional.len() > 1
             || cli.command == "continue" && !cli.positional.is_empty())
     {
-        return Err("--skill, --map and --route require a single task".into());
+        return Err("--skill, --map, --route and --image require a single task".into());
+    }
+    if let Some(cmd) = &cli.until {
+        if !matches!(
+            cli.command.as_str(),
+            "run" | "chat" | "resume" | "continue" | ""
+        ) {
+            return Err("--until requires run, chat, resume or continue".into());
+        }
+        if cmd.trim().is_empty() {
+            return Err("--until requires a command".into());
+        }
     }
     if !cli.lsp_args.is_empty() && cli.lsp_server.is_none() {
         return Err("--lsp-arg requires --lsp-server".into());
@@ -650,6 +678,8 @@ fn build_agent(
         seed: s.seed,
         cache_prompt: s.cache_prompt,
         stream: s.stream,
+        effort: s.effort.clone(),
+        retries: s.retries,
         ..Default::default()
     });
     let mut perms = PermissionPolicy::new(s.exec, s.write)
@@ -700,12 +730,24 @@ fn build_agent(
         syntax_check: s.syntax_check,
         ..Default::default()
     };
+    // Read before the session exists, so a wrong path leaves nothing behind.
+    let images = cli
+        .images
+        .iter()
+        .map(|p| Image::load(p))
+        .collect::<Result<Vec<_>, _>>()?;
     let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
     let mut agent = match resume {
         Some(id) => Agent::resume(&workspace, Box::new(provider), config, perms, redactor, id),
         None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),
     }
     .map_err(|e| format!("cannot start session in {}: {e}", workspace.display()))?;
+    if let Some(cmd) = &cli.until {
+        set_until(&mut agent, cmd)?;
+    }
+    for image in images {
+        agent.attach_image(image)?;
+    }
     if let Some(program) = &cli.lsp_server {
         agent.add_external_tools(vec![
             crate::navigation::Navigation::new(program, &cli.lsp_args)?.spec(),
@@ -788,6 +830,15 @@ fn build_agent(
         }));
     }
     Ok(agent)
+}
+
+/// The user's own command needs no approval, but a deny rule still wins.
+fn set_until(agent: &mut Agent, cmd: &str) -> Result<(), String> {
+    if let Some(rule) = agent.permissions.rules().denied(cmd) {
+        return Err(format!("the check matches the denied command `{rule}`"));
+    }
+    agent.config.until = Some(cmd.trim().to_string());
+    Ok(())
 }
 
 /// Start the configured MCP servers and register their tools. A server that
@@ -1084,6 +1135,7 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
                     child.positional = parts.map(str::to_owned).collect();
                     child.lsp_server = None;
                     child.lsp_args.clear();
+                    child.until = None;
                     child.overrides.write = Some(agent.permissions.write);
                     if let Err(e) = isolated(&child) {
                         eprintln!("{e}");
@@ -1118,6 +1170,44 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
                         Err(e) => eprintln!("{e}"),
                     }
                 }
+                "until" => match cmd.trim_start_matches("until").trim() {
+                    "" => match &agent.config.until {
+                        Some(c) => eprintln!("check after each task: {c}"),
+                        None => eprintln!("no check set (usage: /until COMMAND)"),
+                    },
+                    "off" => {
+                        agent.config.until = None;
+                        eprintln!("no check runs after a task");
+                    }
+                    c => match set_until(&mut agent, c) {
+                        Ok(()) => eprintln!("check after each task: {c}"),
+                        Err(e) => eprintln!("{}", style.yellow(&e)),
+                    },
+                },
+                "image" => {
+                    let path = cmd.trim_start_matches("image").trim().trim_matches('"');
+                    let loaded = Image::load(Path::new(path)).and_then(|i| {
+                        let name = i.name.clone();
+                        agent.attach_image(i).map(|()| name)
+                    });
+                    match loaded {
+                        Ok(name) => eprintln!("{name} goes with your next message"),
+                        Err(e) => eprintln!("{}", style.yellow(&e)),
+                    }
+                }
+                "effort" => match parts.next() {
+                    Some("default") => {
+                        agent.set_effort(None);
+                        eprintln!("effort: the model's default");
+                    }
+                    level => match parse_effort(level.unwrap_or("")) {
+                        Ok(e) => {
+                            agent.set_effort(Some(&e));
+                            eprintln!("effort: {e}");
+                        }
+                        Err(e) => eprintln!("{}", style.yellow(&e)),
+                    },
+                },
                 "reset" => {
                     agent.reset();
                     eprintln!("conversation cleared");
@@ -1788,6 +1878,10 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     );
     println!("stream        : {}", s.stream);
     println!("max_turns     : {}", s.max_turns);
+    println!("retries       : {}", s.retries);
+    if let Some(e) = &s.effort {
+        println!("effort        : {e}");
+    }
     println!("context_budget: {}", s.context_budget);
     if !s.test_commands.is_empty() {
         println!("test_commands : {}", s.test_commands.join(" | "));

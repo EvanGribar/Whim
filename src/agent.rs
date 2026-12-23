@@ -7,13 +7,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::answer_format;
 use crate::checkpoint::{Checkpoint, Checkpoints, UndoReport};
+use crate::compat;
 use crate::context::{
     Calibration, CompactionReport, ContextBudget, ObservationStore, estimate_messages_tokens,
     estimate_schema_tokens, is_context_overflow,
@@ -21,6 +22,7 @@ use crate::context::{
 use crate::diff::{Diff, diff};
 use crate::events::{EventLog, new_session_id};
 use crate::fileio;
+use crate::image::{Image, MAX_IMAGES};
 use crate::jobs::JobStore;
 use crate::loop_guard::{self, Action, LoopGuard};
 use crate::mcp::{self, DeferredServer, config::McpServerConfig};
@@ -35,7 +37,7 @@ use crate::syntax::SyntaxCheck;
 use crate::text;
 use crate::tools::{
     ErrorClass, ExternalSpec, LOAD_TOOLS, Limits, ToolEnv, ToolOutput, ToolRegistry,
-    default_registry, is_background,
+    default_registry, is_background, run_user_command,
 };
 use crate::verify::{self, Verification, VerificationStatus, VerificationTracker};
 use crate::workspace::Workspace;
@@ -74,6 +76,13 @@ fn length_continuation_note(completion_tokens: u64, only_reasoning: bool) -> Str
         )
     }
 }
+
+/// Failed runs of the user's check in one task before Whim gives up.
+const MAX_CHECK_RUNS: u32 = 8;
+/// Failed runs in a row with no file change in between before Whim gives up.
+const MAX_STALLED_CHECKS: u32 = 2;
+/// A full test suite can take longer than the limit for a model's command.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(900);
 
 const MALFORMED_TOOL_CALL_NOTE: &str = "[whim] Your last tool call was rejected before it ran: \
 its arguments were not valid JSON (they may have been cut off by the output token limit). \
@@ -141,6 +150,10 @@ pub struct AgentConfig {
     /// Most read-only tool calls (`read`, `find`, `read_obs`) from one model
     /// response that run at the same time. 1 runs every call in order, one at a time.
     pub max_parallel_tools: usize,
+    /// A command the user wants to pass. When the model says it is done, Whim
+    /// runs it and returns a failure to the model. It is the user's own command,
+    /// so it needs no approval.
+    pub until: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -158,6 +171,7 @@ impl Default for AgentConfig {
             verify_nudge: true,
             syntax_check: true,
             max_parallel_tools: DEFAULT_PARALLEL_TOOLS,
+            until: None,
         }
     }
 }
@@ -176,6 +190,8 @@ pub enum Status {
     Truncated,
     TurnLimit,
     LoopDetected,
+    /// The model finished, but the user's check still fails.
+    CheckFailed,
     /// The model's output degenerated into a repeated block; generation was stopped.
     Repetition,
     ProviderError,
@@ -189,6 +205,7 @@ impl Status {
             Status::Truncated => "truncated",
             Status::TurnLimit => "turn_limit",
             Status::LoopDetected => "loop_detected",
+            Status::CheckFailed => "check_failed",
             Status::Repetition => "repetition",
             Status::ProviderError => "provider_error",
             Status::Interrupted => "interrupted",
@@ -220,6 +237,24 @@ pub struct AgentResult {
     /// What Whim observed about testing after the last change, independent of
     /// what the model claims in `final_answer`.
     pub verification: Verification,
+    /// Present when the user gave a check (see [`AgentConfig::until`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckReport>,
+}
+
+/// Runs of the user's check in one task.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckReport {
+    pub command: String,
+    pub runs: u32,
+    pub passed: bool,
+    /// Failed runs in a row since the model last changed a file. What the check
+    /// itself writes, such as reports, is not progress.
+    #[serde(skip)]
+    stalled: u32,
+    /// Changes seen by the last run.
+    #[serde(skip)]
+    changes: Option<u32>,
 }
 
 /// Progress notifications for interactive front ends.
@@ -305,6 +340,8 @@ pub struct Agent {
     restored_active: Vec<String>,
     checkpoints: Checkpoints,
     pending_note: Option<String>,
+    /// Images to send with the next task.
+    pending_images: Vec<Image>,
     jobs: JobStore,
     /// The workspace after the last tool call, kept while a background
     /// command may change files at any time.
@@ -349,6 +386,19 @@ pub(crate) fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
         }
     }
     Ok(dir)
+}
+
+fn denied_check(rule: &str) -> String {
+    format!("the check matches the denied command `{rule}`")
+}
+
+enum Check {
+    Passed,
+    /// Carries the message for the model.
+    Failed(String),
+    /// Not run, because it matches this deny rule.
+    Denied(String),
+    Interrupted,
 }
 
 impl Agent {
@@ -445,6 +495,7 @@ impl Agent {
             return_reasoning: true,
             checkpoints: Checkpoints::open(checkpoint_dir),
             pending_note: None,
+            pending_images: Vec::new(),
             jobs: JobStore::default(),
             background: None,
             syntax: SyntaxCheck::default(),
@@ -594,9 +645,43 @@ impl Agent {
         Ok(r)
     }
 
+    /// Send an image with the next task.
+    pub fn attach_image(&mut self, image: Image) -> Result<(), String> {
+        if self.pending_images.len() >= MAX_IMAGES {
+            return Err(format!("at most {MAX_IMAGES} images can be sent at once"));
+        }
+        if let Some(dir) = &self.session_dir {
+            image
+                .save(&self.ws, &dir.join("images"))
+                .map_err(|e| format!("cannot store image {}: {e}", image.name))?;
+        }
+        self.pending_images.push(image);
+        Ok(())
+    }
+
+    /// Change the model's reasoning effort from the next request on.
+    pub fn set_effort(&mut self, effort: Option<&str>) -> bool {
+        self.provider.set_effort(effort)
+    }
+
+    /// Take images out of the history, leaving a note where they were. Returns
+    /// whether there were any.
+    fn drop_images(&mut self, why: &str) -> bool {
+        let mut any = false;
+        for m in &mut self.messages {
+            for image in std::mem::take(&mut m.images) {
+                any = true;
+                let c = m.content.get_or_insert_with(String::new);
+                c.push_str(&format!("\n[whim] image {} {why}", image.name));
+            }
+        }
+        any
+    }
+
     /// Forget the conversation (keeps the session's log and permissions).
     pub fn reset(&mut self) {
         self.messages.truncate(1);
+        self.pending_images.clear();
         self.guard = LoopGuard::default();
         self.persist_transcript();
     }
@@ -716,6 +801,16 @@ impl Agent {
             r.stop_reason = "interrupted".into();
             return;
         }
+        // A model without vision refuses every request that has an image in it,
+        // so an image it can't take must not stay in the conversation.
+        if let ProviderError::Http { status, detail } = &e
+            && compat::refuses_images(*status, detail)
+            && self.drop_images("was refused by the model server and is no longer attached")
+        {
+            self.notify(UiEvent::Notice(
+                "the model server refused the image; it was removed from the conversation",
+            ));
+        }
         r.status = Status::ProviderError;
         r.stop_reason = e.to_string();
         r.final_answer = format!("Provider error: {e}");
@@ -766,6 +861,17 @@ impl Agent {
             ));
         }
         let mut msgs = reconcile(t.messages);
+        for m in msgs.iter_mut().filter(|m| !m.images.is_empty()) {
+            let (kept, lost): (Vec<_>, Vec<_>) = std::mem::take(&mut m.images)
+                .into_iter()
+                .map(|mut i| (i.restore(&self.ws, &dir.join("images")), i))
+                .partition(|(ok, _)| *ok);
+            m.images = kept.into_iter().map(|(_, i)| i).collect();
+            for (_, i) in lost {
+                let c = m.content.get_or_insert_with(String::new);
+                c.push_str(&format!("\n[whim] image {} is no longer available", i.name));
+            }
+        }
         // Always use the current system prompt (it may have changed between versions).
         msgs[0] = Message::system(self.config.system_prompt.clone());
         self.messages = msgs;
@@ -874,6 +980,11 @@ impl Agent {
             }
             _ => self.messages.push(Message::user(content)),
         }
+        if !self.pending_images.is_empty()
+            && let Some(m) = self.messages.last_mut()
+        {
+            m.images.append(&mut self.pending_images);
+        }
         self.events.emit(
             "task",
             json!({"task": task, "workspace": self.ws.root().display().to_string()}),
@@ -897,6 +1008,16 @@ impl Agent {
             session_id: self.events.session_id.clone(),
             events_path: self.events.path().map(Path::to_path_buf),
             verification: self.verify.report(),
+            check: (!self.planning)
+                .then(|| self.config.until.clone())
+                .flatten()
+                .map(|command| CheckReport {
+                    command,
+                    runs: 0,
+                    passed: false,
+                    stalled: 0,
+                    changes: None,
+                }),
         };
         let guard_start = self.guard.interventions;
         let mut malformed_retries = 0u32;
@@ -938,11 +1059,16 @@ impl Agent {
                 let sent_raw =
                     estimate_schema_tokens(&schemas) + estimate_messages_tokens(&self.messages);
                 let observer = &mut self.observer;
+                let mut notices = Vec::new();
                 let mut on_text = |ev: StreamEvent<'_>| {
+                    if let StreamEvent::Notice(n) = ev {
+                        notices.push(n.to_string());
+                    }
                     if let Some(o) = observer.as_mut() {
                         match ev {
                             StreamEvent::Text(t) => o(UiEvent::Text(t)),
                             StreamEvent::Progress(p) => o(UiEvent::Generating(p)),
+                            StreamEvent::Notice(n) => o(UiEvent::Notice(n)),
                         }
                     }
                 };
@@ -953,6 +1079,10 @@ impl Agent {
                     Some(&self.cancel),
                 );
                 self.notify(UiEvent::GenerationDone);
+                for n in notices {
+                    self.events
+                        .emit("provider_retry", json!({"turn": turn, "note": n}));
+                }
                 let err = match result {
                     Ok(resp) => break (resp, sent_raw),
                     Err(e) => e,
@@ -1170,6 +1300,42 @@ impl Agent {
                 }
                 self.messages.push(Message::assistant(stored, vec![]));
                 if resp.finish_reason != "length"
+                    && let Some(check) = &mut r.check
+                {
+                    match self.run_check(turn, check) {
+                        Check::Passed => {}
+                        Check::Interrupted => {
+                            r.final_answer = answer;
+                            r.status = Status::Interrupted;
+                            r.stop_reason = "interrupted".into();
+                            break;
+                        }
+                        Check::Denied(rule) => {
+                            r.final_answer = answer;
+                            r.status = Status::CheckFailed;
+                            r.stop_reason = denied_check(&rule);
+                            break;
+                        }
+                        Check::Failed(note) => {
+                            r.final_answer = answer;
+                            let why = if check.stalled >= MAX_STALLED_CHECKS {
+                                "and the model changed no file since the run before"
+                            } else if check.runs >= MAX_CHECK_RUNS {
+                                "too many times"
+                            } else if turn >= self.config.max_turns {
+                                "and no turns are left"
+                            } else {
+                                self.messages.push(Message::user(note));
+                                self.persist_transcript();
+                                continue 'turns;
+                            };
+                            r.status = Status::CheckFailed;
+                            r.stop_reason = format!("the check failed {why}");
+                            break;
+                        }
+                    }
+                }
+                if resp.finish_reason != "length"
                     && !answer.is_empty()
                     && unchecked_answer.is_none()
                     && turn + 1 < self.config.max_turns
@@ -1279,6 +1445,29 @@ impl Agent {
         {
             r.final_answer = answer;
         }
+        // The last turn may have been the one that fixed it.
+        if r.status == Status::TurnLimit
+            && let Some(check) = &mut r.check
+        {
+            match self.run_check(r.turns, check) {
+                Check::Passed => {
+                    r.status = Status::Completed;
+                    r.stop_reason = "the check passed; no turns were left for an answer".into();
+                }
+                Check::Interrupted => {
+                    r.status = Status::Interrupted;
+                    r.stop_reason = "interrupted".into();
+                }
+                Check::Denied(rule) => {
+                    r.status = Status::CheckFailed;
+                    r.stop_reason = denied_check(&rule);
+                }
+                Check::Failed(_) => {
+                    r.status = Status::CheckFailed;
+                    r.stop_reason = "the check failed and no turns are left".into();
+                }
+            }
+        }
         r.guard_interventions = self.guard.interventions - guard_start;
         r.wall_ms = t0.elapsed().as_millis() as u64;
         self.note_background_changes();
@@ -1312,6 +1501,65 @@ impl Agent {
             }),
         );
         r
+    }
+
+    /// Run the user's check and, when it fails, word the result for the model.
+    fn run_check(&mut self, turn: u32, check: &mut CheckReport) -> Check {
+        // The user's own command needs no approval, but a deny rule still wins.
+        let denied = self.permissions.rules().denied(&check.command);
+        if let Some(rule) = denied {
+            return Check::Denied(rule);
+        }
+        self.note_background_changes();
+        let shown = format!(
+            "check: {}",
+            text::clip(&text::printable(&check.command), 120)
+        );
+        self.notify(UiEvent::Notice(&shown));
+        let limits = Limits {
+            exec_timeout: CHECK_TIMEOUT,
+            ..self.config.limits.clone()
+        };
+        let env = ToolEnv {
+            ws: &self.ws,
+            limits: &limits,
+            obs: &self.obs,
+            jobs: &self.jobs,
+            cancel: Some(&self.cancel),
+        };
+        let mut out = run_user_command(&env, &check.command);
+        out.text = self.redactor.text(&out.text);
+        self.checkpoints.note_command(&self.ws);
+        if out.error_class == ErrorClass::Interrupted {
+            return Check::Interrupted;
+        }
+        check.runs += 1;
+        check.passed = out.ok;
+        let changes = self.verify.changes();
+        check.stalled = if out.ok || check.changes != Some(changes) {
+            0
+        } else {
+            check.stalled + 1
+        };
+        check.changes = Some(changes);
+        self.verify.record_check(&check.command, &out);
+        self.events.emit(
+            "check",
+            json!({"turn": turn, "command": check.command, "run": check.runs, "passed": out.ok, "exit_code": out.exit_code}),
+        );
+        let first = out.text.lines().next().unwrap_or("").to_string();
+        self.notify(UiEvent::Notice(&format!(
+            "check {}: {first}",
+            if out.ok { "passed" } else { "failed" }
+        )));
+        if out.ok {
+            return Check::Passed;
+        }
+        let (output, _) = self.obs.maybe_spill(&out.text);
+        Check::Failed(format!(
+            "[whim] The task is not finished: the user's check `{}` fails.\n{output}\n\nFix the cause without weakening the check. Whim runs it again when you give your final answer.",
+            self.redactor.text(&check.command)
+        ))
     }
 
     fn should_ask_for_test(&mut self) -> bool {
@@ -1362,6 +1610,7 @@ impl Agent {
                 match ev {
                     StreamEvent::Text(t) => o(UiEvent::Text(t)),
                     StreamEvent::Progress(p) => o(UiEvent::Generating(p)),
+                    StreamEvent::Notice(n) => o(UiEvent::Notice(n)),
                 }
             }
         };
@@ -1876,6 +2125,15 @@ pub fn fork_session(ws: &Workspace, source: &str) -> io::Result<String> {
                 && entry.file_type()?.is_file()
             {
                 fs::copy(entry.path(), dest.join("obs").join(name))?;
+            }
+        }
+    }
+    if t.messages.iter().any(|m| !m.images.is_empty()) {
+        let (from, to) = (parent.join("images"), dest.join("images"));
+        for image in t.messages.iter_mut().flat_map(|m| &mut m.images) {
+            // One that can't be read is reported when the copy is resumed.
+            if image.restore(ws, &from) {
+                image.save(ws, &to).map_err(io::Error::other)?;
             }
         }
     }

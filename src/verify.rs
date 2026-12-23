@@ -140,6 +140,8 @@ struct TestRun {
     cmd: String,
     exit_code: Option<i32>,
     outcome: Outcome,
+    /// The user's own check (`--until`), run by Whim. Its exit status decides.
+    check: bool,
 }
 
 /// Tracks changes and test runs for one task.
@@ -282,6 +284,23 @@ impl VerificationTracker {
             cmd: text::clip(cmd, 200),
             exit_code: out.exit_code,
             outcome,
+            check: false,
+        });
+    }
+
+    /// Record a run of the user's check command. Its exit status is the result,
+    /// whatever the command is.
+    pub fn record_check(&mut self, cmd: &str, out: &ToolOutput) {
+        self.test_runs += 1;
+        self.last_test = Some(TestRun {
+            cmd: text::clip(cmd, 200),
+            exit_code: out.exit_code,
+            outcome: match out.error_class {
+                _ if out.ok => Outcome::Passed,
+                ErrorClass::ExecTimeout => Outcome::TimedOut,
+                _ => Outcome::Failed,
+            },
+            check: true,
         });
     }
 
@@ -332,8 +351,17 @@ impl VerificationTracker {
                     ),
                 };
                 let mut v = base(status, reason.into());
+                if t.check {
+                    v.reason = match t.outcome {
+                        Outcome::Passed => "the check passed after the last change",
+                        Outcome::TimedOut => "the check timed out",
+                        _ => "the check failed",
+                    }
+                    .into();
+                }
                 if self.changes == 0 && status == VerificationStatus::Verified {
-                    v.reason = "no files were changed; tests passed".into();
+                    let what = if t.check { "the check" } else { "tests" };
+                    v.reason = format!("no files were changed; {what} passed");
                 }
                 v.test_command = Some(t.cmd.clone());
                 v.exit_code = t.exit_code;

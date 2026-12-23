@@ -16,6 +16,37 @@ whim plan "trace payment validation and propose a fix"
 - On demand, Whim walks non-ignored paths, reusing entries in `.whim/outline-v1.json` with unchanged size and modification time. This metadata check can miss changes that preserve both. Use `--no-persist` to rebuild in memory without reading or updating the cache. The cache records names, line positions and import words. Limits include 20,000 files, 5 seconds of traversal, 512 KiB per source file, 64 MiB of fresh source and 8 MiB of disk cache. An incomplete scan is marked partial.
 - `plan` and `/plan TASK` restrict one task to read, find, observation retrieval and tool discovery. The next ordinary message can implement changes. Standalone planning skips MCP startup. Chat planning leaves existing background jobs and servers alone. Session logs and requested caches can still be written.
 
+## Keep going until a command passes
+
+```sh
+whim run --until "cargo test" "make the parser accept trailing commas"
+```
+
+- In chat, `/until COMMAND` applies to every following task and `/until off` stops it. It also works with `resume` and `continue`, not with `plan` or `delegate`.
+- When the model gives its final answer, Whim runs the command in the workspace. Exit status 0 ends the task as `verified`. Otherwise the output goes back to the model, which continues in the same task, so one undo reverts every attempt. A passing check costs no model request.
+- The task ends with status `check_failed` (exit code 2) after 8 failed runs, after 3 failures in a row with no file changed by the model in between (files the check itself writes do not count), or when `--max-turns` is used up. A run is stopped after 15 minutes.
+- If a background command changes files around the time the check passes, the task still completes, but `verification` in the result says the final files were not checked.
+- You typed the command, so it runs without a question and also with `--exec deny`. A `deny_commands` rule still wins. It runs code the model may just have changed, with your privileges.
+- The model could also make the check pass by changing the check. Whim tells it not to, but does not prevent it. Read the diff.
+- `--json` output gains `check` with the command, the number of runs and whether it passed.
+
+## Send images
+
+```sh
+whim run --image before.png --image after.png "what changed in this layout?"
+```
+
+In chat, `/image PATH` adds an image to your next message. PNG, JPEG, GIF and WebP are accepted, up to 5 MiB each and 8 per message. The type is read from the content, so other files are refused. The path may be outside the workspace because you name it; the model has no tool to attach images. Like the rest of the conversation, an image is sent again with each request until `/reset` or `/compact`. Its data is stored once in the session directory. If the server refuses the image, the task fails and the image is removed so the conversation can go on. The model needs vision support.
+
+## Model options and failures
+
+- `--effort LEVEL`, `"effort"` in the config file, or `/effort LEVEL` in chat. Levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`; the model decides which it accepts. Nothing is sent unless you set it. OpenRouter gets `reasoning.effort`, other services `reasoning_effort`.
+- Claude models on OpenRouter cache a prompt only when asked. Whim asks for `anthropic/` models, so later steps of a task can read the earlier ones from the cache. Writing to the cache costs more than plain input, so a task with a single request gets slightly more expensive. Turn it off with `--no-cache`.
+- When a model refuses `max_tokens` in favor of `max_completion_tokens`, or refuses `temperature` or `seed`, Whim says so, corrects the request, and keeps the correction for the session.
+- Retries are described in the README. A server that asks for a wait of more than 60 seconds, an exhausted quota, and a local server that is not running are reported at once.
+
+These options were tested against stub servers, not against the live services.
+
 ## Navigate with an installed language server
 
 ```sh
@@ -74,3 +105,15 @@ These measurements compare the full feature branch with the source tree of main 
 cargo build --locked --release --bin whim --example mcp_fake_server
 python evaluation/mcp_startup.py target/release/whim.exe target/release/examples/mcp_fake_server.exe --baseline PATH_TO_OLD_WHIM --defaults-only --runs 101
 ```
+
+### Check loop, images and model options
+
+Measured on Windows against the commit before these features (3650b9a), 101 shuffled release runs per case with a loopback stub. Request bodies were identical across both builds. The executable grew from 6,777,856 to 6,879,232 bytes.
+
+| Case | Before (median) | After (median) |
+|---|---|---|
+| One request, session saved | 20.93 ms | 20.44 ms |
+| One request, `--no-persist --no-instructions` | 14.67 ms | 14.83 ms |
+| Seven requests with six `read` calls | 58.66 ms | 58.77 ms |
+
+The differences are within the run-to-run variation. The effect of the new options on task success, cost or model latency has not been measured.
