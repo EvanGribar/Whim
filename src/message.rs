@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::image::Image;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -43,6 +45,10 @@ pub struct Message {
     /// Reasoning that led to these tool calls, sent back while the task runs.
     #[serde(flatten)]
     pub reasoning: Option<Reasoning>,
+    /// Images sent with this user message. The provider turns them into
+    /// content parts; this field itself never reaches a server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
 }
 
 /// Reasoning text under the field name the provider used for it, so it can be
@@ -80,6 +86,7 @@ impl Message {
             tool_calls: vec![],
             tool_call_id: None,
             reasoning: None,
+            images: vec![],
         }
     }
     pub fn user(text: impl Into<String>) -> Self {
@@ -89,6 +96,7 @@ impl Message {
             tool_calls: vec![],
             tool_call_id: None,
             reasoning: None,
+            images: vec![],
         }
     }
     pub fn assistant(text: Option<String>, tool_calls: Vec<ToolCallMsg>) -> Self {
@@ -98,6 +106,7 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             reasoning: None,
+            images: vec![],
         }
     }
     pub fn tool(id: impl Into<String>, text: impl Into<String>) -> Self {
@@ -107,6 +116,7 @@ impl Message {
             tool_calls: vec![],
             tool_call_id: Some(id.into()),
             reasoning: None,
+            images: vec![],
         }
     }
 }

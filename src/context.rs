@@ -6,6 +6,7 @@ use std::io::{BufReader, Write};
 use std::path::PathBuf;
 
 use crate::fileio::BoundedLines;
+use crate::image::IMAGE_TOKENS;
 use crate::message::{Message, Role};
 use crate::text;
 use crate::tools::{ErrorClass, ToolOutput};
@@ -19,7 +20,8 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
     messages
         .iter()
         .map(|m| {
-            let mut t = 4 + m.content.as_deref().map_or(0, estimate_tokens);
+            let mut t =
+                4 + m.content.as_deref().map_or(0, estimate_tokens) + m.images.len() * IMAGE_TOKENS;
             t += m
                 .reasoning
                 .as_ref()

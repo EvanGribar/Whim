@@ -69,4 +69,6 @@ Test a hostile-repository suite; malicious MCP tool metadata; exfiltration attem
 - `allow_commands` / `--allow-cmd` skip the approval question for commands whose every part starts with an allowed prefix. The parser is strict and falls back to asking (see `src/command_rules.rs`). An allowed program still runs with your full privileges and any arguments the model chooses.
 - `deny_commands` / `--deny-cmd` refuse matching commands in every mode. This is protection against mistakes, not against a determined command.
 - Rules come only from the user config file, flags and the chat, never from the workspace.
+- `--until COMMAND` and `/until COMMAND` run without approval in every `exec` mode, because the user wrote the command. A deny rule still refuses it. The model cannot set or change the command, but it can change files the command runs.
+- Images are attached only by the user (`--image`, `/image`). The content must be a PNG, JPEG, GIF or WebP file. Images are not redacted.
 - Control characters and text-direction overrides in commands, paths, diffs and tool results are printed as escapes, so model output or a file can't redraw the terminal to disguise a request. The model's own answer text is not filtered.
