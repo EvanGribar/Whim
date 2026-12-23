@@ -1,5 +1,7 @@
 //! Small string helpers that respect UTF-8 boundaries.
 
+use std::borrow::Cow;
+
 /// Largest index <= `i` that is a char boundary of `s`.
 pub fn floor_boundary(s: &str, i: usize) -> usize {
     if i >= s.len() {
@@ -43,6 +45,33 @@ pub fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// `s` with control characters and text-direction overrides spelled out, so text
+/// from a model or a file can't move the cursor, hide part of a command that is
+/// waiting for approval, or otherwise drive the terminal. Newlines and tabs stay.
+pub fn printable(s: &str) -> Cow<'_, str> {
+    let unsafe_char = |c: char| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    if !s.contains(unsafe_char) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if unsafe_char(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Keep the original allocation for valid UTF-8, including ordinary tool output.
+pub(crate) fn into_string_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Dice coefficient over character bigrams; 1.0 for identical strings.
 pub fn bigram_similarity(a: &str, b: &str) -> f64 {
     if a == b {
@@ -72,6 +101,15 @@ pub fn bigram_similarity(a: &str, b: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printable_neutralizes_terminal_control() {
+        assert_eq!(printable("a\tb\nç✓"), "a\tb\nç✓");
+        assert_eq!(
+            printable("rm x\r\x1b[2Kls \u{202e}"),
+            "rm x\\r\\u{1b}[2Kls \\u{202e}"
+        );
+    }
 
     #[test]
     fn boundaries_and_clip() {

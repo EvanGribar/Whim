@@ -40,6 +40,36 @@ pub struct Message {
     pub tool_calls: Vec<ToolCallMsg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Reasoning that led to these tool calls, sent back while the task runs.
+    #[serde(flatten)]
+    pub reasoning: Option<Reasoning>,
+}
+
+/// Reasoning text under the field name the provider used for it, so it can be
+/// returned the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reasoning {
+    /// llama.cpp and DeepSeek-style servers.
+    #[serde(rename = "reasoning_content")]
+    Content(String),
+    /// vLLM, Ollama and OpenRouter.
+    #[serde(rename = "reasoning")]
+    Plain(String),
+}
+
+impl Reasoning {
+    pub fn text(&self) -> &str {
+        match self {
+            Reasoning::Content(t) | Reasoning::Plain(t) => t,
+        }
+    }
+
+    pub fn map(&self, f: impl FnOnce(&str) -> String) -> Self {
+        match self {
+            Reasoning::Content(t) => Reasoning::Content(f(t)),
+            Reasoning::Plain(t) => Reasoning::Plain(f(t)),
+        }
+    }
 }
 
 impl Message {
@@ -49,6 +79,7 @@ impl Message {
             content: Some(text.into()),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning: None,
         }
     }
     pub fn user(text: impl Into<String>) -> Self {
@@ -57,6 +88,7 @@ impl Message {
             content: Some(text.into()),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning: None,
         }
     }
     pub fn assistant(text: Option<String>, tool_calls: Vec<ToolCallMsg>) -> Self {
@@ -65,6 +97,7 @@ impl Message {
             content: text,
             tool_calls,
             tool_call_id: None,
+            reasoning: None,
         }
     }
     pub fn tool(id: impl Into<String>, text: impl Into<String>) -> Self {
@@ -73,6 +106,7 @@ impl Message {
             content: Some(text.into()),
             tool_calls: vec![],
             tool_call_id: Some(id.into()),
+            reasoning: None,
         }
     }
 }
@@ -132,7 +166,7 @@ impl ToolCall {
     /// call's arguments are not valid JSON. The tool result already tells the
     /// model what was wrong.
     pub fn to_msg(&self) -> ToolCallMsg {
-        let arguments = if self.raw_arguments.is_empty() || self.parse_error.is_some() {
+        let arguments = if self.raw_arguments.trim().is_empty() || self.parse_error.is_some() {
             "{}".to_string()
         } else {
             self.raw_arguments.clone()
@@ -168,9 +202,31 @@ mod tests {
     fn unparseable_arguments_replay_as_empty_object() {
         let tc = ToolCall::from_raw("c1", "write", r#"{"path": "a", "content": "cut"#);
         assert!(tc.parse_error.is_some());
+        assert_eq!(tc.raw_arguments, r#"{"path": "a", "content": "cut"#);
         assert_eq!(tc.to_msg().function.arguments, "{}");
+
+        let ws = ToolCall::from_raw("c_ws", "read", "   \n\t  ");
+        assert!(ws.parse_error.is_none());
+        assert_eq!(ws.raw_arguments, "   \n\t  ");
+        assert_eq!(ws.to_msg().function.arguments, "{}");
+
         let ok = ToolCall::from_raw("c2", "read", r#"{"path": "a"}"#);
         assert_eq!(ok.to_msg().function.arguments, r#"{"path": "a"}"#);
+    }
+
+    #[test]
+    fn reasoning_goes_back_under_the_field_it_came_from() {
+        let mut m = Message::assistant(None, vec![]);
+        assert!(!serde_json::to_string(&m).unwrap().contains("reasoning"));
+        for (r, field) in [
+            (Reasoning::Content("why".into()), "reasoning_content"),
+            (Reasoning::Plain("why".into()), "reasoning"),
+        ] {
+            m.reasoning = Some(r);
+            let v = serde_json::to_value(&m).unwrap();
+            assert_eq!(v[field], "why");
+            assert_eq!(serde_json::from_value::<Message>(v).unwrap(), m);
+        }
     }
 
     #[test]

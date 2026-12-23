@@ -28,8 +28,10 @@ pub struct Usage {
 pub struct ModelResponse {
     pub content: String,
     /// Separate reasoning text (`reasoning_content` from llama.cpp/DeepSeek-style
-    /// servers, `reasoning` from vLLM/Ollama/OpenRouter). Not sent back to the model.
+    /// servers, `reasoning` from vLLM/Ollama/OpenRouter).
     pub reasoning: String,
+    /// The reasoning arrived in `reasoning` rather than `reasoning_content`.
+    pub plain_reasoning: bool,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub finish_reason: String,
@@ -88,6 +90,12 @@ pub trait Provider: Send {
         on_text: TextSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelResponse, ProviderError>;
+
+    /// Allow longer replies after one was cut off. Returns the new limit, or
+    /// `None` when the limit was set by the user or was already raised.
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 // ---------- robust response parsing ----------
@@ -133,6 +141,11 @@ fn content_text(v: Option<&Value>) -> String {
     }
 }
 
+fn is_plain_reasoning(v: &Value) -> bool {
+    content_text(v.get("reasoning_content")).is_empty()
+        && !content_text(v.get("reasoning")).is_empty()
+}
+
 /// Reasoning text from a message or delta, under either common field name.
 fn reasoning_text(v: &Value) -> String {
     let r = content_text(v.get("reasoning_content"));
@@ -170,22 +183,38 @@ fn unique_ids(calls: &mut [ToolCall]) {
     }
 }
 
+/// Extract an HTTP-style provider error from an embedded `"error"` field.
+/// Returns `None` when `"error"` is absent or `null`.
+fn extract_embedded_error(v: &Value) -> Option<ProviderError> {
+    let err = v.get("error").filter(|e| !e.is_null())?;
+    let status = err
+        .get("code")
+        .and_then(|c| {
+            c.as_u64()
+                .or_else(|| c.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&s| (400..600).contains(&s))
+        .unwrap_or(500);
+    let detail = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| err.to_string());
+    Some(ProviderError::Http {
+        status,
+        detail: crate::text::clip(&detail, 500),
+    })
+}
+
 /// Parse a non-streaming chat completion body, rejecting structural problems
 /// with a clear error instead of panicking or silently returning nothing.
 pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
     let obj = body
         .as_object()
         .ok_or_else(|| ProviderError::Malformed("response is not a JSON object".into()))?;
-    if let Some(err) = obj.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| err.to_string());
-        return Err(ProviderError::Malformed(format!(
-            "server error: {}",
-            crate::text::clip(&msg, 500)
-        )));
+    if let Some(err) = extract_embedded_error(body) {
+        return Err(err);
     }
     let choice = obj
         .get("choices")
@@ -203,6 +232,7 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
         .get("message")
         .map(reasoning_text)
         .unwrap_or_default();
+    let plain_reasoning = choice.get("message").is_some_and(is_plain_reasoning);
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         if calls.len() > MAX_TOOL_CALLS {
@@ -241,11 +271,14 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
     Ok(ModelResponse {
         content,
         reasoning,
+        plain_reasoning,
         tool_calls,
         usage: parse_usage(body),
         finish_reason: choice
             .get("finish_reason")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("stop")
             .to_string(),
     })
@@ -256,17 +289,31 @@ pub const MAX_TOOL_CALLS: usize = 64;
 pub const MAX_ID_BYTES: usize = 256;
 pub const MAX_NAME_BYTES: usize = 128;
 
+#[derive(Debug, Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn has_complete_json_object(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::Object(_)))
+}
+
 /// Incrementally assembles streamed chat-completion chunks (SSE `data:` payloads).
 #[derive(Debug, Default)]
 pub struct StreamAssembler {
     content: String,
     reasoning: String,
-    calls: BTreeMap<u64, (String, String, String)>, // index -> (id, name, arguments)
+    calls: Vec<PartialCall>,
+    index_slots: BTreeMap<u64, usize>,
     finish_reason: Option<String>,
     usage: Usage,
     pub max_bytes: usize,
     bytes: usize,
     repeat_content: RepetitionDetector,
+    plain_reasoning: bool,
     repeat_reasoning: RepetitionDetector,
     repeat_args: RepetitionDetector,
 }
@@ -279,18 +326,47 @@ impl StreamAssembler {
         }
     }
 
+    pub fn has_finish_reason(&self) -> bool {
+        self.finish_reason.is_some()
+    }
+
+    fn allocate_slot(&mut self) -> Result<usize, ProviderError> {
+        if self.calls.len() >= MAX_TOOL_CALLS {
+            return Err(ProviderError::Malformed(format!(
+                "more than {MAX_TOOL_CALLS} tool calls in one response"
+            )));
+        }
+        let slot = self.calls.len();
+        self.calls.push(PartialCall::default());
+        Ok(slot)
+    }
+
+    fn should_start_new_slot(
+        slot: &PartialCall,
+        chunk_id: Option<&str>,
+        chunk_name: Option<&str>,
+        chunk_args: &str,
+    ) -> bool {
+        if chunk_id.is_some_and(|id| !slot.id.is_empty() && slot.id != id) {
+            return true;
+        }
+        if has_complete_json_object(&slot.arguments) {
+            let same_id_noop = chunk_id.is_some_and(|id| id == slot.id)
+                && chunk_args.is_empty()
+                && chunk_name.is_none_or(|n| n == slot.name);
+            if !same_id_noop
+                && (chunk_id.is_some() || chunk_name.is_some() || !chunk_args.is_empty())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Feed one parsed chunk; returns the text delta (if any) for display.
     pub fn feed(&mut self, chunk: &Value) -> Result<Option<String>, ProviderError> {
-        if let Some(err) = chunk.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| err.to_string());
-            return Err(ProviderError::Malformed(format!(
-                "server error: {}",
-                crate::text::clip(&msg, 500)
-            )));
+        if let Some(err) = extract_embedded_error(chunk) {
+            return Err(err);
         }
         let u = parse_usage(chunk);
         if u != Usage::default() {
@@ -307,7 +383,12 @@ impl StreamAssembler {
         else {
             return Ok(None);
         };
-        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+        if let Some(fr) = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             self.finish_reason = Some(fr.to_string());
         }
         let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
@@ -319,45 +400,83 @@ impl StreamAssembler {
         self.bytes += reasoning.len();
         self.repeat_reasoning.push(&reasoning);
         self.reasoning.push_str(&reasoning);
+        self.plain_reasoning |= is_plain_reasoning(delta);
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for (pos, tc) in calls.iter().enumerate() {
-                let idx = tc
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(pos as u64);
-                if !self.calls.contains_key(&idx) && self.calls.len() >= MAX_TOOL_CALLS {
-                    return Err(ProviderError::Malformed(format!(
-                        "more than {MAX_TOOL_CALLS} tool calls in one response"
-                    )));
-                }
-                let entry = self.calls.entry(idx).or_default();
-                if let Some(id) = tc.get("id").and_then(Value::as_str)
-                    && entry.0.is_empty()
+            for tc in calls {
+                let chunk_idx = tc.get("index").and_then(Value::as_u64);
+                let chunk_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let func = tc.get("function");
+                let chunk_name = func
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let chunk_args = func
+                    .map(|f| arguments_text(f.get("arguments")))
+                    .unwrap_or_default();
+
+                let slot_idx = match chunk_idx {
+                    Some(idx) => match self.index_slots.get(&idx).copied() {
+                        Some(existing)
+                            if !Self::should_start_new_slot(
+                                &self.calls[existing],
+                                chunk_id,
+                                chunk_name,
+                                &chunk_args,
+                            ) =>
+                        {
+                            existing
+                        }
+                        _ => {
+                            let new_slot = self.allocate_slot()?;
+                            self.index_slots.insert(idx, new_slot);
+                            new_slot
+                        }
+                    },
+                    None => match self.calls.len().checked_sub(1) {
+                        Some(last)
+                            if !Self::should_start_new_slot(
+                                &self.calls[last],
+                                chunk_id,
+                                chunk_name,
+                                &chunk_args,
+                            ) =>
+                        {
+                            last
+                        }
+                        _ => self.allocate_slot()?,
+                    },
+                };
+
+                let entry = &mut self.calls[slot_idx];
+                if let Some(id) = chunk_id
+                    && entry.id.is_empty()
                 {
                     if id.len() > MAX_ID_BYTES {
                         return Err(ProviderError::Malformed("tool call id too long".into()));
                     }
                     self.bytes += id.len();
-                    entry.0 = id.to_string();
+                    entry.id = id.to_string();
                 }
-                if let Some(func) = tc.get("function") {
-                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                        // Most servers send the name once; some repeat it in every chunk.
-                        if entry.1.is_empty() {
-                            entry.1 = name.to_string();
-                            self.bytes += name.len();
-                        } else if entry.1 != name {
-                            entry.1.push_str(name);
-                            self.bytes += name.len();
-                        }
-                        if entry.1.len() > MAX_NAME_BYTES {
-                            return Err(ProviderError::Malformed("tool name too long".into()));
-                        }
+                if let Some(name) = chunk_name {
+                    // Most servers send the name once; some repeat it in every chunk.
+                    if entry.name.is_empty() {
+                        entry.name = name.to_string();
+                        self.bytes += name.len();
+                    } else if entry.name != name {
+                        entry.name.push_str(name);
+                        self.bytes += name.len();
                     }
-                    let args = arguments_text(func.get("arguments"));
-                    self.bytes += args.len();
-                    self.repeat_args.push(&args);
-                    entry.2.push_str(&args);
+                    if entry.name.len() > MAX_NAME_BYTES {
+                        return Err(ProviderError::Malformed("tool name too long".into()));
+                    }
+                }
+                if !chunk_args.is_empty() {
+                    self.bytes += chunk_args.len();
+                    self.repeat_args.push(&chunk_args);
+                    entry.arguments.push_str(&chunk_args);
                 }
             }
         }
@@ -382,8 +501,8 @@ impl StreamAssembler {
             reasoning_bytes: self.reasoning.len(),
             tool_bytes: self
                 .calls
-                .values()
-                .map(|(_, name, args)| name.len() + args.len())
+                .iter()
+                .map(|c| c.name.len() + c.arguments.len())
                 .sum(),
         }
     }
@@ -399,14 +518,15 @@ impl StreamAssembler {
     pub fn finish(self) -> ModelResponse {
         let mut tool_calls: Vec<ToolCall> = self
             .calls
-            .into_values()
-            .filter(|(_, name, _)| !name.trim().is_empty())
-            .map(|(id, name, args)| ToolCall::from_raw(id, name.trim(), &args))
+            .into_iter()
+            .filter(|c| !c.name.trim().is_empty())
+            .map(|c| ToolCall::from_raw(c.id, c.name.trim(), &c.arguments))
             .collect();
         unique_ids(&mut tool_calls);
         ModelResponse {
             content: self.content,
             reasoning: self.reasoning,
+            plain_reasoning: self.plain_reasoning,
             tool_calls,
             usage: self.usage,
             finish_reason: self.finish_reason.unwrap_or_else(|| "stop".into()),
@@ -426,6 +546,8 @@ pub struct OpenAiConfig {
     pub allow_insecure_http: bool,
     pub temperature: f64,
     pub max_tokens: u32,
+    /// What `max_tokens` becomes after a reply is cut off. `None` keeps it fixed.
+    pub raised_max_tokens: Option<u32>,
     pub seed: Option<i64>,
     /// llama.cpp prefix-cache hint; only sent to loopback servers.
     pub cache_prompt: bool,
@@ -445,6 +567,7 @@ impl Default for OpenAiConfig {
             allow_insecure_http: false,
             temperature: 0.0,
             max_tokens: 1024,
+            raised_max_tokens: None,
             seed: Some(0),
             cache_prompt: true,
             stream: true,
@@ -514,25 +637,6 @@ pub fn is_loopback_url(url: &str) -> bool {
 pub struct OpenAiProvider {
     cfg: OpenAiConfig,
     agent: ureq::Agent,
-    #[cfg(test)]
-    active_workers: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-fn build_agent(cfg: &OpenAiConfig) -> ureq::Agent {
-    let loopback = is_loopback_url(&cfg.base_url);
-    let mut builder = ureq::Agent::config_builder()
-        // Never follow redirects: they could forward the Authorization header
-        // (and the prompt, which contains workspace code) to another host.
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(cfg.connect_timeout))
-        .timeout_per_read(Some(cfg.read_timeout))
-        .user_agent("whim");
-    if loopback {
-        // Local inference must not be routed through an environment proxy.
-        builder = builder.proxy(None);
-    }
-    builder.build().into()
 }
 
 pub(crate) fn install_crypto_provider() {
@@ -549,13 +653,21 @@ pub(crate) fn install_crypto_provider() {
 impl OpenAiProvider {
     pub fn new(cfg: OpenAiConfig) -> Self {
         install_crypto_provider();
-        let agent = build_agent(&cfg);
-        Self {
-            cfg,
-            agent,
-            #[cfg(test)]
-            active_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        let loopback = is_loopback_url(&cfg.base_url);
+        let mut builder = ureq::Agent::config_builder()
+            // Never follow redirects: they could forward the Authorization header
+            // (and the prompt, which contains workspace code) to another host.
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(cfg.connect_timeout))
+            .timeout_per_read(Some(cfg.read_timeout))
+            .user_agent("whim");
+        if loopback {
+            // Local inference must not be routed through an environment proxy.
+            builder = builder.proxy(None);
         }
+        let agent: ureq::Agent = builder.build().into();
+        Self { cfg, agent }
     }
 
     pub fn config(&self) -> &OpenAiConfig {
@@ -608,10 +720,6 @@ fn http_exchange(
     tx: &mpsc::SyncSender<WorkerMsg>,
     stop: &AtomicBool,
 ) -> Result<ModelResponse, ProviderError> {
-    let stopped = || stop.load(Ordering::SeqCst);
-    if stopped() {
-        return Err(ProviderError::Interrupted);
-    }
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let mut req = agent.post(&url).header("Content-Type", "application/json");
     if let Some(key) = cfg.api_key.as_ref().filter(|k| !k.expose().is_empty()) {
@@ -623,13 +731,9 @@ fn http_exchange(
         }
         req = req.header("Authorization", &format!("Bearer {}", key.expose()));
     }
-    let resp = req.send(body).map_err(|e| {
-        if stopped() {
-            ProviderError::Interrupted
-        } else {
-            ProviderError::Connection(format!("{url}: {e}"))
-        }
-    })?;
+    let resp = req
+        .send(body)
+        .map_err(|e| ProviderError::Connection(format!("{url}: {e}")))?;
     let status = resp.status().as_u16();
     let mut reader = resp
         .into_body()
@@ -648,16 +752,13 @@ fn http_exchange(
             detail: OpenAiProvider::read_error_detail(&mut reader),
         });
     }
+    let stopped = || stop.load(Ordering::SeqCst);
 
     if !cfg.stream {
         let mut raw = Vec::new();
-        reader.read_to_end(&mut raw).map_err(|e| {
-            if stopped() {
-                ProviderError::Interrupted
-            } else {
-                ProviderError::Connection(e.to_string())
-            }
-        })?;
+        reader
+            .read_to_end(&mut raw)
+            .map_err(|e| ProviderError::Connection(e.to_string()))?;
         if stopped() {
             return Err(ProviderError::Interrupted);
         }
@@ -669,61 +770,31 @@ fn http_exchange(
     let mut asm = StreamAssembler::new(cfg.max_response_bytes as usize);
     let mut lines = BufReader::new(reader);
     let mut line = Vec::new();
+    let mut event_data: Option<String> = None;
     let mut saw_data = false;
+    let mut saw_done = false;
     let mut last_progress = Progress::default();
-    loop {
-        if stopped() {
-            return Err(ProviderError::Interrupted);
+
+    enum SseAction {
+        Continue,
+        Done,
+        Repetition,
+    }
+
+    let dispatch = |raw_data: &str,
+                    asm: &mut StreamAssembler,
+                    saw_data: &mut bool,
+                    saw_done: &mut bool,
+                    last_progress: &mut Progress|
+     -> Result<SseAction, ProviderError> {
+        let data = raw_data.trim();
+        if data.is_empty() {
+            return Ok(SseAction::Continue);
         }
-        line.clear();
-        let n = (&mut lines)
-            .take(1 << 20)
-            .read_until(b'\n', &mut line)
-            .map_err(|e| {
-                if stopped() {
-                    ProviderError::Interrupted
-                } else {
-                    ProviderError::Connection(e.to_string())
-                }
-            })?;
-        if n == 0 {
-            if stopped() {
-                return Err(ProviderError::Interrupted);
-            }
-            break;
-        }
-        if !line.ends_with(b"\n") && n >= 1 << 20 {
-            return Err(ProviderError::Malformed("SSE line exceeds 1 MiB".into()));
-        }
-        let text = String::from_utf8_lossy(&line);
-        let text = text.trim();
-        if text.is_empty() || text.starts_with(':') {
-            continue;
-        }
-        let Some(data) = text.strip_prefix("data:") else {
-            // A server that ignored stream=true and returned a plain JSON body.
-            if !saw_data && text.starts_with('{') {
-                let mut rest = text.to_string();
-                lines.read_to_string(&mut rest).map_err(|e| {
-                    if stopped() {
-                        ProviderError::Interrupted
-                    } else {
-                        ProviderError::Connection(e.to_string())
-                    }
-                })?;
-                if stopped() {
-                    return Err(ProviderError::Interrupted);
-                }
-                let v: Value = serde_json::from_str(&rest)
-                    .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
-                return parse_completion(&v).map(mark_repetition);
-            }
-            continue; // event:, id:, retry: fields
-        };
-        let data = data.trim();
-        saw_data = true;
+        *saw_data = true;
         if data == "[DONE]" {
-            break;
+            *saw_done = true;
+            return Ok(SseAction::Done);
         }
         let chunk: Value = serde_json::from_str(data)
             .map_err(|e| ProviderError::Malformed(format!("invalid stream chunk: {e}")))?;
@@ -733,20 +804,104 @@ fn http_exchange(
             return Err(ProviderError::Interrupted);
         }
         let progress = asm.progress();
-        if progress != last_progress {
-            last_progress = progress;
+        if progress != *last_progress {
+            *last_progress = progress;
             // Never block the stream on a slow consumer; drop if the queue is full.
             let _ = tx.try_send(WorkerMsg::Progress(progress));
         }
         if asm.repetition().is_some() {
-            // Closing the connection makes llama.cpp-style servers stop generating.
-            let mut r = asm.finish();
-            r.finish_reason = FINISH_REPETITION.into();
-            return Ok(r);
+            return Ok(SseAction::Repetition);
+        }
+        Ok(SseAction::Continue)
+    };
+
+    loop {
+        if stopped() {
+            return Err(ProviderError::Interrupted);
+        }
+        line.clear();
+        let n = (&mut lines)
+            .take(1 << 20)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+        if n == 0 {
+            if let Some(data) = event_data.take() {
+                match dispatch(
+                    &data,
+                    &mut asm,
+                    &mut saw_data,
+                    &mut saw_done,
+                    &mut last_progress,
+                )? {
+                    SseAction::Continue | SseAction::Done => {}
+                    SseAction::Repetition => {
+                        let mut r = asm.finish();
+                        r.finish_reason = FINISH_REPETITION.into();
+                        return Ok(r);
+                    }
+                }
+            }
+            break;
+        }
+        if !line.ends_with(b"\n") && n >= 1 << 20 {
+            return Err(ProviderError::Malformed("SSE line exceeds 1 MiB".into()));
+        }
+        let raw = String::from_utf8_lossy(&line);
+        let text = raw.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            if let Some(data) = event_data.take() {
+                match dispatch(
+                    &data,
+                    &mut asm,
+                    &mut saw_data,
+                    &mut saw_done,
+                    &mut last_progress,
+                )? {
+                    SseAction::Continue => {}
+                    SseAction::Done => break,
+                    SseAction::Repetition => {
+                        // Closing the connection makes llama.cpp-style servers stop generating.
+                        let mut r = asm.finish();
+                        r.finish_reason = FINISH_REPETITION.into();
+                        return Ok(r);
+                    }
+                }
+            }
+            continue;
+        }
+        if text.starts_with(':') {
+            continue;
+        }
+        let Some(rest) = text.strip_prefix("data:") else {
+            // A server that ignored stream=true and returned a plain JSON body.
+            let trimmed = text.trim();
+            if !saw_data && event_data.is_none() && trimmed.starts_with('{') {
+                let mut rest = trimmed.to_string();
+                lines
+                    .read_to_string(&mut rest)
+                    .map_err(|e| ProviderError::Connection(e.to_string()))?;
+                let v: Value = serde_json::from_str(&rest)
+                    .map_err(|e| ProviderError::Malformed(format!("invalid JSON: {e}")))?;
+                return parse_completion(&v).map(mark_repetition);
+            }
+            continue; // event:, id:, retry: fields
+        };
+        let payload = rest.strip_prefix(' ').unwrap_or(rest);
+        match &mut event_data {
+            Some(buf) => {
+                buf.push('\n');
+                buf.push_str(payload);
+            }
+            None => event_data = Some(payload.to_string()),
         }
     }
     if !saw_data {
         return Err(ProviderError::Malformed("empty stream".into()));
+    }
+    if !saw_done && !asm.has_finish_reason() {
+        return Err(ProviderError::Connection(
+            "stream ended before completion".into(),
+        ));
     }
     Ok(asm.finish())
 }
@@ -769,28 +924,17 @@ pub fn mark_repetition(mut r: ModelResponse) -> ModelResponse {
     r
 }
 
-/// Maximum time to wait for a cancelled HTTP worker thread to finish exiting
-/// after its socket is shut down. Connected sockets unblock within milliseconds;
-/// the bound keeps cancellation responsive even if the worker is blocked in
-/// uninterruptible DNS resolution or a TCP SYN connect.
-const CANCEL_JOIN_GRACE: Duration = Duration::from_millis(500);
-
-#[cfg(test)]
-struct WorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
-
-#[cfg(test)]
-impl Drop for WorkerGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 impl Provider for OpenAiProvider {
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        let limit = self.cfg.raised_max_tokens.take()?;
+        self.cfg.max_tokens = limit;
+        Some(limit)
+    }
+
     /// The HTTP exchange runs on a worker thread so that cancellation is
     /// observed within ~50 ms even while connecting or while a stream is
-    /// stalled. On cancel the underlying `ureq::Agent` is shut down (closing
-    /// its active TCP/TLS socket immediately) and replaced with a fresh agent,
-    /// then the worker thread is joined within a short grace period.
+    /// stalled. On cancel the worker is told to stop and abandoned; a worker
+    /// blocked in a socket read exits at its next read or at `read_timeout`.
     fn complete(
         &mut self,
         messages: &[Message],
@@ -798,24 +942,14 @@ impl Provider for OpenAiProvider {
         on_text: TextSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelResponse, ProviderError> {
-        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            return Err(ProviderError::Interrupted);
-        }
         let body = serde_json::to_vec(&self.build_payload(messages, tools))
             .map_err(|e| ProviderError::Malformed(e.to_string()))?;
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let (agent, cfg, stop2) = (self.agent.clone(), self.cfg.clone(), stop.clone());
-        #[cfg(test)]
-        let worker_guard = {
-            self.active_workers.fetch_add(1, Ordering::SeqCst);
-            WorkerGuard(self.active_workers.clone())
-        };
         let worker = std::thread::Builder::new()
             .name("whim-http".into())
             .spawn(move || {
-                #[cfg(test)]
-                let _guard = worker_guard;
                 let r = http_exchange(&agent, &cfg, &body, &tx, &stop2);
                 let _ = tx.send(WorkerMsg::Done(r));
             })
@@ -826,28 +960,6 @@ impl Provider for OpenAiProvider {
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 stop.store(true, Ordering::SeqCst);
-                let old_agent = std::mem::replace(&mut self.agent, build_agent(&self.cfg));
-                old_agent.shutdown();
-                let deadline = Instant::now() + CANCEL_JOIN_GRACE;
-                let mut worker_finished = false;
-                loop {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match rx.recv_timeout(remaining) {
-                        Ok(WorkerMsg::Done(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            worker_finished = true;
-                            break;
-                        }
-                        Ok(WorkerMsg::Text(_) | WorkerMsg::Progress(_)) => {}
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    }
-                }
-                drop(rx);
-                if worker_finished {
-                    let _ = worker.join();
-                }
                 return Err(ProviderError::Interrupted);
             }
             if last_emit.elapsed() >= PROGRESS_INTERVAL {
@@ -864,7 +976,6 @@ impl Provider for OpenAiProvider {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = worker.join();
                     return Err(ProviderError::Connection(
                         "request thread ended unexpectedly".into(),
                     ));
@@ -885,6 +996,7 @@ pub type RecordedRequest = (Vec<Message>, Vec<Value>);
 pub struct ScriptedProvider {
     responses: Arc<Mutex<VecDeque<Result<ModelResponse, ProviderError>>>>,
     pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    pub raised_max_tokens: Option<u32>,
 }
 
 impl ScriptedProvider {
@@ -896,6 +1008,7 @@ impl ScriptedProvider {
         Self {
             responses: Arc::new(Mutex::new(results.into())),
             requests: Default::default(),
+            raised_max_tokens: None,
         }
     }
 
@@ -909,6 +1022,10 @@ impl ScriptedProvider {
 }
 
 impl Provider for ScriptedProvider {
+    fn raise_output_limit(&mut self) -> Option<u32> {
+        self.raised_max_tokens.take()
+    }
+
     fn complete(
         &mut self,
         messages: &[Message],
@@ -957,6 +1074,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remembers_which_field_carried_the_reasoning() {
+        for (field, plain) in [("reasoning_content", false), ("reasoning", true)] {
+            let body = json!({"choices": [{"message": {"content": "", field: "why"}}]});
+            let r = parse_completion(&body).unwrap();
+            assert_eq!((r.reasoning.as_str(), r.plain_reasoning), ("why", plain));
+        }
+    }
+
+    #[test]
     fn parse_completion_handles_malformed_shapes() {
         for bad in [
             json!([1]),
@@ -986,6 +1112,123 @@ mod tests {
         assert_eq!(ids.len(), 3, "ids must be unique: {ids:?}");
         assert_eq!(r.usage.prompt_tokens, 12);
         assert_eq!(r.usage.completion_tokens, 0);
+    }
+
+    #[test]
+    fn error_null_ignored_and_embedded_error_maps_to_http() {
+        // Non-streaming: "error": null succeeds.
+        let ok = json!({
+            "error": null,
+            "choices": [{"message": {"content": "fine"}, "finish_reason": "stop"}]
+        });
+        assert_eq!(parse_completion(&ok).unwrap().content, "fine");
+
+        // Non-streaming: embedded error with 400..600 code maps to ProviderError::Http.
+        let rate_limited = json!({"error": {"code": 429, "message": "rate limited"}});
+        assert_eq!(
+            parse_completion(&rate_limited),
+            Err(ProviderError::Http {
+                status: 429,
+                detail: "rate limited".into(),
+            })
+        );
+
+        // Non-streaming: non-HTTP or missing code defaults to 500.
+        let overflow = json!({"error": {"code": "context_length_exceeded", "message": "too long"}});
+        assert_eq!(
+            parse_completion(&overflow),
+            Err(ProviderError::Http {
+                status: 500,
+                detail: "too long".into(),
+            })
+        );
+
+        // Streaming: "error": null succeeds, non-null error maps to ProviderError::Http.
+        let mut a = StreamAssembler::new(0);
+        assert_eq!(
+            a.feed(&json!({"error": null, "choices": [{"delta": {"content": "ok"}}]}))
+                .unwrap(),
+            Some("ok".into())
+        );
+        let err = a.feed(&json!({"error": {"code": "503", "message": "upstream overloaded"}}));
+        assert_eq!(
+            err,
+            Err(ProviderError::Http {
+                status: 503,
+                detail: "upstream overloaded".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn stream_assembler_disambiguates_repeated_and_omitted_tool_indexes() {
+        // Repeated index: 0 with changing ids (Ollama / proxy pattern).
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}}
+        ]}}]}))
+            .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_2", "function": {"name": "find", "arguments": "{\"glob\":\"*.rs\"}"}}
+        ]}}]}))
+            .unwrap();
+        let r = a.finish();
+        assert_eq!(r.tool_calls.len(), 2);
+        assert_eq!(r.tool_calls[0].name, "read");
+        assert_eq!(r.tool_calls[0].arguments, json!({"path": "a.rs"}));
+        assert_eq!(r.tool_calls[1].name, "find");
+        assert_eq!(r.tool_calls[1].arguments, json!({"glob": "*.rs"}));
+
+        // Repeated index: 0 without ids, separated by complete JSON arguments (including "{}").
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"name": "status", "arguments": "{}"}}
+        ]}}]}))
+        .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"name": "read", "arguments": "{\"pa"}}
+        ]}}]}))
+        .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "th\":\"b.rs\"}"}}
+        ]}}]}))
+        .unwrap();
+        let r = a.finish();
+        assert_eq!(r.tool_calls.len(), 2);
+        assert_eq!(r.tool_calls[0].name, "status");
+        assert_eq!(r.tool_calls[0].arguments, json!({}));
+        assert_eq!(r.tool_calls[1].name, "read");
+        assert_eq!(r.tool_calls[1].arguments, json!({"path": "b.rs"}));
+
+        // Omitted index across sequential chunks and multiple calls in one chunk.
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"id": "c1", "function": {"name": "read", "arguments": "{\"path\":\"x\"}"}},
+            {"id": "c2", "function": {"name": "find", "arguments": "{\"glob\":\"*\"}"}}
+        ]}}]}))
+        .unwrap();
+        a.feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"function": {"name": "edit", "arguments": "{\"path\":\"y\"}"}}
+        ]}}]}))
+        .unwrap();
+        let r = a.finish();
+        assert_eq!(r.tool_calls.len(), 3);
+        assert_eq!(r.tool_calls[0].name, "read");
+        assert_eq!(r.tool_calls[1].name, "find");
+        assert_eq!(r.tool_calls[2].name, "edit");
+    }
+
+    #[test]
+    fn empty_finish_reason_does_not_overwrite_earlier_reason() {
+        let mut a = StreamAssembler::new(0);
+        a.feed(&json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "tool_calls"}]}))
+            .unwrap();
+        a.feed(&json!({"choices": [{"delta": {}, "finish_reason": ""}]}))
+            .unwrap();
+        a.feed(&json!({"choices": [{"delta": {}, "finish_reason": "   "}]}))
+            .unwrap();
+        assert!(a.has_finish_reason());
+        assert_eq!(a.finish().finish_reason, "tool_calls");
     }
 
     #[test]
@@ -1130,120 +1373,5 @@ mod tests {
         assert!(!is_loopback_url("https://api.openai.com/v1"));
         assert!(!is_loopback_url("http://127.0.0.1.evil.com/v1"));
         assert!(!is_loopback_url("http://localhost@evil.com/v1"));
-    }
-
-    #[test]
-    fn cancel_during_stalled_stream_joins_worker_and_closes_socket() {
-        use std::io::Write;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (closed_tx, closed_rx) = mpsc::channel::<Instant>();
-        let server = std::thread::spawn(move || {
-            // Connection 1: send partial SSE chunk, then wait for client to close.
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).unwrap();
-            let partial = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n",
-                "Connection: close\r\n\r\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
-            );
-            stream.write_all(partial.as_bytes()).unwrap();
-            let _ = stream.flush();
-            let mut buf = [0u8; 64];
-            let _ = reader.read(&mut buf);
-            let _ = closed_tx.send(Instant::now());
-
-            // Connection 2: verify the provider's replacement agent still works.
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).unwrap();
-            let ok = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n",
-                "Connection: close\r\n\r\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: [DONE]\n\n",
-            );
-            stream.write_all(ok.as_bytes()).unwrap();
-            let _ = stream.flush();
-        });
-
-        let mut p = OpenAiProvider::new(OpenAiConfig {
-            base_url: format!("http://{addr}/v1"),
-            stream: true,
-            ..Default::default()
-        });
-        let cancel = AtomicBool::new(false);
-        let mut cancel_at: Option<Instant> = None;
-        let mut shown = String::new();
-        let res = p.complete(
-            &[Message::user("hi")],
-            &[],
-            &mut |ev| {
-                if let StreamEvent::Text(t) = ev {
-                    shown.push_str(t);
-                    if shown == "partial" && cancel_at.is_none() {
-                        cancel_at = Some(Instant::now());
-                        cancel.store(true, Ordering::SeqCst);
-                    }
-                }
-            },
-            Some(&cancel),
-        );
-        let cancel_at = cancel_at.expect("partial chunk should have triggered cancel");
-        assert_eq!(res, Err(ProviderError::Interrupted));
-        assert_eq!(
-            p.active_workers.load(Ordering::SeqCst),
-            0,
-            "worker thread must be joined before complete() returns"
-        );
-        assert!(
-            cancel_at.elapsed() < Duration::from_millis(500),
-            "cancel took {:?}",
-            cancel_at.elapsed()
-        );
-        let closed_at = closed_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("server must observe connection close promptly");
-        assert!(
-            closed_at.saturating_duration_since(cancel_at) < Duration::from_millis(500),
-            "server observed close after {:?}",
-            closed_at.saturating_duration_since(cancel_at)
-        );
-
-        let follow_up = p
-            .complete(&[Message::user("again")], &[], &mut |_| {}, None)
-            .expect("provider must remain usable after cancel");
-        assert_eq!(follow_up.content, "recovered");
-        assert_eq!(p.active_workers.load(Ordering::SeqCst), 0);
-        server.join().unwrap();
     }
 }

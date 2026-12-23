@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::command_rules::CommandRules;
 use crate::mcp::config::{McpServerConfig, McpServerFile, resolve_servers};
 use crate::permissions::Mode;
 use crate::provider::{is_loopback_url, url_origin};
@@ -81,6 +82,10 @@ pub struct FileConfig {
     pub allow_insecure_http: Option<bool>,
     /// Extra command prefixes that count as test runs for verification.
     pub test_commands: Option<Vec<String>>,
+    /// Command prefixes that run without asking when `exec` is `ask`.
+    pub allow_commands: Option<Vec<String>>,
+    /// Command prefixes that are always refused.
+    pub deny_commands: Option<Vec<String>>,
     /// Use a thinking model's reasoning as the answer when it returns no answer text.
     pub reasoning_answer: Option<bool>,
     /// Default permission for MCP tools: allow | ask | deny (default ask).
@@ -92,6 +97,10 @@ pub struct FileConfig {
     pub instructions: Option<bool>,
     /// Ask once for a bare restatement when a "return only X" task gets an explained answer.
     pub answer_format_retry: Option<bool>,
+    /// Ask once for a test run when a task ends with untested changes (default: true).
+    pub verify_nudge: Option<bool>,
+    /// Parse a file after each change to it and report new syntax errors (default: true).
+    pub syntax_check: Option<bool>,
 }
 
 /// Resolved settings. `Debug` is safe to print: `api_key` is a redacted [`Secret`].
@@ -100,11 +109,17 @@ pub struct Settings {
     pub provider: String,
     pub base_url: String,
     pub model: String,
+    /// True when `model` was explicitly provided (`--model`, `WHIM_MODEL`, or config file).
+    pub model_explicit: bool,
+    /// Expected API key env var for a hosted preset when `base_url` matches the preset's origin.
+    pub preset_key_env: Option<&'static str>,
     /// Where the key came from (env var name) — the value itself is in `api_key`.
     pub api_key_env: Option<String>,
     pub api_key: Option<Secret>,
     pub temperature: f64,
     pub max_tokens: u32,
+    /// Limit for retrying a cut-off reply. `None` when the user set `max_tokens`.
+    pub raised_max_tokens: Option<u32>,
     pub seed: Option<i64>,
     pub cache_prompt: bool,
     pub stream: bool,
@@ -114,6 +129,8 @@ pub struct Settings {
     pub context_budget: usize,
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
+    pub allow_commands: Vec<String>,
+    pub deny_commands: Vec<String>,
     /// Default: on for loopback (local) servers, off otherwise.
     pub reasoning_answer: bool,
     /// Default permission for MCP tools (servers may override it).
@@ -125,6 +142,10 @@ pub struct Settings {
     pub instructions: bool,
     /// Default: on.
     pub answer_format_retry: bool,
+    /// Default: on.
+    pub verify_nudge: bool,
+    /// Default: on.
+    pub syntax_check: bool,
     pub config_path: Option<PathBuf>,
 }
 
@@ -134,10 +155,13 @@ impl Default for Settings {
             provider: "llamacpp".into(),
             base_url: PRESETS[0].base_url.into(),
             model: "local".into(),
+            model_explicit: false,
+            preset_key_env: None,
             api_key_env: None,
             api_key: None,
             temperature: 0.0,
             max_tokens: 1024,
+            raised_max_tokens: Some(4096),
             seed: Some(0),
             cache_prompt: true,
             stream: true,
@@ -146,6 +170,8 @@ impl Default for Settings {
             max_turns: 16,
             context_budget: 12_288,
             test_commands: Vec::new(),
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
             allow_insecure_http: false,
             reasoning_answer: true,
             mcp: Mode::Ask,
@@ -153,8 +179,36 @@ impl Default for Settings {
             mcp_servers: Vec::new(),
             instructions: true,
             answer_format_retry: true,
+            verify_nudge: true,
+            syntax_check: true,
             config_path: None,
         }
+    }
+}
+
+impl Settings {
+    /// Validate settings before starting an inference session (`run`, `chat`, `resume`, `continue`).
+    ///
+    /// Hosted presets targeting their own origin require an API key and an explicit model.
+    /// Local presets, `custom`, and hosted presets with an overridden `--base-url` origin
+    /// are unaffected.
+    pub fn validate_for_inference(&self) -> Result<(), String> {
+        let Some(expected_key_env) = self.preset_key_env else {
+            return Ok(());
+        };
+        if self.api_key.is_none() {
+            return Err(format!(
+                "provider '{}' requires an API key: set {} (or WHIM_API_KEY, or pass --api-key-env VAR)",
+                self.provider, expected_key_env
+            ));
+        }
+        if !self.model_explicit {
+            return Err(format!(
+                "provider '{}' requires a model name: pass -m <model>, set WHIM_MODEL, or set \"model\" in your config file",
+                self.provider
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -176,12 +230,16 @@ pub struct Overrides {
     pub context_budget: Option<usize>,
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
+    pub allow_commands: Vec<String>,
+    pub deny_commands: Vec<String>,
     pub reasoning_answer: Option<bool>,
     pub mcp: Option<Mode>,
     /// Do not start any MCP server.
     pub no_mcp: bool,
     pub no_instructions: bool,
     pub answer_format_retry: Option<bool>,
+    pub verify_nudge: Option<bool>,
+    pub syntax_check: Option<bool>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -276,13 +334,18 @@ pub fn resolve(
         .clone()
         .or_else(|| env("WHIM_MODEL"))
         .or(f.model.clone())
+        .filter(|m| !m.trim().is_empty())
     {
         s.model = m;
+        s.model_explicit = true;
     }
 
     // API key: an explicitly named env var, else WHIM_API_KEY, else the preset's
     // conventional variable. A preset's variable is bound to that preset's own
     // origin: overriding the base URL never carries e.g. OPENAI_API_KEY along.
+    s.preset_key_env = preset_key_env.and_then(|(name, origin)| {
+        (url_origin(&s.base_url).as_deref() == Some(origin.as_str())).then_some(name)
+    });
     let key_env = o.api_key_env.clone().or(f.api_key_env.clone());
     if let Some(name) = key_env {
         s.api_key = Some(Secret::new(env(&name).ok_or_else(|| {
@@ -292,8 +355,7 @@ pub fn resolve(
     } else if let Some(k) = env("WHIM_API_KEY") {
         s.api_key = Some(Secret::new(k));
         s.api_key_env = Some("WHIM_API_KEY".into());
-    } else if let Some((name, origin)) = preset_key_env
-        && url_origin(&s.base_url).as_deref() == Some(origin.as_str())
+    } else if let Some(name) = s.preset_key_env
         && let Some(k) = env(name)
     {
         s.api_key = Some(Secret::new(k));
@@ -317,7 +379,10 @@ pub fn resolve(
     }
 
     s.temperature = o.temperature.or(f.temperature).unwrap_or(s.temperature);
-    s.max_tokens = o.max_tokens.or(f.max_tokens).unwrap_or(s.max_tokens);
+    if let Some(n) = o.max_tokens.or(f.max_tokens) {
+        s.max_tokens = n;
+        s.raised_max_tokens = None;
+    }
     s.seed = o.seed.or(f.seed).or(s.seed);
     s.cache_prompt = !o.no_cache && f.cache_prompt.unwrap_or(true);
     s.stream = !o.no_stream && f.stream.unwrap_or(true);
@@ -328,6 +393,12 @@ pub fn resolve(
         .unwrap_or(s.context_budget);
     s.test_commands = f.test_commands.clone().unwrap_or_default();
     s.test_commands.extend(o.test_commands.iter().cloned());
+    s.allow_commands = f.allow_commands.clone().unwrap_or_default();
+    s.allow_commands.extend(o.allow_commands.iter().cloned());
+    s.deny_commands = f.deny_commands.clone().unwrap_or_default();
+    s.deny_commands.extend(o.deny_commands.iter().cloned());
+    // Report a mistyped rule at startup instead of silently never matching it.
+    CommandRules::new(&s.allow_commands, &s.deny_commands)?;
     s.exec = match (o.exec, &f.exec) {
         (Some(m), _) => m,
         (None, Some(m)) => m.parse()?,
@@ -338,6 +409,8 @@ pub fn resolve(
         .or(f.reasoning_answer)
         .unwrap_or_else(|| is_loopback_url(&s.base_url));
     s.instructions = !o.no_instructions && f.instructions.unwrap_or(true);
+    s.syntax_check = o.syntax_check.or(f.syntax_check).unwrap_or(s.syntax_check);
+    s.verify_nudge = o.verify_nudge.or(f.verify_nudge).unwrap_or(s.verify_nudge);
     s.answer_format_retry = o
         .answer_format_retry
         .or(f.answer_format_retry)
@@ -383,6 +456,23 @@ mod tests {
         };
         let s = resolve(Some(f), None, &|_| None, &o).unwrap();
         assert_eq!(s.test_commands, ["just test", "make ci"]);
+    }
+
+    #[test]
+    fn only_a_default_output_limit_may_be_raised() {
+        let get = |f: Option<&str>, o: Overrides| {
+            let f = f.map(|f| serde_json::from_str(f).unwrap());
+            let s = resolve(f, None, &|_| None, &o).unwrap();
+            (s.max_tokens, s.raised_max_tokens)
+        };
+        assert_eq!(get(None, Overrides::default()), (1024, Some(4096)));
+        let flag = Overrides {
+            max_tokens: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(get(None, flag), (1024, None));
+        let file = Some(r#"{"max_tokens": 2000}"#);
+        assert_eq!(get(file, Overrides::default()), (2000, None));
     }
 
     #[test]
@@ -597,5 +687,153 @@ mod tests {
             serde_json::from_str::<FileConfig>("{\"api_key\": \"sk-x\"}").is_err(),
             "keys must not be stored in the file"
         );
+    }
+
+    #[test]
+    fn hosted_preset_preflight_requires_key_and_model() {
+        let none = env_of(&[]);
+
+        // Missing key on openai and openrouter fails preflight with actionable hints.
+        for (provider, expected_var) in [
+            ("openai", "OPENAI_API_KEY"),
+            ("openrouter", "OPENROUTER_API_KEY"),
+        ] {
+            let s = resolve(
+                None,
+                None,
+                &none,
+                &Overrides {
+                    provider: Some(provider.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(s.preset_key_env, Some(expected_var));
+            let err = s.validate_for_inference().unwrap_err();
+            assert!(err.contains(expected_var), "{err}");
+            assert!(err.contains("WHIM_API_KEY"), "{err}");
+            assert!(err.contains("--api-key-env"), "{err}");
+        }
+
+        // Empty key string is treated as missing.
+        let empty_key = env_of(&[("OPENAI_API_KEY", "")]);
+        let s = resolve(
+            None,
+            None,
+            &empty_key,
+            &Overrides {
+                provider: Some("openai".into()),
+                model: Some("gpt-4o".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = s.validate_for_inference().unwrap_err();
+        assert!(err.contains("OPENAI_API_KEY"), "{err}");
+
+        // Key present but no explicit model fails preflight.
+        let with_key = env_of(&[("OPENAI_API_KEY", "sk-test-key-12345")]);
+        let s = resolve(
+            None,
+            None,
+            &with_key,
+            &Overrides {
+                provider: Some("openai".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!s.model_explicit);
+        let err = s.validate_for_inference().unwrap_err();
+        assert!(err.contains("-m <model>"), "{err}");
+        assert!(err.contains("WHIM_MODEL"), "{err}");
+        assert!(err.contains("config"), "{err}");
+        assert!(!err.contains("sk-test-key-12345"));
+
+        // Key + explicit model via flag, env, or config file passes.
+        let s_flag = resolve(
+            None,
+            None,
+            &with_key,
+            &Overrides {
+                provider: Some("openai".into()),
+                model: Some("gpt-4o".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(s_flag.model_explicit);
+        assert!(s_flag.validate_for_inference().is_ok());
+
+        let with_env_model = env_of(&[
+            ("WHIM_API_KEY", "sk-whim-key-12345"),
+            ("WHIM_MODEL", "openai/gpt-4o"),
+        ]);
+        let s_env = resolve(
+            None,
+            None,
+            &with_env_model,
+            &Overrides {
+                provider: Some("openrouter".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(s_env.model_explicit);
+        assert!(s_env.validate_for_inference().is_ok());
+
+        let file_cfg = FileConfig {
+            provider: Some("openai".into()),
+            model: Some("gpt-4o-mini".into()),
+            ..Default::default()
+        };
+        let s_file = resolve(Some(file_cfg), None, &with_key, &Overrides::default()).unwrap();
+        assert!(s_file.model_explicit);
+        assert!(s_file.validate_for_inference().is_ok());
+
+        // Overriding --base-url to a different origin unbinds the preset key and skips hosted preflight.
+        let s_proxy = resolve(
+            None,
+            None,
+            &with_key,
+            &Overrides {
+                provider: Some("openai".into()),
+                base_url: Some("https://proxy.example/v1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s_proxy.preset_key_env, None);
+        assert_eq!(s_proxy.api_key, None);
+        assert!(s_proxy.validate_for_inference().is_ok());
+
+        // Local presets and custom endpoints remain usable without a key or explicit model.
+        for local in ["llamacpp", "ollama", "lmstudio", "vllm"] {
+            let s_local = resolve(
+                None,
+                None,
+                &none,
+                &Overrides {
+                    provider: Some(local.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(s_local.preset_key_env, None);
+            assert!(s_local.validate_for_inference().is_ok());
+        }
+        let s_custom = resolve(
+            None,
+            None,
+            &none,
+            &Overrides {
+                provider: Some("custom".into()),
+                base_url: Some("https://models.example/v1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s_custom.preset_key_env, None);
+        assert!(s_custom.validate_for_inference().is_ok());
     }
 }

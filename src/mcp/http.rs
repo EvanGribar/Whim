@@ -3,9 +3,9 @@
 //! Every message is its own POST. A reply is either one JSON object or an SSE
 //! stream scoped to the request. For `initialize`-era (legacy) servers the
 //! transport also carries the `Mcp-Session-Id` the server assigns and ends the
-//! session with DELETE on close. Each request runs on a worker thread with its
-//! own `ureq::Agent` so cancelling shuts down its socket immediately and
-//! unblocks the worker instead of waiting for the read timeout.
+//! session with DELETE on close. Each request runs on a worker thread so a
+//! wait can be cancelled promptly; an abandoned worker ends at its next read
+//! or at the read timeout (the same limitation as model requests, issue #4).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -32,33 +32,13 @@ struct State {
     session: Option<String>,
 }
 
-struct InFlight {
-    stop: Arc<AtomicBool>,
-    agent: ureq::Agent,
-}
-
 struct Shared {
     url: String,
-    read_timeout: Duration,
     agent: ureq::Agent,
     auth: Vec<(String, Secret)>,
     state: Mutex<State>,
     alive: AtomicBool,
-    stops: Mutex<HashMap<u64, InFlight>>,
-}
-
-fn build_agent(url: &str, read_timeout: Duration) -> ureq::Agent {
-    let mut builder = ureq::Agent::config_builder()
-        // Redirects could carry credentials to another host.
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(read_timeout))
-        .user_agent(concat!("whim/", env!("CARGO_PKG_VERSION")));
-    if is_loopback_url(url) {
-        builder = builder.proxy(None);
-    }
-    builder.build().into()
+    stops: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
 pub struct HttpTransport {
@@ -161,7 +141,16 @@ impl HttpTransport {
         read_timeout: Duration,
     ) -> Self {
         install_crypto_provider();
-        let agent = build_agent(url, read_timeout);
+        let mut builder = ureq::Agent::config_builder()
+            // Redirects could carry credentials to another host.
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(read_timeout))
+            .user_agent(concat!("whim/", env!("CARGO_PKG_VERSION")));
+        if is_loopback_url(url) {
+            builder = builder.proxy(None);
+        }
         let mut auth: Vec<(String, Secret)> = headers.to_vec();
         if let Some(b) = bearer {
             auth.push((
@@ -172,8 +161,7 @@ impl HttpTransport {
         Self {
             shared: Arc::new(Shared {
                 url: url.to_string(),
-                read_timeout,
-                agent,
+                agent: builder.build().into(),
                 auth,
                 state: Mutex::new(State {
                     era: Era::Legacy(None),
@@ -232,16 +220,7 @@ impl Shared {
         body: &Value,
         headers: &[(String, String)],
     ) -> Result<ureq::http::Response<ureq::Body>, McpError> {
-        self.post_with(&self.agent, body, headers)
-    }
-
-    fn post_with(
-        &self,
-        agent: &ureq::Agent,
-        body: &Value,
-        headers: &[(String, String)],
-    ) -> Result<ureq::http::Response<ureq::Body>, McpError> {
-        let mut req = agent.post(&self.url);
+        let mut req = self.agent.post(&self.url);
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -278,22 +257,12 @@ impl Shared {
     /// Perform one request and return its reply.
     fn exchange(
         &self,
-        agent: &ureq::Agent,
         id: u64,
         msg: &Value,
         headers: &[(String, String)],
         stop: &AtomicBool,
     ) -> Result<Reply, McpError> {
-        if stop.load(Ordering::SeqCst) {
-            return Err(McpError::Cancelled);
-        }
-        let resp = self.post_with(agent, msg, headers).map_err(|e| {
-            if stop.load(Ordering::SeqCst) {
-                McpError::Cancelled
-            } else {
-                e
-            }
-        })?;
+        let resp = self.post(msg, headers)?;
         let status = resp.status().as_u16();
         let ctype = resp
             .headers()
@@ -310,13 +279,10 @@ impl Shared {
         let mut reader = resp.into_body().into_with_config().limit(limit).reader();
         if ok && ctype.starts_with("text/event-stream") {
             let mut sse = SseReader::new(reader);
-            while let Some(data) = sse.next_event().map_err(|e| {
-                if stop.load(Ordering::SeqCst) {
-                    McpError::Cancelled
-                } else {
-                    McpError::Closed(format!("reading event stream: {e}"))
-                }
-            })? {
+            while let Some(data) = sse
+                .next_event()
+                .map_err(|e| McpError::Closed(format!("reading event stream: {e}")))?
+            {
                 if stop.load(Ordering::SeqCst) {
                     return Err(McpError::Cancelled);
                 }
@@ -335,23 +301,22 @@ impl Shared {
                     let _ = self.post(&answer, &h);
                 }
             }
-            if stop.load(Ordering::SeqCst) {
-                return Err(McpError::Cancelled);
-            }
             return Err(McpError::Closed(
                 "event stream ended without a reply".into(),
             ));
         }
         let mut body = Vec::new();
-        reader.read_to_end(&mut body).map_err(|e| {
-            if stop.load(Ordering::SeqCst) {
-                McpError::Cancelled
-            } else {
-                McpError::Closed(format!("reading reply: {e}"))
-            }
-        })?;
-        if stop.load(Ordering::SeqCst) {
-            return Err(McpError::Cancelled);
+        reader
+            .read_to_end(&mut body)
+            .map_err(|e| McpError::Closed(format!("reading reply: {e}")))?;
+        // HTTP 404 on Streamable HTTP signals an expired legacy session (even
+        // when the body holds a JSON-RPC error object), so surface it as Http
+        // rather than Reply::Error for Client::is_http_session_expired.
+        if status == 404 {
+            return Err(McpError::Http {
+                status,
+                detail: crate::text::clip(String::from_utf8_lossy(&body).trim(), 300),
+            });
         }
         let parsed: Option<Value> = serde_json::from_slice(&body).ok();
         if let Some((_, reply)) = parsed.as_ref().and_then(Reply::from_message) {
@@ -398,23 +363,16 @@ impl Transport for HttpTransport {
         let msg = request_message(id, method, params);
         let (tx, rx): (Sender<Result<Reply, McpError>>, _) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let agent = build_agent(&self.shared.url, self.shared.read_timeout);
         self.shared
             .stops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id,
-                InFlight {
-                    stop: stop.clone(),
-                    agent: agent.clone(),
-                },
-            );
+            .insert(id, stop.clone());
         let shared = self.shared.clone();
         thread::Builder::new()
             .name("whim-mcp-http".into())
             .spawn(move || {
-                let r = shared.exchange(&agent, id, &msg, &headers, &stop);
+                let r = shared.exchange(id, &msg, &headers, &stop);
                 shared
                     .stops
                     .lock()
@@ -422,14 +380,7 @@ impl Transport for HttpTransport {
                     .remove(&id);
                 let _ = tx.send(r);
             })
-            .map_err(|e| {
-                self.shared
-                    .stops
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                McpError::Closed(format!("cannot start request thread: {e}"))
-            })?;
+            .map_err(|e| McpError::Closed(format!("cannot start request thread: {e}")))?;
         Ok(Pending { id, rx })
     }
 
@@ -450,15 +401,14 @@ impl Transport for HttpTransport {
     }
 
     fn cancel(&self, id: u64, reason: &str) {
-        if let Some(inflight) = self
+        if let Some(stop) = self
             .shared
             .stops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id)
         {
-            inflight.stop.store(true, Ordering::SeqCst);
-            inflight.agent.shutdown();
+            stop.store(true, Ordering::SeqCst);
         }
         let legacy = matches!(
             self.shared
@@ -499,25 +449,14 @@ impl Transport for HttpTransport {
         if !self.shared.alive.swap(false, Ordering::SeqCst) {
             return;
         }
-        let inflight: Vec<InFlight> = self
-            .shared
-            .stops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-        for item in inflight {
-            item.stop.store(true, Ordering::SeqCst);
-            item.agent.shutdown();
-        }
-        let session = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .session
-            .take();
+        let (session, protocol_version) = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let version = match &st.era {
+                Era::Legacy(v) => v.clone(),
+                Era::Modern(_) => None,
+            };
+            (st.session.take(), version)
+        };
         if let Some(sid) = session {
             // End the legacy session (best effort, bounded).
             let shared = self.shared.clone();
@@ -527,6 +466,9 @@ impl Transport for HttpTransport {
                     .agent
                     .delete(&shared.url)
                     .header("Mcp-Session-Id", &sid);
+                if let Some(version) = &protocol_version {
+                    req = req.header("MCP-Protocol-Version", version);
+                }
                 for (k, v) in &shared.auth {
                     req = req.header(k, v.expose());
                 }

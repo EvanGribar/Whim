@@ -1,0 +1,5 @@
+[rating]
+fuel_surcharge_percent = 9.25
+
+[storage]
+path = "data"

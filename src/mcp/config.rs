@@ -50,6 +50,9 @@ pub struct McpServerFile {
     /// Expose this server's tools from the first request instead of through `load_tools`.
     #[serde(default)]
     pub eager: bool,
+    /// Advertise allow-listed names without connecting until load_tools requests one.
+    #[serde(default)]
+    pub defer: bool,
     /// Only these tools (server-side names) are offered to the model.
     pub tools: Option<Vec<String>>,
     /// Tools (server-side names) that are never offered to the model.
@@ -83,6 +86,7 @@ pub struct McpServerConfig {
     pub transport: TransportConfig,
     pub permission: Option<Mode>,
     pub eager: bool,
+    pub defer: bool,
     pub tools: Option<Vec<String>>,
     pub exclude_tools: Vec<String>,
     pub startup_timeout: Duration,
@@ -151,6 +155,21 @@ pub fn resolve_servers(
             return Err(err(
                 "names may use letters, digits, '-' and single '_' between them (max 32)".into(),
             ));
+        }
+        if f.defer {
+            if f.eager {
+                return Err(err("defer and eager cannot both be true".into()));
+            }
+            if !f
+                .tools
+                .iter()
+                .flatten()
+                .any(|t| !t.is_empty() && !f.exclude_tools.contains(t))
+            {
+                return Err(err(
+                    "defer requires at least one allowed name in tools".into()
+                ));
+            }
         }
         let kind = match (f.transport.as_deref(), &f.command, &f.url) {
             (Some("stdio"), _, _) | (None, Some(_), None) => "stdio",
@@ -260,6 +279,7 @@ pub fn resolve_servers(
                 .transpose()
                 .map_err(err)?,
             eager: f.eager,
+            defer: f.defer,
             tools: f.tools.clone(),
             exclude_tools: f.exclude_tools.clone(),
             startup_timeout: duration(
@@ -327,6 +347,15 @@ mod tests {
     fn rejects_bad_entries() {
         let none = |_: &str| None;
         for (json, needle) in [
+            (r#"{"a":{"command":"x","defer":true}}"#, "tools"),
+            (
+                r#"{"a":{"command":"x","defer":true,"tools":["a"],"exclude_tools":["a"]}}"#,
+                "tools",
+            ),
+            (
+                r#"{"a":{"command":"x","defer":true,"eager":true,"tools":["a"]}}"#,
+                "eager",
+            ),
             (r#"{"a__b": {"command": "x"}}"#, "names"),
             (r#"{"a": {}}"#, "needs a command"),
             (r#"{"a": {"command": "x", "url": "https://h"}}"#, "not both"),

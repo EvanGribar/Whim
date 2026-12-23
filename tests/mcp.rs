@@ -91,6 +91,7 @@ fn run_tool(
         ws: &wsp,
         limits: &limits,
         obs: &obs,
+        jobs: &whim::jobs::JobStore::default(),
         cancel,
     };
     let map: Map<String, Value> = args.as_object().unwrap().clone();
@@ -153,11 +154,10 @@ fn modern_stdio_server_lists_paginated_tools_and_calls_them() {
 #[test]
 fn legacy_stdio_servers_use_initialize() {
     let ws = tempfile::tempdir().unwrap();
+    // Build the fake executable before timing the protocol handshake.
+    let cfg = stdio_cfg("old", &["--era", "legacy"], json!({}));
     let t0 = Instant::now();
-    let c = start(
-        &stdio_cfg("old", &["--era", "legacy"], json!({})),
-        ws.path(),
-    );
+    let c = start(&cfg, ws.path());
     assert_eq!(c.protocol, "2025-06-18");
     assert_eq!(c.server_name, "fake-legacy");
     assert!(
@@ -476,6 +476,146 @@ fn http_tools() -> Value {
 }
 
 #[test]
+fn deferred_discovery_is_selective_and_reuses_live_schemas() {
+    let (url, seen) = serve_http(Box::new(|r| {
+        let id = &r.body["id"];
+        match r.body["method"].as_str().unwrap() {
+            "server/discover" => json_reply(id, json!({"supportedVersions": ["2026-07-28"]})),
+            "tools/list" => json_reply(id, json!({"tools": http_tools()})),
+            "tools/call" => json_reply(id, json!({"content":[{"type":"text","text":"rows"}]})),
+            _ => panic!("unexpected request"),
+        }
+    }));
+    let ws = tempfile::tempdir().unwrap();
+    let load = |id, names: Value| {
+        tool_response(vec![ToolCall::new(
+            id,
+            "load_tools",
+            json!({"names": names}),
+        )])
+    };
+    let p = ScriptedProvider::new(vec![
+        load(
+            "1",
+            json!([
+                "mcp__docs__query",
+                "mcp__docs__bad",
+                "mcp__docs__absent",
+                "mcp__down__x"
+            ]),
+        ),
+        load("2", json!(["mcp__docs__query"])),
+        tool_response(vec![ToolCall::new(
+            "3",
+            "mcp__docs__query",
+            json!({"region":"us"}),
+        )]),
+        text_response("done"),
+    ]);
+    let mut a = Agent::new(
+        ws.path(),
+        Box::new(p.clone()),
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+        Redactor::default(),
+    )
+    .unwrap();
+    for cfg in configs(json!({
+        "docs":{"url":url,"defer":true,"tools":["query","bad","absent"]},
+        "other":{"url":url,"defer":true,"tools":["query"]},
+        "down":{"command":"whim-missing-executable","defer":true,"tools":["x"]}
+    })) {
+        a.defer_mcp(cfg);
+    }
+    assert_eq!(a.run("query").final_answer, "done");
+    let reqs = p.requests.lock().unwrap();
+    assert!(!json!(reqs[0].1).to_string().contains("x-mcp-header"));
+    let second = json!(reqs[1].1).to_string();
+    assert!(second.contains("x-mcp-header") && second.contains("mcp__other__query"));
+    assert!(!second.contains("mcp__docs__bad") && !second.contains("mcp__docs__absent"));
+    assert!(a.messages().iter().any(|m| {
+        m.content.as_deref().is_some_and(|s| {
+            s.contains("activated: mcp__docs__query")
+                && s.contains("failed to connect to MCP server(s): down")
+        })
+    }));
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|r| r.body["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["server/discover", "tools/list", "tools/call"]
+    );
+    assert_eq!(seen[2].header("Mcp-Param-Region"), Some("us"));
+}
+
+#[test]
+fn cancelling_deferred_start_does_not_activate_the_tool() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![tool_response(vec![ToolCall::new(
+        "1",
+        "load_tools",
+        json!({"names":["mcp__slow__query"]}),
+    )])]);
+    let mut a = Agent::new(
+        ws.path(),
+        Box::new(p),
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::allow_all(),
+        Redactor::default(),
+    )
+    .unwrap();
+    let cancel = a.cancel_handle();
+    let (url, _) = serve_http(Box::new(move |r| {
+        cancel.store(true, Ordering::SeqCst);
+        // Hold the probe open past the cancellation polling interval.
+        thread::sleep(Duration::from_millis(300));
+        json_reply(&r.body["id"], json!({"supportedVersions":["2026-07-28"]}))
+    }));
+    a.defer_mcp(configs(json!({"slow":{"url":url,"defer":true,"tools":["query"]}})).remove(0));
+    assert_eq!(a.run("query").status, whim::agent::Status::Interrupted);
+    assert!(!a.active_tools().contains(&"mcp__slow__query"));
+}
+
+#[test]
+fn deferred_direct_call_still_needs_permission() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![
+        tool_response(vec![ToolCall::new(
+            "1",
+            "mcp__fs__touch",
+            json!({"path":"blocked.txt"}),
+        )]),
+        text_response("done"),
+    ]);
+    let mut a = Agent::new(
+        ws.path(),
+        Box::new(p),
+        AgentConfig {
+            persist: false,
+            ..Default::default()
+        },
+        PermissionPolicy::default(),
+        Redactor::default(),
+    )
+    .unwrap();
+    a.defer_mcp(stdio_cfg("fs", &[], json!({"defer":true,"tools":["touch"]})).remove(0));
+    a.run("touch");
+    assert!(!ws.path().join("blocked.txt").exists());
+    assert!(a.messages().iter().any(|m| {
+        m.content
+            .as_deref()
+            .is_some_and(|s| s.contains("permission denied"))
+    }));
+}
+
+#[test]
 fn modern_http_server_with_headers_json_and_sse() {
     let (url, seen) = serve_http(Box::new(|r| {
         let id = &r.body["id"];
@@ -598,116 +738,205 @@ fn legacy_http_server_gets_a_session_and_recovers_from_expiry() {
         "the session is ended on close"
     );
 }
-
 #[test]
-fn cancel_during_stalled_http_sse_closes_connection_and_reuses_client() {
-    use std::sync::mpsc;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
-    let (closed_tx, closed_rx) = mpsc::channel::<Instant>();
-    let server = thread::spawn(move || {
-        let mut first_call = true;
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut first = String::new();
-            if reader.read_line(&mut first).unwrap_or(0) == 0 {
-                continue;
-            }
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).unwrap();
-            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let id = &req["id"];
-            let method = req["method"].as_str().unwrap_or("");
-            if method == "tools/call" && first_call {
-                first_call = false;
-                let partial = concat!(
-                    "HTTP/1.1 200 OK\r\n",
-                    "Content-Type: text/event-stream\r\n",
-                    "Connection: close\r\n\r\n",
-                    ": keepalive\n\n",
-                );
-                stream.write_all(partial.as_bytes()).unwrap();
-                let _ = stream.flush();
-                let _ = stalled_tx.send(());
-                let mut buf = [0u8; 64];
-                let _ = reader.read(&mut buf);
-                let _ = closed_tx.send(Instant::now());
-                continue;
-            }
-            let (status, hdrs, body) = match method {
-                "server/discover" => json_reply(
-                    id,
-                    json!({"resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
-                ),
-                "tools/list" => json_reply(
-                    id,
-                    json!({"resultType": "complete", "tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}),
-                ),
-                "tools/call" => json_reply(
-                    id,
-                    json!({"resultType": "complete", "content": [{"type": "text", "text": "recovered"}]}),
-                ),
-                _ => (404, vec![], String::new()),
-            };
-            let mut resp = format!(
-                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
-                body.len()
-            );
-            for (k, v) in hdrs {
-                resp.push_str(&format!("{k}: {v}\r\n"));
-            }
-            resp.push_str("\r\n");
-            resp.push_str(&body);
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-            if method == "tools/call" {
-                break;
-            }
+fn legacy_http_404_jsonrpc_error_resets_session_and_delete_sends_protocol_version() {
+    let sessions = Arc::new(Mutex::new(0u32));
+    let s2 = sessions.clone();
+    let expired_once = Arc::new(AtomicBool::new(false));
+    let e2 = expired_once.clone();
+    let (url, seen) = serve_http(Box::new(move |r| {
+        let id = &r.body["id"];
+        if r.method == "DELETE" {
+            return (200, vec![], String::new());
         }
-    });
+        match r.body["method"].as_str().unwrap_or("") {
+            // 404 with JSON-RPC error body during discover must still fall back to legacy initialize.
+            "server/discover" => (
+                404,
+                vec![("Content-Type".into(), "application/json".into())],
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": "server/discover not found"}
+                })
+                .to_string(),
+            ),
+            "initialize" => {
+                let mut n = s2.lock().unwrap();
+                *n += 1;
+                let (code, mut h, b) = json_reply(
+                    id,
+                    json!({
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "sdk-http", "version": "1"}
+                    }),
+                );
+                h.push(("Mcp-Session-Id".into(), format!("sess-{n}")));
+                (code, h, b)
+            }
+            "notifications/initialized" => (202, vec![], String::new()),
+            "tools/list" => json_reply(
+                id,
+                json!({"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}),
+            ),
+            "tools/call" => {
+                if !e2.swap(true, Ordering::SeqCst) {
+                    // Official TS/Python/Go MCP SDKs return HTTP 404 with a JSON-RPC error body.
+                    return (
+                        404,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32000, "message": "Session not found"}
+                        })
+                        .to_string(),
+                    );
+                }
+                json_reply(
+                    id,
+                    json!({"content": [{"type": "text", "text": format!("ok via {}", r.header("mcp-session-id").unwrap_or(""))}]}),
+                )
+            }
+            _ => (400, vec![], String::new()),
+        }
+    }));
 
-    let cfg = configs(json!({"api": {"url": format!("http://{addr}/mcp")}}));
+    let cfg = configs(json!({"sdk": {"url": url}}));
     let ws = tempfile::tempdir().unwrap();
     let c = start(&cfg, ws.path());
-    let specs = c.specs();
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel2 = cancel.clone();
-    let (cancel_at_tx, cancel_at_rx) = mpsc::channel::<Instant>();
-    thread::spawn(move || {
-        stalled_rx.recv().unwrap();
-        let _ = cancel_at_tx.send(Instant::now());
-        cancel2.store(true, Ordering::SeqCst);
-    });
-
-    let out = run_tool(&specs[0], ws.path(), json!({}), Some(&cancel));
-    assert_eq!(out.error_class, ErrorClass::Interrupted, "{out:?}");
-    let cancel_at = cancel_at_rx.recv().unwrap();
-    let closed_at = closed_rx
-        .recv_timeout(Duration::from_millis(500))
-        .expect("MCP HTTP server must observe connection close within 500 ms");
-    assert!(
-        closed_at.saturating_duration_since(cancel_at) < Duration::from_millis(500),
-        "MCP HTTP server observed close after {:?}",
-        closed_at.saturating_duration_since(cancel_at)
+    assert_eq!(c.protocol, "2025-11-25");
+    // Zero-argument object schema is normalized with "properties": {}.
+    assert_eq!(
+        c.tools[0].parameters,
+        json!({"type": "object", "properties": {}})
     );
 
-    let out2 = run_tool(&specs[0], ws.path(), json!({}), None);
-    assert!(out2.ok, "{out2:?}");
-    assert_eq!(out2.text, "recovered");
-    server.join().unwrap();
+    let specs = c.specs();
+    let out = run_tool(tool(&specs, "mcp__sdk__ping"), ws.path(), json!({}), None);
+    assert!(out.ok, "{out:?}");
+    assert_eq!(out.text, "ok via sess-2");
+
+    drop(specs);
+    drop(c);
+
+    let seen = seen.lock().unwrap();
+    let deletes: Vec<&Req> = seen.iter().filter(|r| r.method == "DELETE").collect();
+    assert!(!deletes.is_empty(), "DELETE must be sent on close");
+    for del in deletes {
+        assert_eq!(
+            del.header("mcp-protocol-version"),
+            Some("2025-11-25"),
+            "DELETE must include MCP-Protocol-Version"
+        );
+        assert!(del.header("mcp-session-id").is_some());
+    }
+}
+
+#[test]
+fn servers_without_tools_capability_connect_cleanly_with_zero_tools() {
+    // Legacy server advertising only resources (no capabilities.tools).
+    let (legacy_url, legacy_seen) = serve_http(Box::new(|r| {
+        let id = &r.body["id"];
+        match r.body["method"].as_str().unwrap_or("") {
+            "server/discover" => (
+                400,
+                vec![("Content-Type".into(), "application/json".into())],
+                json!({"jsonrpc": "2.0", "id": id, "result": null, "error": {"code": -32601, "message": "not found"}})
+                    .to_string(),
+            ),
+            "initialize" => json_reply(
+                id,
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"resources": {}},
+                    "serverInfo": {"name": "res-only", "version": "1"}
+                }),
+            ),
+            "notifications/initialized" => (202, vec![], String::new()),
+            "tools/list" => (
+                400,
+                vec![("Content-Type".into(), "application/json".into())],
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "tools not supported"}})
+                    .to_string(),
+            ),
+            _ => (400, vec![], String::new()),
+        }
+    }));
+
+    // Modern server advertising only prompts (no capabilities.tools).
+    let (modern_url, modern_seen) = serve_http(Box::new(|r| {
+        let id = &r.body["id"];
+        match r.body["method"].as_str().unwrap_or("") {
+            "server/discover" => json_reply(
+                id,
+                json!({
+                    "resultType": "complete",
+                    "supportedVersions": ["2026-07-28"],
+                    "capabilities": {"prompts": {}}
+                }),
+            ),
+            "tools/list" => (
+                400,
+                vec![("Content-Type".into(), "application/json".into())],
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "tools not supported"}})
+                    .to_string(),
+            ),
+            _ => (404, vec![], String::new()),
+        }
+    }));
+
+    let ws = tempfile::tempdir().unwrap();
+    let legacy = start(&configs(json!({"res": {"url": legacy_url}})), ws.path());
+    assert_eq!(legacy.protocol, "2025-06-18");
+    assert!(legacy.tools.is_empty());
+    assert!(
+        !legacy_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.body["method"] == "tools/list"),
+        "tools/list must not be called when capabilities.tools is absent"
+    );
+
+    let modern = start(&configs(json!({"prm": {"url": modern_url}})), ws.path());
+    assert_eq!(modern.protocol, "2026-07-28");
+    assert!(modern.tools.is_empty());
+    assert!(
+        !modern_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.body["method"] == "tools/list"),
+        "tools/list must not be called when capabilities.tools is absent"
+    );
+}
+
+#[test]
+fn stdio_crash_fails_immediately_without_waiting_for_call_timeout() {
+    let ws = tempfile::tempdir().unwrap();
+    let c = start(
+        &stdio_cfg(
+            "fastfail",
+            &["--era", "modern"],
+            json!({"timeout_secs": 15}),
+        ),
+        ws.path(),
+    );
+    let specs = c.specs();
+    let t0 = Instant::now();
+    let out = run_tool(
+        tool(&specs, "mcp__fastfail__crash"),
+        ws.path(),
+        json!({}),
+        None,
+    );
+    assert_eq!(out.error_class, ErrorClass::ServerError, "{out:?}");
+    assert!(out.text.contains("closed"), "{}", out.text);
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "crashed stdio server should fail immediately, took {:?}",
+        t0.elapsed()
+    );
 }

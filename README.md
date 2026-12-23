@@ -2,7 +2,7 @@
 
 **A compact coding agent runtime, written in Rust, that runs on your machine and works with the model provider you choose, hosted or local.**
 
-> Status: **v0.2.0, active engineering** (December 2026). Whim works with any OpenAI-compatible chat-completions endpoint, but it is young: expect rough edges, and read [Limitations](#limitations) before giving it shell access. The Stage 1 ([pilot](evaluation/PILOT.md)) and Stage 2 ([report](evaluation/STAGE2.md)) research findings are preserved verbatim, including negative results. Benchmarking is paused while the runtime is built.
+> Status: **v0.2.0, active engineering** (December 2026). Whim works with any OpenAI-compatible chat-completions endpoint, but it is young: expect rough edges, and read [Limitations](#limitations) before giving it shell access. The Stage 1 ([pilot](evaluation/PILOT.md)), Stage 2 ([report](evaluation/STAGE2.md)), and Stage 3 ([Whim vs. OpenCode](evaluation/s3/README.md)) evaluation reports are preserved verbatim, including negative results.
 
 Whim runs on your machine and edits code in one workspace directory. The model can be anywhere: a hosted API such as OpenAI or OpenRouter, a local server such as llama.cpp, Ollama, LM Studio or vLLM, or any other OpenAI-compatible endpoint. Whim treats hosted and local providers as equals and does not steer you toward either; pick whichever model does the job. There is no Whim server, account, or telemetry: your prompts go only to the provider you configure.
 
@@ -39,6 +39,13 @@ Once a provider is set (on the command line or in the config file below), the re
 whim                                  # interactive session in the current directory
 whim run "fix the failing test in src/parser.rs"   # one task, then exit
 whim run --json "..."                 # machine-readable result
+whim plan "where should retries go?"  # one read-only task
+whim map retry                       # local source outline, no model
+whim tests src/provider.rs           # suggest related tests
+whim run --map --skill review "review retries"  # add only requested context
+whim fork                            # copy the latest conversation
+whim profile                         # inspect repeated reads and tool costs
+whim delegate retry "draft the fix"  # separate agent and Git worktree
 whim sessions                         # list saved sessions, most recent last
 whim continue                         # pick up the most recent session (or: whim continue "next task")
 whim resume <session-id>              # continue a specific one (no id: the most recent)
@@ -50,6 +57,10 @@ whim config                           # effective settings
 ```
 
 In the interactive session, assistant text streams as it is generated and each tool call is shown on one line. The first Ctrl-C interrupts the running turn (killing any running command); a second Ctrl-C exits. `/help` lists the slash commands.
+
+On a terminal the prompt is a line editor. Up and Down recall earlier messages (kept per workspace in `.whim/history`, with known secret values removed), Ctrl-R searches them, and Tab completes `/commands` and `@paths`. Text pasted over several lines stays one message; Alt-Enter or a trailing `\` starts a new line. Every file change is shown as a diff, and with `--write ask` the diff comes before the question.
+
+See [On-demand workflows](docs/WORKFLOWS.md) for language server navigation, model routing, user skills, selective undo, worktrees and the costs of each option. Normal tasks have no mandatory planning step.
 
 ## Configuration
 
@@ -79,9 +90,27 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
 
 `custom` covers any other OpenAI-compatible endpoint, hosted or self-hosted. Every preset goes through the same agent loop, tools, permission policy and context handling. The only provider-specific behavior is that llama.cpp's `cache_prompt` hint is sent to loopback servers (turn it off with `--no-cache`).
 
-Some built-in defaults still date from the research phase, which used small local models, and are not a recommendation: with no provider set Whim uses the `llamacpp` preset with model name `local`, `context_budget` is 12,288 tokens and `max_tokens` is 1,024. With a larger model, hosted or local, set `-m`, `--context-budget` and `--max-tokens` (or their config keys) to match it.
+Some built-in defaults still date from the research phase, which used small local models, and are not a recommendation: with no provider set Whim uses the `llamacpp` preset with model name `local`, `context_budget` is 12,288 tokens and `max_tokens` is 1,024. If you don't set `max_tokens`, Whim raises it to 4,096 for the rest of the session after the first reply that gets cut off, and retries that reply; a value you set is never raised. With a larger model, hosted or local, set `-m`, `--context-budget` and `--max-tokens` (or their config keys) to match it.
 
 API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file and never accepted on the command line. A preset's variable is only used for that preset's exact origin: `--provider openai --base-url https://other.example/v1` does **not** send `OPENAI_API_KEY`, and it is never sent to a local server. Any key is refused over plain `http://` to a non-loopback host unless you pass `--allow-insecure-http`.
+
+### Command rules
+
+With `exec` set to `ask` (the default), commands you use all the time can run without a question:
+
+```json
+{
+  "allow_commands": ["cargo test", "cargo clippy", "git status", "git diff"],
+  "deny_commands": ["git push"]
+}
+```
+
+- The same rules are available as `--allow-cmd PREFIX` and `--deny-cmd PREFIX` (repeatable), and as `/allow PREFIX` during a chat. An approval question also offers a matching prefix (`[p] always `cargo test …``) next to "this exact command". Rules added in a chat last for that session.
+- A rule matches whole words from the start of a command. A command runs unasked only if every part of it is covered, so `cargo test && rm -rf x` still asks. Anything Whim can't judge from the words also asks: `$(...)`, variables, subshells, `&`, `VAR=x cmd`, and redirection to a file. `cd` into a subdirectory, `2>&1`, `/dev/null`, and piping into `head`, `tail`, `grep` or `wc` need no rule.
+- A rule trusts the program with any arguments. `cargo test` runs the project's own code, and `git` includes `git push`, so keep prefixes narrow.
+- `deny_commands` wins over everything, including `--exec allow`. It prevents mistakes; it is not a security boundary, because a command can be spelled in ways a prefix does not recognise.
+- With no terminal to ask (CI, scripts), allowed commands run and all others are refused, and the model is told which ones it may use.
+- Instead of `y` or `n` you can type what to do instead, and the model gets that as the reason.
 
 ### MCP servers
 
@@ -96,11 +125,11 @@ Whim connects to MCP servers over stdio or Streamable HTTP (protocol 2026-07-28 
 }
 ```
 
-Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `load_tools` unless the server is marked `"eager": true`, and need approval by default (`mcp` permission: `ask`, settable per server or with `--mcp`). `whim mcp` starts the configured servers and lists their tools. Details, security notes and what is not supported yet: [docs/MCP.md](docs/MCP.md).
+Their tools appear as `mcp__<server>__<tool>` and need approval by default (`mcp` permission `ask`, settable per server or with `--mcp`). Whim normally connects at session start and loads schemas through `load_tools`. Set `"eager": true` for schemas in the first request. For occasional use, set `"defer": true` with a `tools` allowlist to [start a server on demand](docs/MCP.md#start-a-server-on-demand). Run `whim mcp` to connect to all configured servers and list their tools.
 
 ## What is implemented
 
-**Tools** (core set, about 1.4 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and are activated automatically when needed (a spilled observation activates `read_obs`).
+**Tools** (core set, about 2 KB of JSON schema): `read`, `edit`, `write`, `find`, `exec`, `job`, and `load_tools`, which names and activates optional tools (currently `read_obs`). Optional tools are discoverable through the actual provider request, and can be loaded by the model with `load_tools`. Whim does not change the tool list on its own during a task, because that would discard the server's cached prompt.
 
 **File safety and fidelity**
 - Every path is canonicalized (symlinks, junctions) and must stay inside the workspace; this includes each file `find` discovers. Directory symlinks are never followed during search; file symlinks are only read when their target is inside the workspace.
@@ -113,7 +142,8 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 - Parallel read-only tools: when one model response asks for several `read`, `find` or `read_obs` calls in a row, they run at the same time (up to 8 at once). Edits, writes, shell commands and `load_tools` always run alone, in the order the model gave, after everything before them has finished. Results go back to the model, the event log and the terminal in call order, and the loop guard sees them in that order too; a repeated identical call waits for the first one's result. New tools run one at a time until they are added to an explicit allow-list.
 - Explicit permission policy per capability: `exec` (shell) and `write` (file changes), each `allow`, `ask`, or `deny`. Defaults: `exec=ask`, `write=allow`. With no terminal to ask, `ask` means refuse.
 - stdout and stderr are drained while the command runs into bounded head+tail buffers, so memory stays bounded however much a command prints.
-- Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call). Unix uses `poll(2)` with no helper threads.
+- Cleanup is deterministic: when a command finishes, times out or is interrupted, its whole process group (Unix) or Job Object (Windows) is killed, including background jobs it started (`cmd &` does not outlive the call; use a background command for that). Unix uses `poll(2)` with no helper threads.
+- Background commands: `exec` with `background: true` starts a dev server, watcher or other long-running program and returns after a second with its first output, or with the error if it failed at once. The `job` tool returns new output, can wait for a text such as `listening on`, and stops it. Up to 8 run at a time, and the newest 64 KB of output is kept for each. `/jobs` lists them and `/jobs stop <id>` ends one. They need the same approval as any command and all end with the session: on exit, Ctrl-C, Ctrl-\, SIGTERM and a closed terminal. If files change during or after the last test run while one is running, the task is reported as `unverified`, and also when the workspace is too large to compare (over 20,000 files).
 - Environment variables whose names look like credentials are removed from child processes.
 
 **Runtime**
@@ -123,7 +153,11 @@ Their tools appear as `mcp__<server>__<tool>`, are loaded on demand through `loa
 - Deterministic loop guard: blocks an identical call that already failed when nothing has changed since, stops on repeated failures, low-yield search streaks, and error streaks. Commands are compared exactly (whitespace inside quotes matters).
 - Progress indicator: while a model request is in flight, an interactive terminal shows one self-erasing stderr line, `waiting for model… 12s`, `thinking… ~300 tokens, 25s`, or `writing tool call… ~80 tokens, 31s`. It is built from byte counts only; reasoning text is never displayed. It updates at most every 200 ms, also while the server is still reading the prompt, and is off when stderr is not a terminal, in `--json` mode, and with `TERM=dumb`.
 - Repetition stop: if the newest streamed output (answer text, reasoning, or tool-call arguments) is one block repeated back to back at least 4 times and at least 1,536 bytes in total, Whim closes the stream, keeps one copy of the text, runs none of that response's tool calls, and ends with status `repetition`. The check is exact (KMP over the last 4 KB, every 128 bytes), so near-repeats such as an incrementing counter are not caught, and a file the model writes that legitimately ends in many identical lines would be stopped too. Non-streamed responses are checked after they arrive.
-- Large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable.
+- Reasoning models get the reasoning behind each tool call back with its result, under the same field name the server used, until the task ends. It is redacted like other text, dropped first when the context is compacted, and no longer sent if the server refuses it. It is stored in the session transcript but never displayed.
+- `edit` matches exactly first. If that fails and `old` differs from exactly one place only by the same indentation on every line, the edit is applied with `new` shifted the same way, and the result says so.
+- One `edit` call can change several places in a file: `more` lists further `old`/`new` pairs, applied in order, and `all: true` replaces every match. If one pair does not fit, none is applied and the error says which one.
+- `read` returns whole lines in pages of up to 200 lines, sized to the context budget (4 to 16 KB), and names the line to continue from. One turn keeps up to about a quarter of the budget in full pages; reads past that are spilled like other outputs.
+- Other large tool outputs are spilled to disk with a bounded preview; observation IDs are validated and only store-created IDs are readable.
 
 **Context management**
 
@@ -133,11 +167,11 @@ Long sessions are kept inside the model's context window without an extra model 
 2. Long string arguments of old tool calls (whole-file `write` contents, large `edit` snippets) become stubs; the arguments stay valid JSON.
 3. Whole old steps (a tool-call message and its results) are removed and replaced by one note listing each call and its outcome.
 
-Everything removed is saved first and its stub or note names a `read_obs` id, so the model can read the exact text back (the full text stays on disk under the session directory). The system prompt and every user message are never removed. The last 6 messages are left alone unless the prompt would still exceed the budget, in which case only the latest step is protected. Role order stays valid for strict chat templates (no orphan tool results, no two assistant messages in a row).
+Everything removed is saved first and its stub or note names an id such as `obs_0001`, which `read` accepts as a path, so the model can read the exact text back (the full text stays on disk under the session directory). The system prompt and every user message are never removed. The last 6 messages are left alone unless the prompt would still exceed the budget, in which case only the latest step is protected. Role order stays valid for strict chat templates (no orphan tool results, no two assistant messages in a row).
 
 - **Calibrated estimates.** The ~4 bytes/token estimate is corrected with the `prompt_tokens` the server reports for each request, so code-heavy prompts that tokenize densely are not underestimated.
 - **Overflow recovery.** If the server still rejects a prompt as too long (OpenAI `context_length_exceeded`, llama.cpp "exceeds the available context size", "prompt is too long", and similar), Whim compacts harder, lowers the session's budget to below what failed, and retries, at most twice per turn.
-- **`/compact [focus]`** in an interactive session asks the model for a summary of the conversation (goals, decisions, files changed, errors, next steps), replaces the history with it, and keeps the full earlier transcript retrievable with `read_obs`. If the summary request fails, it falls back to the deterministic compaction above. **`/context`** shows the estimated prompt size against the budget.
+- **`/compact [focus]`** in an interactive session asks the model for a summary of the conversation (goals, decisions, files changed, errors, next steps), replaces the history with it, and keeps the full earlier transcript retrievable with `read`. If the summary request fails, it falls back to the deterministic compaction above. **`/context`** shows the estimated prompt size against the budget.
 - Every compaction is logged as a `compaction` event (stage counts, tokens before and after) and counted in `whim inspect`.
 - Append-only JSONL event log and an atomically written transcript per session under `.whim/sessions/` (directory mode 0700, files 0600, `.whim/.gitignore` keeps them out of git). Known secret values are redacted from the event log, transcript, and tool output sent to the model.
 - Resume: `whim continue` or `whim resume` reopens the most recent session (by last activity) with its full conversation; the interactive session then shows how many tasks it holds, the last task and the start of the last answer. `/sessions` lists saved sessions from inside a chat. Tool calls that started but have no recorded result are marked "result unknown" and are never re-executed automatically.
@@ -158,6 +192,14 @@ Whim adds project instruction files to the system prompt, the same files other c
 
 Files are added in that order, so the most specific comes last. Duplicates (for example `CLAUDE.md` symlinked to `AGENTS.md`) are loaded once, and the total is capped at 32 KiB with a visible truncation marker. The loaded files are listed when a session starts and in `whim tools`, with their prompt size. They are model instructions only: they cannot change settings or permissions, and a repository file that resolves outside the repository (a symlink to a file elsewhere) is not loaded, so it cannot be sent to the model provider. Turn them off with `--no-instructions` or `"instructions": false`.
 
+**Syntax check after each change**
+
+After every `edit` or `write`, Whim parses the changed file. If the change broke it, the parser's message is added to the tool result, so the model can fix it in its next step. A file that already did not parse before the change is not reported.
+
+- JSON is parsed by Whim itself. Python, JavaScript, Rust, Go, Ruby, PHP and shell files use `python3`, `node --check`, `rustfmt`, `gofmt`, `ruby -c`, `php -l` and `bash -n` when they are installed; other files are not checked. TypeScript and JSX are not covered.
+- The file is only parsed, never run, and each parse is stopped after 3 seconds. These parsers run even with `exec=deny`. Turn the check off with `--syntax-check off` or `"syntax_check": false`.
+- It finds text that does not parse. It does not find type errors, missing names or wrong behaviour, and it does not affect the verification status.
+
 **Verification report**
 
 Every task ends with a verification status that is separate from the model's own answer. It records what Whim observed, not what the model claims:
@@ -168,6 +210,8 @@ Every task ends with a verification status that is separate from the model's own
 | `failed` | The last test run after the last change failed or timed out. |
 | `unverified` | Files changed, but no test ran after the last change, the test command ran no tests, or its result could not be read. |
 | `no_changes` | No files changed and no tests ran. |
+
+When a task is about to end as `unverified` and shell commands are allowed, Whim asks the model once to run the tests or exercise the change. Turn this off with `--verify-nudge off` or `"verify_nudge": false`.
 
 It is shown after the answer (`verification: unverified (files changed but no test command ran ...)`), in the status line, in `--json` output (`verification`), in the event log, and in `whim inspect`. How it works:
 - Whim never runs a command to verify anything itself; it only reads the tool calls the model made.
@@ -183,17 +227,20 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - Secret redaction only covers values Whim knows about (credential-looking environment variables and the configured API key).
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.
 - Token counts in the CLI are estimates (~4 bytes/token, calibrated against server-reported usage once a request has been answered). Compaction keeps the estimate under the budget; it cannot know a server's window in advance, so set `--context-budget` to your model's window minus room for `--max-tokens`, or rely on overflow recovery.
-- Automatic compaction is deterministic and drops detail: the stub or note is all the model sees of an old step unless it calls `read_obs`. Model-written summaries only happen on `/compact`. Whether either helps task completion has not been measured.
+- Automatic compaction is deterministic and drops detail: the stub or note is all the model sees of an old step unless it reads the stored text back. Model-written summaries only happen on `/compact`. Whether either helps task completion has not been measured.
 - Automated tests use a scripted provider and in-process HTTP servers. No specific provider, hosted or local, has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
+- If Whim itself is killed with SIGKILL on Unix, its background commands keep running.
+- In the Windows console a multi-line paste is recognised by its speed, which is not covered by an automated test.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
-- Reasoning text from thinking models is not displayed, so the interactive session shows nothing while a model thinks.
-- No plugins or subagents yet. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation); see [docs/MCP.md](docs/MCP.md).
+- After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
+- Raw reasoning text from thinking models is never displayed. Interactive terminals show a self-erasing progress line (phase, estimated token count, and elapsed time) while waiting or thinking; non-interactive stderr, `--json` mode, and `TERM=dumb` omit it.
+- Delegation is explicit and runs one task at a time. A worktree shares Git metadata and offers no OS sandbox. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation). See [docs/MCP.md](docs/MCP.md).
 - Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands or MCP tools.
 
 ## Measurements so far
 
-Only one thing has been measured, on the Linux cloud development container, comparing the release binary with the Python v0.1.0 runtime it replaced: `whim tools` (startup, no model call) took a median of **1.4 ms vs 89 ms** over 20 runs, with peak RSS of about **13 MB vs 22 MB**. This says nothing about agent task completion, token use or end-to-end latency, which have **not** been measured for v0.2.0.
+On the Linux cloud development container, comparing the release binary with the Python v0.1.0 runtime it replaced: `whim tools` (startup, no model call) took a median of **1.4 ms vs 89 ms** over 20 runs, with peak RSS of about **13 MB vs 22 MB**. Startup and RSS say nothing about agent task completion. An initial Stage 3 local-model comparison against OpenCode 2.6.4 (15 tasks, Qwen3.5 9B on CPU, single machine) is recorded in [evaluation/s3](evaluation/s3/README.md); hosted models and broader workloads have **not** been measured for v0.2.0.
 
 A first end-to-end smoke test on three real coding tasks (a Python bug fix, a multi-file Python feature, a Rust bug fix) is recorded in [evaluation/real-tasks](evaluation/real-tasks/README.md): with Qwen3.5 9B on CPU, Whim completed and verified all three; with Qwen3 4B, one. One run per task, so this is not a success rate.
 

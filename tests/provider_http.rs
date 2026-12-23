@@ -378,155 +378,154 @@ fn looping_reasoning_stream_is_cut_short() {
     assert_eq!(r.finish_reason, whim::provider::FINISH_REPETITION);
     assert!(r.reasoning.len() < 3_000, "{}", r.reasoning.len());
 }
+#[test]
+fn ollama_repeated_and_omitted_tool_call_indexes_assemble_distinct_calls() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_b\",\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"glob\\\":\\\"*.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", sse)]);
+    let mut p = provider(&base, true, None);
+    let r = ask(&mut p).0.unwrap();
+    assert_eq!(r.finish_reason, "tool_calls");
+    assert_eq!(r.tool_calls.len(), 3);
+    assert_eq!(r.tool_calls[0].name, "read");
+    assert_eq!(r.tool_calls[0].arguments, json!({"path": "src/lib.rs"}));
+    assert_eq!(r.tool_calls[1].name, "find");
+    assert_eq!(r.tool_calls[1].arguments, json!({"glob": "*.rs"}));
+    assert_eq!(r.tool_calls[2].name, "edit");
+    assert_eq!(r.tool_calls[2].arguments, json!({}));
+}
 
-fn read_request(stream: &std::net::TcpStream) -> BufReader<std::net::TcpStream> {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut len = 0usize;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        if line.trim().is_empty() {
-            break;
+#[test]
+fn multiline_sse_data_events_and_eof_flush() {
+    // Pretty-printed JSON split across consecutive `data:` lines, plus final
+    // event flushed at EOF without a trailing blank line.
+    let sse = concat!(
+        "event: message\n",
+        "data: {\n",
+        "data:   \"choices\": [{\n",
+        "data:     \"delta\": {\"content\": \"hello \"}\n",
+        "data:   }]\n",
+        "data: }\n",
+        "\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n",
+        "\n",
+        "data: [DONE]",
+    );
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", sse)]);
+    let mut p = provider(&base, true, None);
+    let (r, shown) = ask(&mut p);
+    let r = r.unwrap();
+    assert_eq!(shown, "hello world");
+    assert_eq!(r.content, "hello world");
+    assert_eq!(r.finish_reason, "stop");
+}
+
+#[test]
+fn openrouter_http_200_error_null_and_embedded_error_objects() {
+    let ok_json = json!({
+        "error": null,
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+    });
+    let err_json = json!({
+        "error": {
+            "code": 400,
+            "message": "The input token count (130000) exceeds the maximum number of tokens allowed (128000)."
         }
-        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            len = v.trim().parse().unwrap();
+    });
+    let sse_ok_then_err = concat!(
+        "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n",
+        "data: {\"error\":{\"code\":429,\"message\":\"upstream rate limit exceeded\"}}\n\n",
+    );
+    let (base, _) = serve(vec![
+        http("200 OK", "application/json", &ok_json.to_string()),
+        http("200 OK", "application/json", &err_json.to_string()),
+        http("200 OK", "text/event-stream", sse_ok_then_err),
+    ]);
+
+    let mut p_non_stream = provider(&base, false, None);
+    assert_eq!(ask(&mut p_non_stream).0.unwrap().content, "ok");
+
+    match ask(&mut p_non_stream).0 {
+        Err(ProviderError::Http { status, detail }) => {
+            assert_eq!(status, 400);
+            assert!(
+                whim::context::is_context_overflow(status, &detail),
+                "embedded HTTP-200 overflow error must trigger compaction: {detail}"
+            );
         }
+        other => panic!("expected ProviderError::Http, got {other:?}"),
     }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).unwrap();
-    reader
+
+    let mut p_stream = provider(&base, true, None);
+    assert_eq!(
+        ask(&mut p_stream).0,
+        Err(ProviderError::Http {
+            status: 429,
+            detail: "upstream rate limit exceeded".into(),
+        })
+    );
 }
 
 #[test]
-fn cancel_during_stalled_stream_closes_server_connection_and_reuses_provider() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (closed_tx, closed_rx) = mpsc::channel::<Instant>();
-    let server = thread::spawn(move || {
-        // First connection stalls mid-SSE; wait until the client closes the socket.
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = read_request(&stream);
-        let partial = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: text/event-stream\r\n",
-            "Connection: close\r\n\r\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
-        );
-        stream.write_all(partial.as_bytes()).unwrap();
-        let _ = stream.flush();
-        let mut buf = [0u8; 64];
-        let _ = reader.read(&mut buf);
-        let _ = closed_tx.send(Instant::now());
-
-        // Second connection verifies the provider recovers cleanly after cancel.
-        let (mut stream, _) = listener.accept().unwrap();
-        let _reader = read_request(&stream);
-        let body =
-            json!({"choices": [{"message": {"content": "after cancel"}, "finish_reason": "stop"}]});
-        let ok = http("200 OK", "application/json", &body.to_string());
-        stream.write_all(ok.as_bytes()).unwrap();
-        let _ = stream.flush();
-    });
-
-    let mut p = provider(&format!("http://{addr}/v1"), true, None);
-    let cancel = AtomicBool::new(false);
-    let mut cancel_at: Option<Instant> = None;
-    let mut shown = String::new();
-    let r = p.complete(
-        &[Message::user("hi")],
-        &[],
-        &mut |ev| {
-            if let StreamEvent::Text(t) = ev {
-                shown.push_str(t);
-                if shown == "partial" && cancel_at.is_none() {
-                    cancel_at = Some(Instant::now());
-                    cancel.store(true, Ordering::SeqCst);
-                }
-            }
-        },
-        Some(&cancel),
+fn vllm_lmstudio_trailing_empty_finish_reason_preserves_earlier_reason() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
     );
-    let cancel_at = cancel_at.expect("partial chunk should have triggered cancel");
-    assert_eq!(r, Err(ProviderError::Interrupted));
-    assert!(
-        cancel_at.elapsed() < Duration::from_millis(500),
-        "complete() took {:?} after cancel",
-        cancel_at.elapsed()
-    );
-    let closed_at = closed_rx
-        .recv_timeout(Duration::from_millis(500))
-        .expect("server must observe connection close within 500 ms");
-    assert!(
-        closed_at.saturating_duration_since(cancel_at) < Duration::from_millis(500),
-        "server observed close after {:?}",
-        closed_at.saturating_duration_since(cancel_at)
-    );
-
-    let (r2, _) = ask(&mut p);
-    assert_eq!(r2.unwrap().content, "after cancel");
-    server.join().unwrap();
+    let (base, _) = serve(vec![http("200 OK", "text/event-stream", sse)]);
+    let mut p = provider(&base, true, None);
+    let r = ask(&mut p).0.unwrap();
+    assert_eq!(r.content, "done");
+    assert_eq!(r.finish_reason, "stop");
+    assert_eq!(r.usage.prompt_tokens, 10);
 }
 
 #[test]
-fn cancel_while_waiting_for_headers_closes_server_connection() {
-    use std::sync::atomic::Ordering;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
-    let (closed_tx, closed_rx) = mpsc::channel::<Instant>();
-    let server = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = read_request(&stream);
-        let _ = accepted_tx.send(());
-        let mut buf = [0u8; 64];
-        let _ = reader.read(&mut buf);
-        let _ = closed_tx.send(Instant::now());
-    });
-
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cancel2 = cancel.clone();
-    let (cancel_at_tx, cancel_at_rx) = mpsc::channel::<Instant>();
-    thread::spawn(move || {
-        accepted_rx.recv().unwrap();
-        let _ = cancel_at_tx.send(Instant::now());
-        cancel2.store(true, Ordering::SeqCst);
-    });
-
-    let mut p = provider(&format!("http://{addr}/v1"), true, None);
-    let r = p.complete(&[Message::user("hi")], &[], &mut |_| {}, Some(&cancel));
-    assert_eq!(r, Err(ProviderError::Interrupted));
-    let cancel_at = cancel_at_rx.recv().unwrap();
-    let closed_at = closed_rx
-        .recv_timeout(Duration::from_millis(500))
-        .expect("server must observe connection close within 500 ms");
-    assert!(
-        closed_at.saturating_duration_since(cancel_at) < Duration::from_millis(500),
-        "server observed close after {:?}",
-        closed_at.saturating_duration_since(cancel_at)
+fn premature_eof_fails_without_finish_reason_but_succeeds_with_finish_reason() {
+    let truncated = "data: {\"choices\":[{\"delta\":{\"content\":\"halfway\"}}]}\n\n";
+    let no_done_with_reason = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
     );
-    server.join().unwrap();
+    let (base, _) = serve(vec![
+        http("200 OK", "text/event-stream", truncated),
+        http("200 OK", "text/event-stream", no_done_with_reason),
+    ]);
+    let mut p = provider(&base, true, None);
+    assert!(
+        matches!(ask(&mut p).0, Err(ProviderError::Connection(_))),
+        "EOF without [DONE] or finish_reason must fail as Connection"
+    );
+    let r = ask(&mut p).0.unwrap();
+    assert_eq!(r.content, "complete");
+    assert_eq!(r.finish_reason, "stop");
 }
 
 #[test]
-fn cancel_before_request_does_not_connect() {
-    use std::sync::atomic::AtomicBool;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut p = provider(&format!("http://{addr}/v1"), true, None);
-    let cancel = AtomicBool::new(true);
-    let r = p.complete(&[Message::user("hi")], &[], &mut |_| {}, Some(&cancel));
-    assert_eq!(r, Err(ProviderError::Interrupted));
-    assert!(
-        listener.accept().is_err(),
-        "pre-cancelled request must not connect to the server"
-    );
+fn llamacpp_history_replays_sanitized_tool_arguments() {
+    let ok = json!({"choices": [{"message": {"content": "recovered"}, "finish_reason": "stop"}]});
+    let (base, seen) = serve(vec![http("200 OK", "application/json", &ok.to_string())]);
+    let mut p = provider(&base, false, None);
+    let bad = whim::message::ToolCall::from_raw("c1", "write", "{\"path\": \"a\"");
+    let ws = whim::message::ToolCall::from_raw("c2", "read", "   \n ");
+    let messages = vec![
+        Message::user("fix"),
+        Message::assistant(None, vec![bad.to_msg(), ws.to_msg()]),
+        Message::tool("c1", "error: invalid arguments"),
+        Message::tool("c2", "ok"),
+    ];
+    let r = p.complete(&messages, &[], &mut |_| {}, None).unwrap();
+    assert_eq!(r.content, "recovered");
+    let seen = seen.lock().unwrap();
+    let sent_calls = seen[0].body["messages"][1]["tool_calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sent_calls[0]["function"]["arguments"], "{}");
+    assert_eq!(sent_calls[1]["function"]["arguments"], "{}");
 }

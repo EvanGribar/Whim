@@ -97,18 +97,20 @@ impl BoundedSink {
         self.total > (self.head.len() + self.tail.len()) as u64
     }
 
-    fn render(&self) -> String {
-        let mut data = self.head.clone();
-        if self.truncated() {
-            let omitted = self.total - (self.head.len() + self.tail.len()) as u64;
+    fn render(self) -> String {
+        let omitted = self.total - (self.head.len() + self.tail.len()) as u64;
+        let mut data = self.head;
+        if omitted > 0 {
             data.extend_from_slice(format!("\n...[{omitted} bytes omitted]...\n").as_bytes());
         }
-        data.extend(self.tail.iter());
-        String::from_utf8_lossy(&data).into_owned()
+        let (first, second) = self.tail.as_slices();
+        data.extend_from_slice(first);
+        data.extend_from_slice(second);
+        crate::text::into_string_lossy(data)
     }
 }
 
-fn shell_command(cmd: &str) -> Command {
+pub(crate) fn shell_command(cmd: &str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -176,14 +178,14 @@ pub fn run_command(
     };
     Ok(ExecResult {
         exit_code,
-        stdout: out.render(),
-        stderr: err.render(),
         timed_out: outcome.timed_out,
         cancelled: outcome.cancelled,
         truncated: out.truncated() || err.truncated(),
         duration_ms: start.elapsed().as_millis() as u64,
         stdout_bytes: out.total,
         stderr_bytes: err.total,
+        stdout: out.render(),
+        stderr: err.render(),
     })
 }
 
@@ -197,13 +199,22 @@ mod imp {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
 
-    fn kill_group(pid: u32) {
+    pub(crate) fn signal_group(pid: u32, signal: libc::c_int) {
         // SAFETY: signalling a process group we created. After the leader has
         // been reaped its pgid cannot be reused while other members exist, so
         // this only reaches processes the command started (ESRCH otherwise).
         unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            libc::killpg(pid as libc::pid_t, signal);
         }
+    }
+
+    fn kill_group(pid: u32) {
+        signal_group(pid, libc::SIGKILL);
+    }
+
+    /// Give the command a process group of its own.
+    pub(crate) fn own_group(command: &mut Command) {
+        command.process_group(0);
     }
 
     pub(super) fn run(
@@ -213,7 +224,7 @@ mod imp {
         out: &mut BoundedSink,
         err: &mut BoundedSink,
     ) -> std::io::Result<Outcome> {
-        command.process_group(0);
+        own_group(command);
         let mut child: Child = command.spawn()?;
         let pid = child.id();
         let as_file = |fd: std::os::fd::OwnedFd| std::fs::File::from(fd);
@@ -314,8 +325,11 @@ mod imp {
     }
 }
 
+pub(crate) use imp::own_group;
+#[cfg(unix)]
+pub(crate) use imp::signal_group;
 #[cfg(windows)]
-pub(crate) use imp::Job;
+pub(crate) use imp::{Job, taskkill};
 
 #[cfg(windows)]
 mod imp {
@@ -383,7 +397,13 @@ mod imp {
         }
     }
 
-    fn taskkill(child: &Child) {
+    /// Keep Ctrl-C in Whim's console from reaching the command.
+    pub(crate) fn own_group(command: &mut Command) {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    pub(crate) fn taskkill(child: &Child) {
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
@@ -418,8 +438,7 @@ mod imp {
         out: &mut BoundedSink,
         err: &mut BoundedSink,
     ) -> std::io::Result<Outcome> {
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        own_group(command);
         let job = Job::new();
         let mut child = command.spawn()?;
         let in_job = job.as_ref().is_some_and(|j| j.assign(&child));
@@ -500,12 +519,31 @@ mod tests {
         for i in 0..1000u32 {
             s.feed(format!("{i:04}\n").as_bytes());
         }
+        assert!(s.head.len() + s.tail.len() <= 64);
+        assert_eq!(s.total, 5000);
         let r = s.render();
         assert!(r.starts_with("0000\n"));
         assert!(r.ends_with("0999\n"));
         assert!(r.contains("bytes omitted"));
-        assert!(s.head.len() + s.tail.len() <= 64);
-        assert_eq!(s.total, 5000);
+    }
+
+    #[test]
+    fn sink_preserves_wrapped_tail_and_lossy_utf8() {
+        let mut sink = BoundedSink::new(65);
+        let mut bytes: Vec<u8> = (0..100).collect();
+        bytes[99] = 0xff;
+        for chunk in bytes.chunks(7) {
+            sink.feed(chunk);
+        }
+        assert_eq!(sink.head.len() + sink.tail.len(), 65);
+        assert_eq!(
+            sink.render(),
+            format!(
+                "{}\n...[35 bytes omitted]...\n{}",
+                String::from_utf8_lossy(&bytes[..32]),
+                String::from_utf8_lossy(&bytes[67..])
+            )
+        );
     }
 
     #[test]

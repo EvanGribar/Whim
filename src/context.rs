@@ -20,6 +20,10 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
         .iter()
         .map(|m| {
             let mut t = 4 + m.content.as_deref().map_or(0, estimate_tokens);
+            t += m
+                .reasoning
+                .as_ref()
+                .map_or(0, |r| estimate_tokens(r.text()));
             for tc in &m.tool_calls {
                 t += 8
                     + estimate_tokens(&tc.function.name)
@@ -132,7 +136,7 @@ impl ObservationStore {
         let tail = text::tail(text, self.inline_limit / 4);
         let omitted = text.len() - head.len() - tail.len();
         let preview = format!(
-            "{}\n...[{omitted} bytes spilled -> {id}; read with read_obs id={id}]...\n{}",
+            "{}\n...[{omitted} bytes spilled -> {id}; `read` path={id} for lines]...\n{}",
             head.trim_end(),
             tail.trim_start()
         );
@@ -213,6 +217,8 @@ impl ObservationStore {
 /// What one compaction pass changed. All counts are zero when nothing was needed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactionReport {
+    /// Old reasoning dropped from tool-call messages.
+    pub reasoning: usize,
     /// Old tool results replaced by a stub that points at the stored full text.
     pub outputs: usize,
     /// Old tool-call arguments (e.g. whole-file writes) whose long strings were stubbed.
@@ -226,11 +232,11 @@ pub struct CompactionReport {
 
 impl CompactionReport {
     pub fn changed(&self) -> bool {
-        self.outputs + self.arguments + self.elided_messages > 0
+        self.count() > 0
     }
     /// Number of individual rewrites (for the per-run `compactions` counter).
     pub fn count(&self) -> usize {
-        self.outputs + self.arguments + self.elided_messages
+        self.reasoning + self.outputs + self.arguments + self.elided_messages
     }
 }
 
@@ -242,8 +248,9 @@ const COMPACTED_ARG: &str = "[compacted:";
 ///
 /// Compaction is deterministic, needs no extra model call, and is reversible by
 /// retrieval: everything removed is first written to the observation store and
-/// the stub that replaces it names the `read_obs` id. It runs in stages, each
-/// only while the estimate is still above the target:
+/// the stub that replaces it names an id that `read` accepts as a path. The exception is old
+/// reasoning, which is only the model's own scratch work and is dropped first.
+/// The stages below run only while the estimate is still above the target:
 ///
 /// 1. old tool results become one-line stubs;
 /// 2. long string arguments of old tool calls (whole-file writes, large edits)
@@ -335,18 +342,24 @@ pub fn is_context_overflow(status: u16, detail: &str) -> bool {
     let d = detail.to_ascii_lowercase();
     [
         "context_length_exceeded",
+        "context length exceeded",
         "context length",
         "context window",
         "maximum context",
         "context size",
         "exceeds the available context",
+        "exceeds context",
         "exceed_context_size",
         "n_ctx",
         "prompt is too long",
+        "prompt too long",
         "too many tokens",
         "input is too long",
         "reduce the length",
         "maximum input length",
+        "exceeds the maximum number of tokens",
+        "token count exceeds",
+        "input token count",
     ]
     .iter()
     .any(|p| d.contains(p))
@@ -415,6 +428,10 @@ impl ContextBudget {
             if raw <= target_raw {
                 break;
             }
+            report.reasoning += drop_reasoning(messages, cutoff, &mut raw, target_raw);
+            if raw <= target_raw {
+                break;
+            }
             report.outputs += compact_outputs(messages, cutoff, obs, &mut raw, target_raw);
             if raw <= target_raw {
                 break;
@@ -454,6 +471,25 @@ fn first_user(messages: &[Message]) -> usize {
         .unwrap_or(0)
 }
 
+fn drop_reasoning(
+    messages: &mut [Message],
+    cutoff: usize,
+    raw: &mut usize,
+    target: usize,
+) -> usize {
+    let mut n = 0;
+    for msg in messages.iter_mut().take(cutoff) {
+        if *raw <= target {
+            break;
+        }
+        if let Some(r) = msg.reasoning.take() {
+            *raw = raw.saturating_sub(estimate_tokens(r.text()));
+            n += 1;
+        }
+    }
+    n
+}
+
 fn compact_outputs(
     messages: &mut [Message],
     cutoff: usize,
@@ -478,7 +514,7 @@ fn compact_outputs(
         }
         let first_line = text::clip(content.lines().next().unwrap_or(""), 120);
         let reference = match obs.store(content) {
-            Ok(id) => format!("; full text: read_obs id={id}"),
+            Ok(id) => format!("; full text: read path={id}"),
             Err(_) => String::new(),
         };
         let stub = format!(
@@ -496,7 +532,7 @@ fn compact_outputs(
 /// Returns `None` when nothing in the arguments is worth compacting.
 fn stub_arguments(args: &str, id: Option<&str>) -> Option<String> {
     const LONG: usize = 256;
-    let reference = id.map_or(String::new(), |id| format!(" read_obs id={id}"));
+    let reference = id.map_or(String::new(), |id| format!(" read path={id}"));
     let mut value: serde_json::Value = match serde_json::from_str(args) {
         Ok(v) => v,
         Err(_) => {
@@ -695,7 +731,7 @@ fn elision_note(removed: &[Message], obs: &mut ObservationStore) -> String {
     }
     let reference = obs
         .store(&record)
-        .map(|id| format!(" Full record: read_obs id={id}."))
+        .map(|id| format!(" Full record: read path={id}."))
         .unwrap_or_default();
     const MAX_LINES: usize = 16;
     let mut note = format!(
@@ -780,7 +816,7 @@ mod tests {
         assert!(stub.starts_with("[compacted] old header"));
         assert!(msgs[5].content.as_deref().unwrap().starts_with("recent"));
         let id = stub
-            .split("read_obs id=")
+            .split("read path=")
             .nth(1)
             .unwrap()
             .trim_end_matches(')');
@@ -859,7 +895,7 @@ mod tests {
         let content = v["content"].as_str().unwrap();
         assert!(content.starts_with("[compacted:"), "{content}");
         let id = content
-            .split("read_obs id=")
+            .split("read path=")
             .nth(1)
             .unwrap()
             .trim_end_matches(']');
@@ -897,7 +933,7 @@ mod tests {
         assert!(note.starts_with(ELIDED_MARKER), "{note}");
         assert!(note.contains("write_file path=src/f0.rs"), "{note}");
         let id = note
-            .split("read_obs id=")
+            .split("read path=")
             .nth(1)
             .unwrap()
             .split('.')
@@ -989,7 +1025,63 @@ mod tests {
             400,
             "prompt is too long: 210000 tokens > 200000 maximum"
         ));
+        // Gemini / Vertex overflow wording
+        assert!(is_context_overflow(
+            400,
+            "The input token count (1050000) exceeds the maximum number of tokens allowed (1048576)."
+        ));
+        assert!(is_context_overflow(
+            400,
+            "Request token count exceeds model limit"
+        ));
+        assert!(is_context_overflow(
+            400,
+            "Invalid input token count for model"
+        ));
+        // Ollama / LM Studio overflow wording
+        assert!(is_context_overflow(
+            400,
+            "prompt too long; truncating disabled"
+        ));
+        assert!(is_context_overflow(
+            400,
+            "Context length exceeded: 9000 > 8192"
+        ));
+        assert!(is_context_overflow(
+            500,
+            "Cannot process request: prompt exceeds context limit"
+        ));
+        // Negative cases: auth and model errors must not trigger compaction
         assert!(!is_context_overflow(400, "invalid model name"));
+        assert!(!is_context_overflow(400, "invalid api key provided"));
         assert!(!is_context_overflow(401, "context length"));
+        assert!(!is_context_overflow(
+            403,
+            "exceeds the maximum number of tokens"
+        ));
+        assert!(!is_context_overflow(404, "model not found"));
+    }
+
+    #[test]
+    fn old_reasoning_is_dropped_before_any_tool_result() {
+        let mut msgs = vec![Message::system("s"), Message::user("task")];
+        for i in 0..6 {
+            let call =
+                crate::message::ToolCall::new(format!("c{i}"), "read", serde_json::json!({}));
+            let mut step = Message::assistant(None, vec![call.to_msg()]);
+            step.reasoning = Some(crate::message::Reasoning::Content("think ".repeat(100)));
+            msgs.push(step);
+            msgs.push(Message::tool(format!("c{i}"), "result ".repeat(30)));
+        }
+        let budget = ContextBudget {
+            max_tokens: 1_500,
+            ..Default::default()
+        };
+        let mut store = ObservationStore::new(None, 4000);
+        let rep = budget.compact(&mut msgs, &[], &mut store, 1.0);
+        assert!(rep.reasoning > 0 && rep.outputs == 0, "{rep:?}");
+        assert!(msgs[2].reasoning.is_none());
+        assert!(msgs[12].reasoning.is_some());
+        assert_eq!(rep.tokens_after, estimate_messages_tokens(&msgs));
     }
 }

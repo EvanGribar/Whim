@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::transport::{
-    Era, McpError, Pending, Reply, Transport, answer_server_request, notification_message,
-    request_message,
+    Era, McpError, Pending, Reply, Transport, answer_server_request, is_cancelled,
+    notification_message, request_message,
 };
 use crate::process::filtered_env;
 use crate::secret::Secret;
@@ -32,8 +32,15 @@ const EXIT_GRACE: Duration = Duration::from_millis(1500);
 
 type Waiters = Mutex<HashMap<u64, Sender<Result<Reply, McpError>>>>;
 
+struct WriteJob {
+    bytes: Vec<u8>,
+    done: Sender<Result<(), McpError>>,
+}
+
 struct Shared {
-    stdin: Mutex<Option<ChildStdin>>,
+    lsp: bool,
+    writer: Mutex<Option<Sender<WriteJob>>>,
+    writer_busy: AtomicBool,
     waiters: Waiters,
     alive: AtomicBool,
     /// Last bytes the server wrote to stderr, plus any non-JSON stdout lines.
@@ -41,17 +48,72 @@ struct Shared {
 }
 
 impl Shared {
-    fn write(&self, msg: &Value) -> Result<(), McpError> {
+    fn encode(&self, msg: &Value) -> Result<Vec<u8>, McpError> {
         let mut line = serde_json::to_vec(msg).map_err(|e| McpError::Protocol(e.to_string()))?;
-        line.push(b'\n');
-        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let stdin = guard
-            .as_mut()
-            .ok_or_else(|| McpError::Closed("server stdin is closed".into()))?;
-        stdin
-            .write_all(&line)
-            .and_then(|_| stdin.flush())
-            .map_err(|e| McpError::Closed(format!("writing to server: {e}")))
+        if self.lsp {
+            let mut framed = format!("Content-Length: {}\r\n\r\n", line.len()).into_bytes();
+            framed.append(&mut line);
+            Ok(framed)
+        } else {
+            line.push(b'\n');
+            Ok(line)
+        }
+    }
+
+    fn write(&self, msg: &Value) -> Result<(), McpError> {
+        self.write_deadline(msg, None, None)
+    }
+
+    fn write_deadline(
+        &self,
+        msg: &Value,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), McpError> {
+        if is_cancelled(cancel) {
+            return Err(McpError::Cancelled);
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(McpError::Timeout);
+        }
+        let bytes = self.encode(msg)?;
+        let (tx, rx) = channel();
+        {
+            let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let writer = guard
+                .as_ref()
+                .ok_or_else(|| McpError::Closed("server stdin is closed".into()))?;
+            writer
+                .send(WriteJob { bytes, done: tx })
+                .map_err(|_| McpError::Closed("server stdin is closed".into()))?;
+        }
+        if deadline.is_none() && cancel.is_none() {
+            return rx
+                .recv()
+                .unwrap_or_else(|_| Err(McpError::Closed("server stdin is closed".into())));
+        }
+        loop {
+            if is_cancelled(cancel) {
+                return Err(McpError::Cancelled);
+            }
+            let wait = match deadline {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return Err(McpError::Timeout);
+                    }
+                    (d - now).min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+            match rx.recv_timeout(wait) {
+                Ok(res) => return res,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(McpError::Closed("server stdin is closed".into()));
+                }
+            }
+        }
     }
 
     fn note(&self, bytes: &[u8]) {
@@ -63,13 +125,11 @@ impl Shared {
     }
 
     fn fail_all(&self, why: &str) {
-        self.alive.store(false, Ordering::SeqCst);
-        let waiters: Vec<_> = self
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .collect();
+        let waiters: Vec<_> = {
+            let mut guard = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            self.alive.store(false, Ordering::SeqCst);
+            guard.drain().collect()
+        };
         for (_, tx) in waiters {
             let _ = tx.send(Err(McpError::Closed(why.to_string())));
         }
@@ -103,8 +163,8 @@ type JobHandle = ();
 
 /// Give a server whose stdin is closed a grace period to exit, then kill
 /// whatever is left of its process group or job.
-fn reap(mut child: Child, _job: JobHandle) {
-    let deadline = Instant::now() + EXIT_GRACE;
+fn reap(mut child: Child, _job: JobHandle, grace: Duration) {
+    let deadline = Instant::now() + grace;
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
@@ -156,6 +216,16 @@ impl StdioTransport {
         env: &[(String, Secret)],
         cwd: &Path,
     ) -> Result<Self, McpError> {
+        Self::spawn_rpc(command, args, env, cwd, false)
+    }
+
+    pub(crate) fn spawn_rpc(
+        command: &str,
+        args: &[String],
+        env: &[(String, Secret)],
+        cwd: &Path,
+        lsp: bool,
+    ) -> Result<Self, McpError> {
         let mut vars = filtered_env();
         for (k, v) in env {
             vars.retain(|(ek, _)| ek != k);
@@ -192,12 +262,22 @@ impl StdioTransport {
         #[cfg(windows)]
         let job = Mutex::new(crate::process::Job::new().filter(|j| j.assign(&child)));
 
+        let (write_tx, write_rx) = channel::<WriteJob>();
         let shared = Arc::new(Shared {
-            stdin: Mutex::new(child.stdin.take()),
+            lsp,
+            writer: Mutex::new(Some(write_tx)),
+            writer_busy: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
             diag: Mutex::new(VecDeque::new()),
         });
+        if let Some(mut stdin) = child.stdin.take() {
+            let s = shared.clone();
+            thread::Builder::new()
+                .name("whim-mcp-write".into())
+                .spawn(move || write_loop(&mut stdin, write_rx, &s))
+                .map_err(|e| McpError::Closed(format!("cannot start writer thread: {e}")))?;
+        }
         if let Some(out) = child.stdout.take() {
             let s = shared.clone();
             thread::spawn(move || read_loop(out, &s));
@@ -223,15 +303,67 @@ impl StdioTransport {
     }
 }
 
+fn write_loop(stdin: &mut ChildStdin, rx: std::sync::mpsc::Receiver<WriteJob>, shared: &Shared) {
+    while let Ok(job) = rx.recv() {
+        shared.writer_busy.store(true, Ordering::SeqCst);
+        let res = stdin
+            .write_all(&job.bytes)
+            .and_then(|_| stdin.flush())
+            .map_err(|e| McpError::Closed(format!("writing to server: {e}")));
+        shared.writer_busy.store(false, Ordering::SeqCst);
+        let failed = res.is_err();
+        let _ = job.done.send(res);
+        if failed {
+            break;
+        }
+    }
+}
+
+fn read_frame(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<usize> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid language server header");
+    let mut size = None;
+    let mut remaining = 8192u64;
+    loop {
+        bytes.clear();
+        let n = reader.take(remaining).read_until(b'\n', bytes)?;
+        if n == 0 || !bytes.ends_with(b"\r\n") {
+            return Err(invalid());
+        }
+        remaining -= n as u64;
+        if n == 2 {
+            break;
+        }
+        let header = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        let (key, val) = header.split_once(':').ok_or_else(invalid)?;
+        if key.eq_ignore_ascii_case("content-length") {
+            if size.is_some() {
+                return Err(invalid());
+            }
+            size = Some(val.trim().parse::<usize>().map_err(|_| invalid())?);
+        }
+    }
+    let n = size
+        .filter(|n| (1..=MAX_LINE_BYTES).contains(n))
+        .ok_or_else(invalid)?;
+    bytes.resize(n, 0);
+    reader.read_exact(bytes)?;
+    Ok(n)
+}
+
 fn read_loop(out: impl Read, shared: &Shared) {
     let mut reader = BufReader::with_capacity(64 * 1024, out);
     let mut line = Vec::new();
     let why = loop {
         line.clear();
-        match (&mut reader)
-            .take(MAX_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-        {
+        let read = if shared.lsp {
+            read_frame(&mut reader, &mut line)
+        } else {
+            (&mut reader)
+                .take(MAX_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+        };
+        match read {
             Ok(0) => break "server exited".to_string(),
             Ok(_) if line.len() > MAX_LINE_BYTES => {
                 break format!("server sent a message over {MAX_LINE_BYTES} bytes");
@@ -273,24 +405,31 @@ fn read_loop(out: impl Read, shared: &Shared) {
     shared.fail_all(&why);
 }
 
-impl Transport for StdioTransport {
-    fn start(
+impl StdioTransport {
+    pub(crate) fn start_with_deadline(
         &self,
         id: u64,
         method: &str,
         params: Value,
-        _headers: &[(String, String)],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Pending, McpError> {
-        if !self.alive() {
-            return Err(McpError::Closed("server is not running".into()));
-        }
         let (tx, rx) = channel();
-        self.shared
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
-        if let Err(e) = self.shared.write(&request_message(id, method, params)) {
+        {
+            let mut waiters = self
+                .shared
+                .waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.shared.alive.load(Ordering::SeqCst) {
+                return Err(McpError::Closed("server is not running".into()));
+            }
+            waiters.insert(id, tx);
+        }
+        if let Err(e) =
+            self.shared
+                .write_deadline(&request_message(id, method, params), deadline, cancel)
+        {
             self.shared
                 .waiters
                 .lock()
@@ -301,20 +440,52 @@ impl Transport for StdioTransport {
         Ok(Pending { id, rx })
     }
 
-    fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
-        self.shared.write(&notification_message(method, params))
+    pub(crate) fn notify_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), McpError> {
+        self.shared
+            .write_deadline(&notification_message(method, params), deadline, cancel)
     }
 
-    fn cancel(&self, id: u64, reason: &str) {
+    pub(crate) fn cancel_with_deadline(&self, id: u64, reason: &str, deadline: Option<Instant>) {
         self.shared
             .waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
-        let _ = self.notify(
-            "notifications/cancelled",
-            json!({"requestId": id, "reason": reason}),
-        );
+        let (method, params) = if self.shared.lsp {
+            ("$/cancelRequest", json!({"id": id}))
+        } else {
+            (
+                "notifications/cancelled",
+                json!({"requestId": id, "reason": reason}),
+            )
+        };
+        let _ = self.notify_with_deadline(method, params, deadline, None);
+    }
+}
+
+impl Transport for StdioTransport {
+    fn start(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        _headers: &[(String, String)],
+    ) -> Result<Pending, McpError> {
+        self.start_with_deadline(id, method, params, None, None)
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
+        self.notify_with_deadline(method, params, None, None)
+    }
+
+    fn cancel(&self, id: u64, reason: &str) {
+        self.cancel_with_deadline(id, reason, None);
     }
 
     fn set_era(&self, _era: &Era) {}
@@ -330,9 +501,10 @@ impl Transport for StdioTransport {
     }
 
     fn close(&self) {
-        // Closing stdin is the graceful shutdown signal.
+        // Closing the writer channel signals EOF once any in-flight write finishes.
+        // The writer thread owns ChildStdin, so this never blocks on a stuck write.
         self.shared
-            .stdin
+            .writer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
@@ -344,10 +516,16 @@ impl Transport for StdioTransport {
         let job: JobHandle = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
         #[cfg(not(windows))]
         let job: JobHandle = ();
+        // If a write is blocked on a full pipe, terminate immediately to unblock it.
+        let grace = if self.shared.writer_busy.load(Ordering::SeqCst) {
+            Duration::ZERO
+        } else {
+            EXIT_GRACE
+        };
         // If no thread can be started, the child still sees EOF on stdin.
         if let Ok(h) = thread::Builder::new()
             .name("whim-mcp-reap".into())
-            .spawn(move || reap(child, job))
+            .spawn(move || reap(child, job, grace))
         {
             CLOSING.lock().unwrap_or_else(|e| e.into_inner()).push(h);
         }
@@ -357,5 +535,73 @@ impl Transport for StdioTransport {
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_fails_immediately_when_server_exits_concurrently() {
+        for _ in 0..64 {
+            let shared = Arc::new(Shared {
+                lsp: false,
+                writer: Mutex::new(None),
+                writer_busy: AtomicBool::new(false),
+                waiters: Mutex::new(HashMap::new()),
+                alive: AtomicBool::new(true),
+                diag: Mutex::new(VecDeque::new()),
+            });
+            let transport = Arc::new(StdioTransport {
+                shared: shared.clone(),
+                child: Mutex::new(None),
+                #[cfg(windows)]
+                job: Mutex::new(None),
+            });
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let s2 = shared.clone();
+            let b2 = barrier.clone();
+            let killer = thread::spawn(move || {
+                b2.wait();
+                s2.fail_all("server exited");
+            });
+            barrier.wait();
+            let res = transport.start(1, "tools/call", json!({}), &[]);
+            killer.join().unwrap();
+            match res {
+                Err(McpError::Closed(_)) => {}
+                Ok(pending) => {
+                    let reply = pending.wait(Instant::now() + Duration::from_millis(200), None);
+                    assert!(
+                        matches!(reply, Err(McpError::Closed(_))),
+                        "expected immediate Closed, got {reply:?}"
+                    );
+                }
+                Err(other) => panic!("expected Closed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn lsp_uses_byte_lengths_and_preserves_the_next_message() {
+        let mut input = &b"Content-Length: 4\r\nContent-Type: application/json\r\n\r\n\"\xc3\xa9\"Content-Length: 2\r\n\r\n{}"[..];
+        let mut bytes = vec![];
+        assert_eq!(read_frame(&mut input, &mut bytes).unwrap(), 4);
+        assert_eq!(bytes, "\"é\"".as_bytes());
+        assert_eq!(read_frame(&mut input, &mut bytes).unwrap(), 2);
+        assert_eq!(bytes, b"{}");
+    }
+
+    #[test]
+    fn reject_missing_duplicate_oversized_and_truncated_frames() {
+        for frame in [
+            "\r\n",
+            "Content-Length: 1\r\nContent-Length: 1\r\n\r\n0",
+            "Content-Length: 999999999\r\n\r\n",
+            "Content-Length: 7\r\n\r\n{}",
+        ] {
+            assert!(read_frame(&mut frame.as_bytes(), &mut vec![]).is_err());
+        }
     }
 }

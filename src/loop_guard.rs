@@ -52,7 +52,7 @@ fn is_low_yield_search(tool: &str, args: &Value, out: &ToolOutput) -> bool {
 fn hint_for(tool: &str, class: ErrorClass) -> &'static str {
     match tool {
         "edit" => {
-            "Read the target line range with `read` to copy the exact existing text before retrying `edit`."
+            "Read the target lines with `read` and copy them exactly into `old`; if they appear more than once, add the line before or after them to both `old` and `new`."
         }
         "read" => "Use `find` with a glob to confirm the actual path instead of guessing.",
         "find" => {

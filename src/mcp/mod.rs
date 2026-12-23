@@ -1,6 +1,6 @@
 //! Model Context Protocol (MCP) client.
 //!
-//! Configured servers (user config only) are started when a session starts,
+//! Configured servers (user config only) start at session start or on demand,
 //! in parallel, and their tools are registered as `mcp__<server>__<tool>`.
 //! By default those tools are optional: the model sees their names in the
 //! `load_tools` description and activates the ones it needs, so a server with
@@ -24,6 +24,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,7 @@ impl Server {
         }
     }
 
-    fn open(&self) -> Result<Client, McpError> {
+    fn open(&self, cancel: Option<&AtomicBool>) -> Result<Client, McpError> {
         let transport: Box<dyn Transport> = match &self.cfg.transport {
             TransportConfig::Stdio {
                 command,
@@ -87,16 +88,16 @@ impl Server {
                 self.cfg.call_timeout.max(self.cfg.startup_timeout) + Duration::from_secs(10),
             )),
         };
-        Client::connect(transport, self.cfg.startup_timeout)
+        Client::connect_cancellable(transport, self.cfg.startup_timeout, cancel)
     }
 
     /// The live client, reconnecting (restarting a stdio server) if it died.
-    fn client(&self) -> Result<Arc<Client>, McpError> {
+    fn client(&self, cancel: Option<&AtomicBool>) -> Result<Arc<Client>, McpError> {
         let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = slot.as_ref().filter(|c| c.alive()) {
             return Ok(c.clone());
         }
-        let c = Arc::new(self.open()?);
+        let c = Arc::new(self.open(cancel)?);
         *slot = Some(c.clone());
         Ok(c)
     }
@@ -108,7 +109,7 @@ impl Server {
     }
 
     pub fn connect(&self) -> Result<Arc<Client>, McpError> {
-        self.client()
+        self.client(None)
     }
 
     pub fn call(
@@ -121,7 +122,7 @@ impl Server {
         let params = json!({"name": tool, "arguments": args});
         let mut retried = false;
         loop {
-            let c = self.client()?;
+            let c = self.client(cancel)?;
             let deadline = Instant::now() + self.cfg.call_timeout;
             match c.request("tools/call", params.clone(), headers, deadline, cancel) {
                 // An expired legacy HTTP session means the call was not processed.
@@ -200,6 +201,9 @@ fn parameters_of(tool: &Value) -> Value {
     if let Some(m) = schema.as_object_mut() {
         m.remove("$schema");
         m.entry("type").or_insert(json!("object"));
+        if m.get("type").and_then(Value::as_str) == Some("object") {
+            m.entry("properties").or_insert_with(|| json!({}));
+        }
     }
     schema
 }
@@ -522,13 +526,60 @@ pub struct StartReport {
     pub result: Result<Connected, String>,
 }
 
-fn start_one(cfg: McpServerConfig, workspace: &Path) -> Result<Connected, String> {
+/// Only user-configured names are advertised before discovery. The server
+/// must still return a valid tool in tools/list before it can be called.
+pub(crate) struct DeferredServer {
+    pub cfg: McpServerConfig,
+    pub names: Vec<String>,
+}
+
+impl DeferredServer {
+    pub fn new(cfg: McpServerConfig) -> Self {
+        let mut names = Vec::new();
+        for remote in cfg.tools.iter().flatten() {
+            if !remote.is_empty() && !cfg.exclude_tools.contains(remote) {
+                let name = local_tool_name(&cfg.name, remote);
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        Self { cfg, names }
+    }
+
+    pub fn requested(&self, tool: &str, args: &Value) -> bool {
+        if tool != crate::tools::LOAD_TOOLS {
+            return args.is_object() && self.names.iter().any(|n| n == tool);
+        }
+        args.get("names")
+            .and_then(Value::as_array)
+            .is_some_and(|requested| {
+                requested
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|n| self.names.iter().any(|name| name == n))
+            })
+    }
+}
+
+fn start_one(
+    cfg: McpServerConfig,
+    workspace: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Connected, String> {
+    if transport::is_cancelled(cancel) {
+        return Err("interrupted".into());
+    }
     let deadline = Instant::now() + cfg.startup_timeout;
     let server = Arc::new(Server::new(cfg, workspace));
-    let client = server.connect().map_err(|e| e.to_string())?;
-    let tools = client
-        .list_tools(deadline)
-        .map_err(|e| format!("tools/list: {e}"))?;
+    let client = server.client(cancel).map_err(|e| e.to_string())?;
+    let tools = if client.has_tools() {
+        client
+            .list_tools_cancellable(deadline, cancel)
+            .map_err(|e| format!("tools/list: {e}"))?
+    } else {
+        Vec::new()
+    };
     let (tools, skipped) = map_tools(&server.cfg, &tools);
     Ok(Connected {
         protocol: client.protocol(),
@@ -544,32 +595,38 @@ fn start_one(cfg: McpServerConfig, workspace: &Path) -> Result<Connected, String
 /// Start every configured server in parallel and list their tools. Startup
 /// costs the slowest server's time, bounded by its `startup_timeout_secs`.
 pub fn start_all(servers: &[McpServerConfig], workspace: &Path) -> Vec<StartReport> {
+    start_cancellable(servers.to_vec(), workspace, None)
+}
+
+pub(crate) fn start_cancellable(
+    servers: Vec<McpServerConfig>,
+    workspace: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Vec<StartReport> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = servers
-            .iter()
+            .into_iter()
             .map(|cfg| {
-                let cfg = cfg.clone();
-                scope.spawn(move || {
+                let name = cfg.name.clone();
+                let handle = scope.spawn(move || {
                     let t0 = Instant::now();
-                    let name = cfg.name.clone();
-                    let result = start_one(cfg, workspace);
-                    StartReport {
-                        name,
-                        elapsed: t0.elapsed(),
-                        result,
-                    }
-                })
+                    let result = start_one(cfg, workspace, cancel);
+                    (t0.elapsed(), result)
+                });
+                (name, handle)
             })
             .collect();
         handles
             .into_iter()
-            .zip(servers)
-            .map(|(h, cfg)| {
-                h.join().unwrap_or_else(|_| StartReport {
-                    name: cfg.name.clone(),
-                    elapsed: Duration::ZERO,
-                    result: Err("internal error while starting".into()),
-                })
+            .map(|(name, h)| {
+                let (elapsed, result) = h.join().unwrap_or_else(|_| {
+                    (Duration::ZERO, Err("internal error while starting".into()))
+                });
+                StartReport {
+                    name,
+                    elapsed,
+                    result,
+                }
             })
             .collect()
     })
@@ -599,6 +656,7 @@ mod tests {
             },
             permission: None,
             eager: false,
+            defer: false,
             tools: None,
             exclude_tools: vec![],
             startup_timeout: Duration::from_secs(1),
@@ -641,8 +699,18 @@ mod tests {
             json!({"type": "object", "properties": {}})
         );
         assert_eq!(ok[0].description, "[gh] A tool");
-        assert_eq!(ok[1].parameters["type"], "object");
+        assert_eq!(
+            ok[1].parameters,
+            json!({"type": "object", "properties": {}})
+        );
         assert_eq!(skipped.len(), 2);
+        // Zero-argument object schema without "properties" gets normalized.
+        let zero_arg = vec![json!({"name": "ping", "inputSchema": {"type": "object"}})];
+        let (mapped, _) = map_tools(&c, &zero_arg);
+        assert_eq!(
+            mapped[0].parameters,
+            json!({"type": "object", "properties": {}})
+        );
         c.tools = Some(vec!["b".into()]);
         assert_eq!(map_tools(&c, &tools).0.len(), 1);
     }
