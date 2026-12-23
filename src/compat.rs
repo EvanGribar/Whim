@@ -2,7 +2,7 @@
 //! accepts, which failures are temporary, and how extras such as images and
 //! reasoning effort are written.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -139,9 +139,53 @@ pub(crate) fn is_temporary(e: &ProviderError, local: bool, took: Duration) -> bo
     }
 }
 
+/// Whether an error means the model takes no images, or not these. A server
+/// that is only busy may still accept them later.
+pub(crate) fn refuses_images(status: u16, detail: &str) -> bool {
+    let d = detail.to_ascii_lowercase();
+    d.contains("image")
+        && match status {
+            400 | 404 | 413 | 415 | 422 => true,
+            // llama.cpp reports a model without vision this way.
+            500 => d.contains("support"),
+            _ => false,
+        }
+}
+
 pub(crate) fn retry_after(headers: &ureq::http::HeaderMap) -> Option<Duration> {
-    let v = headers.get("retry-after")?.to_str().ok()?;
-    v.trim().parse().ok().map(Duration::from_secs)
+    let v = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = v.parse() {
+        return Some(Duration::from_secs(secs));
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(Duration::from_secs(http_date(v)?).saturating_sub(now))
+}
+
+/// Seconds since 1970 of a date such as "Sun, 06 Nov 1994 08:49:37 GMT".
+fn http_date(v: &str) -> Option<u64> {
+    const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    let mut parts = v.strip_suffix(" GMT")?.split_once(", ")?.1.split(' ');
+    let mut next = || parts.next();
+    let day: u64 = next()?.parse().ok()?;
+    let name = next()?;
+    let month = MONTHS
+        .find(name)
+        .filter(|i| name.len() == 3 && i % 3 == 0)? as u64
+        / 3;
+    let year: u64 = next()?.parse().ok()?;
+    let mut time = next()?.split(':').map(|n| n.parse::<u64>().ok());
+    let (h, m, s) = (time.next()??, time.next()??, time.next()??);
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    // Counted in years that start in March, so a leap day comes last.
+    let (y, mp) = if month < 2 {
+        (year - 1, month + 10)
+    } else {
+        (year, month - 2)
+    };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * mp + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
 }
 
 /// Doubles each time, varied by a quarter so parallel agents spread out.
@@ -191,6 +235,50 @@ mod tests {
         assert!(is_temporary(&lost, false, now));
         assert!(!is_temporary(&lost, true, now));
         assert!(!is_temporary(&lost, false, Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn retry_after_takes_seconds_and_dates() {
+        assert_eq!(
+            http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            http_date("Tue, 29 Feb 2000 12:00:00 GMT"),
+            Some(951_825_600)
+        );
+        for bad in [
+            "",
+            "soon",
+            "Sun, 06 anF 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 GMT",
+        ] {
+            assert_eq!(http_date(bad), None, "{bad}");
+        }
+        let wait = |v: &str| {
+            let mut h = ureq::http::HeaderMap::new();
+            h.insert("retry-after", v.parse().unwrap());
+            retry_after(&h)
+        };
+        assert_eq!(wait("7"), Some(Duration::from_secs(7)));
+        assert_eq!(wait("Sun, 06 Nov 1994 08:49:37 GMT"), Some(Duration::ZERO));
+        assert!(wait("Fri, 31 Dec 9999 23:59:59 GMT").unwrap() > MAX_RETRY_AFTER);
+    }
+
+    #[test]
+    fn only_a_refusal_is_about_the_image() {
+        assert!(refuses_images(
+            404,
+            "No endpoints found that support image input"
+        ));
+        assert!(refuses_images(500, "image input is not supported"));
+        assert!(!refuses_images(
+            503,
+            "image service temporarily unavailable"
+        ));
+        assert!(!refuses_images(429, "too many image requests"));
+        assert!(!refuses_images(400, "context too long"));
     }
 
     #[test]

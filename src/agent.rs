@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::answer_format;
 use crate::checkpoint::{Checkpoint, Checkpoints, UndoReport};
+use crate::compat;
 use crate::context::{
     Calibration, CompactionReport, ContextBudget, ObservationStore, estimate_messages_tokens,
     estimate_schema_tokens, is_context_overflow,
@@ -247,7 +248,8 @@ pub struct CheckReport {
     pub command: String,
     pub runs: u32,
     pub passed: bool,
-    /// Failed runs in a row since a file last changed.
+    /// Failed runs in a row since the model last changed a file. What the check
+    /// itself writes, such as reports, is not progress.
     #[serde(skip)]
     stalled: u32,
     /// Changes seen by the last run.
@@ -386,10 +388,16 @@ pub(crate) fn prepare_whim_dir(ws: &Workspace) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+fn denied_check(rule: &str) -> String {
+    format!("the check matches the denied command `{rule}`")
+}
+
 enum Check {
     Passed,
     /// Carries the message for the model.
     Failed(String),
+    /// Not run, because it matches this deny rule.
+    Denied(String),
     Interrupted,
 }
 
@@ -795,8 +803,8 @@ impl Agent {
         }
         // A model without vision refuses every request that has an image in it,
         // so an image it can't take must not stay in the conversation.
-        if let ProviderError::Http { detail, .. } = &e
-            && detail.to_ascii_lowercase().contains("image")
+        if let ProviderError::Http { status, detail } = &e
+            && compat::refuses_images(*status, detail)
             && self.drop_images("was refused by the model server and is no longer attached")
         {
             self.notify(UiEvent::Notice(
@@ -1302,10 +1310,16 @@ impl Agent {
                             r.stop_reason = "interrupted".into();
                             break;
                         }
+                        Check::Denied(rule) => {
+                            r.final_answer = answer;
+                            r.status = Status::CheckFailed;
+                            r.stop_reason = denied_check(&rule);
+                            break;
+                        }
                         Check::Failed(note) => {
                             r.final_answer = answer;
                             let why = if check.stalled >= MAX_STALLED_CHECKS {
-                                "with no file changed since the run before"
+                                "and the model changed no file since the run before"
                             } else if check.runs >= MAX_CHECK_RUNS {
                                 "too many times"
                             } else if turn >= self.config.max_turns {
@@ -1444,7 +1458,14 @@ impl Agent {
                     r.status = Status::Interrupted;
                     r.stop_reason = "interrupted".into();
                 }
-                Check::Failed(_) => {}
+                Check::Denied(rule) => {
+                    r.status = Status::CheckFailed;
+                    r.stop_reason = denied_check(&rule);
+                }
+                Check::Failed(_) => {
+                    r.status = Status::CheckFailed;
+                    r.stop_reason = "the check failed and no turns are left".into();
+                }
             }
         }
         r.guard_interventions = self.guard.interventions - guard_start;
@@ -1484,6 +1505,11 @@ impl Agent {
 
     /// Run the user's check and, when it fails, word the result for the model.
     fn run_check(&mut self, turn: u32, check: &mut CheckReport) -> Check {
+        // The user's own command needs no approval, but a deny rule still wins.
+        let denied = self.permissions.rules().denied(&check.command);
+        if let Some(rule) = denied {
+            return Check::Denied(rule);
+        }
         self.note_background_changes();
         let shown = format!(
             "check: {}",
@@ -1532,7 +1558,7 @@ impl Agent {
         let (output, _) = self.obs.maybe_spill(&out.text);
         Check::Failed(format!(
             "[whim] The task is not finished: the user's check `{}` fails.\n{output}\n\nFix the cause without weakening the check. Whim runs it again when you give your final answer.",
-            check.command
+            self.redactor.text(&check.command)
         ))
     }
 

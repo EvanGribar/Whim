@@ -2303,3 +2303,79 @@ fn a_refused_image_does_not_break_the_conversation() {
     let reqs = p.requests.lock().unwrap();
     assert!(reqs[1].0.iter().all(|m| m.images.is_empty()));
 }
+
+#[test]
+fn a_busy_server_does_not_cost_the_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::with_results(vec![
+        Err(ProviderError::Http {
+            status: 503,
+            detail: "image service temporarily unavailable".into(),
+        }),
+        Ok(text_response("a button")),
+    ]);
+    let mut a = agent(
+        dir.path(),
+        &p,
+        AgentConfig::default(),
+        PermissionPolicy::allow_all(),
+    );
+    a.attach_image(png(dir.path())).unwrap();
+    assert_eq!(a.run("look").status, Status::ProviderError);
+    assert_eq!(a.run("again").status, Status::Completed);
+    let reqs = p.requests.lock().unwrap();
+    assert!(reqs[1].0.iter().any(|m| !m.images.is_empty()));
+}
+
+#[test]
+fn a_check_that_fails_after_the_last_turn_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(vec![write_a("1", "bad\n")]);
+    let cfg = AgentConfig {
+        max_turns: 1,
+        ..until(CHECK)
+    };
+    let mut a = agent(dir.path(), &p, cfg, PermissionPolicy::allow_all());
+    let r = a.run("fix a.txt");
+    assert_eq!(r.status, Status::CheckFailed, "{}", r.stop_reason);
+    assert!(!r.check.unwrap().passed);
+}
+
+#[test]
+fn a_deny_rule_stops_a_check_set_through_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    // One run ends with an answer, the other at the turn limit.
+    for reply in [text_response("Done."), write_a("1", "good\n")] {
+        let p = ScriptedProvider::new(vec![reply]);
+        let cfg = AgentConfig {
+            max_turns: 1,
+            ..until("echo ran> ran.txt")
+        };
+        let rules = whim::command_rules::CommandRules::new(&[], &["echo"]).unwrap();
+        let perms = PermissionPolicy::allow_all().with_rules(rules);
+        let r = agent(dir.path(), &p, cfg, perms).run("go");
+        assert_eq!(r.status, Status::CheckFailed);
+        assert!(r.stop_reason.contains("denied"), "{}", r.stop_reason);
+        assert_eq!(r.check.unwrap().runs, 0);
+        assert!(!dir.path().join("ran.txt").exists());
+    }
+}
+
+#[test]
+fn a_secret_in_the_check_is_not_sent_to_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new((0..4).map(|_| text_response("Done.")).collect());
+    let mut a = Agent::new(
+        dir.path(),
+        Box::new(p.clone()),
+        until(&format!("{CHECK} hunter2-secret")),
+        PermissionPolicy::allow_all(),
+        Redactor::new(["hunter2-secret".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(a.run("go").status, Status::CheckFailed);
+    let reqs = p.requests.lock().unwrap();
+    let note = reqs[1].0.last().unwrap().content.as_deref().unwrap();
+    assert!(note.contains("the user's check"), "{note}");
+    assert!(!note.contains("hunter2-secret"), "{note}");
+}

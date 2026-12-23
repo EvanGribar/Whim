@@ -24,7 +24,8 @@ whim run --until "cargo test" "make the parser accept trailing commas"
 
 - In chat, `/until COMMAND` applies to every following task and `/until off` stops it. It also works with `resume` and `continue`, not with `plan` or `delegate`.
 - When the model gives its final answer, Whim runs the command in the workspace. Exit status 0 ends the task as `verified`. Otherwise the output goes back to the model, which continues in the same task, so one undo reverts every attempt. A passing check costs no model request.
-- The task ends with status `check_failed` (exit code 2) after 8 failed runs, after 3 failures in a row with no file changed in between, or when `--max-turns` is used up. A run is stopped after 15 minutes.
+- The task ends with status `check_failed` (exit code 2) after 8 failed runs, after 3 failures in a row with no file changed by the model in between (files the check itself writes do not count), or when `--max-turns` is used up. A run is stopped after 15 minutes.
+- If a background command changes files around the time the check passes, the task still completes, but `verification` in the result says the final files were not checked.
 - You typed the command, so it runs without a question and also with `--exec deny`. A `deny_commands` rule still wins. It runs code the model may just have changed, with your privileges.
 - The model could also make the check pass by changing the check. Whim tells it not to, but does not prevent it. Read the diff.
 - `--json` output gains `check` with the command, the number of runs and whether it passed.

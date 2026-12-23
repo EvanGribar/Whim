@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::fileio;
 use crate::mcp::http::base64;
 use crate::text;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, open_regular_nofollow};
 
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 /// Images attached to one message.
@@ -50,13 +50,16 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 impl Image {
     pub fn load(path: &Path) -> Result<Self, String> {
         let shown = path.display();
-        // Checked before opening, so a FIFO or device can't block the read.
+        // A clear message for the usual mistakes. The open below refuses these too,
+        // without waiting on a FIFO that appears in between.
         let meta = std::fs::metadata(path).map_err(|e| format!("image {shown}: {e}"))?;
         if !meta.is_file() {
             return Err(format!("image {shown}: not a regular file"));
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(path)
+        // The user named the path, so a link to an image is fine.
+        std::fs::canonicalize(path)
+            .and_then(|p| open_regular_nofollow(&p))
             .and_then(|f| f.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))
             .map_err(|e| format!("image {shown}: {e}"))?;
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
