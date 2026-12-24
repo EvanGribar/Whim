@@ -18,7 +18,7 @@ Most of this is tested against stub providers only. Its effect on real task succ
 
 ## Next: v0.3, a desktop app on a dependable core
 
-User experience decides whether a product gets used, so the desktop app is a top priority. The terminal client stays.
+User experience decides whether a product gets used, so the desktop app is a top priority. The app targets Windows first and ships through the Microsoft Store. The terminal client stays on all three systems.
 
 ### Desktop app
 
@@ -28,9 +28,9 @@ User experience decides whether a product gets used, so the desktop app is a top
 | A stable interface between the runtime and a UI (streamed events, approvals, cancel) | The app drives the same agent loop as the CLI, with the same permission rules |
 | Choose the UI framework (Tauri is one candidate, since the runtime is Rust) | A small prototype has measured size, memory and startup time |
 | First usable app | A new user can set up a provider and complete a task without a terminal |
-| Installers for Windows, macOS and Linux | Each one installs and runs on a clean machine |
+| Microsoft Store release, as an MSIX package | The app installs from the Store on a clean Windows machine |
 
-There is no budget for signing certificates. Releases ship unsigned with checksums, and the install guide explains the macOS and Windows warnings. [SignPath Foundation](https://signpath.org/terms) signs open source projects for free, so apply for Windows once it has releases to show. Apple notarization needs a paid developer account.
+There is no budget for signing certificates. The [Store re-signs MSIX packages for free](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options), so Store installs show no SmartScreen warning. It does not do that for MSI or EXE installers. Tauri [builds only those two](https://v2.tauri.app/distribute/microsoft-store/), so choosing it means adding an MSIX step, for which Microsoft documents a [tool](https://learn.microsoft.com/windows/apps/dev-tools/winapp-cli/guides/tauri). Direct downloads ship unsigned with checksums.
 
 ### Core the app depends on
 
@@ -56,6 +56,7 @@ The core tool schema is close to its tested 2,000-byte limit, so new tools load 
 
 ## Later: v0.5, measurably better
 
+- Bring the desktop app to macOS and Linux. Without a paid Apple developer account, macOS will warn on opening it.
 - Resume the [Stage 4 evaluation](../evaluation/s4/PROTOCOL.md): freeze a commit, run Whim and the other agents on the sealed holdout, report uncertainty.
 - Track tokens per successful task, wall time, CPU, memory and model calls, on equal models and settings.
 - Turn off or remove features that do not earn their cost.
