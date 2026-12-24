@@ -1,8 +1,7 @@
 name: desktop-shell
 
+# Run by hand: it takes a while and the framework is chosen.
 on:
-  pull_request:
-    paths: ["prototypes/desktop-shell/**", ".github/workflows/desktop-shell.yml"]
   workflow_dispatch:
 
 permissions:
@@ -20,7 +19,7 @@ jobs:
         with:
           node-version: 22
       - name: Build the screens
-        working-directory: design/desktop
+        working-directory: desktop/ui
         run: |
           npm ci
           npx vite build
@@ -33,7 +32,7 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           mkdir -p app && cp main.js package.json ../bench/ready.js app/
-          cp -r ../../../design/desktop/dist app/ui
+          cp -r ../../../desktop/ui/dist app/ui
           npx electron-packager app Whim --platform=win32 --arch=x64 --electron-version=45.8.2 --out=out --asar
       - name: Measure
         working-directory: prototypes/desktop-shell

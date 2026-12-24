@@ -1,0 +1,63 @@
+name: desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["desktop/**", "src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: desktop app (windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the screens
+        working-directory: desktop/ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+      - name: Format and lint
+        working-directory: desktop/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Build the app
+        working-directory: desktop/src-tauri
+        run: cargo build --locked --release
+      - name: Test the built app
+        working-directory: desktop/e2e
+        run: |
+          npm install --no-audit --no-fund
+          node run.mjs ../src-tauri/target/release/whim-desktop.exe
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: whim-desktop-windows-x64
+          path: desktop/src-tauri/target/release/whim-desktop.exe
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: whim-desktop-screenshots
+          path: desktop/e2e/out/
+          if-no-files-found: ignore
