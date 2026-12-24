@@ -16,6 +16,7 @@ const project = mkdtempSync(join(tmpdir(), "whim-e2e-"));
 writeFileSync(join(project, "greeting.txt"), "hello\n");
 
 const authorizations = new Set();
+const requests = [];
 let answers = 0;
 const call = (name, args) => ({ tool_calls: [{ index: 0, id: `call_${name}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 const server = createServer((request, response) => {
@@ -26,12 +27,15 @@ const server = createServer((request, response) => {
     // Questions about the server's limits are not part of the script.
     if (request.method === "GET") return response.writeHead(404).end();
     authorizations.add(request.headers.authorization);
-    const results = JSON.parse(body).messages.filter((m) => m.role === "tool").length;
+    const asked = JSON.parse(body);
+    requests.push(asked);
+    const results = asked.messages.filter((m) => m.role === "tool").length;
     const delta =
-      results === 0 ? call("write", { path: "greeting.txt", content: "hello from the app\n" })
+      body.includes("Write a summary of this conversation") ? { content: "Changed the greeting." }
+      : results === 0 ? call("write", { path: "greeting.txt", content: "hello from the app\n" })
       : results === 1 ? call("exec", { cmd: "echo checked" })
       : { content: "Finished by the stub." };
-    if (delta.content) answers += 1;
+    if (delta.content === "Finished by the stub.") answers += 1;
     response.writeHead(200, { "content-type": "text/event-stream" });
     const send = (choice) => response.write(`data: ${JSON.stringify({ choices: [{ index: 0, ...choice }] })}\n\n`);
     send({ delta });
@@ -103,9 +107,38 @@ try {
   assert.equal(await page.getByText("Finished by the stub.", { exact: true }).count(), answers);
   await page.screenshot({ path: join(out, "3-done.png") });
 
+  // A reopened session still has its diff and check result.
+  await page.reload();
+  await page.getByRole("button", { name: "Change the greeting" }).click();
+  await page.getByRole("heading", { name: "Changes" }).waitFor();
+  await page.getByText("hello from the app", { exact: true }).waitFor();
+  await page.getByText("Unverified").waitFor();
+  await page.screenshot({ path: join(out, "4-reopened.png") });
+
   await page.getByRole("button", { name: "Undo" }).click();
   await page.getByText(/^Undid greeting\.txt/).waitFor();
   assert.equal(readFileSync(join(project, "greeting.txt"), "utf8"), "hello\n");
+
+  // An image, a check command and a reasoning effort go with the next task.
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z0AAAAQBAQDd8tY9AAAAAElFTkSuQmCC", "base64");
+  await page.locator("input[type=file]").setInputFiles({ name: "shot.png", mimeType: "image/png", buffer: png });
+  await page.getByRole("button", { name: "Check", exact: true }).click();
+  await page.getByRole("textbox", { name: "Check command" }).fill("echo passing");
+  await page.getByRole("textbox", { name: "Check command" }).press("Enter");
+  await page.getByRole("button", { name: "Reasoning effort" }).click();
+  await page.getByRole("menuitemradio", { name: "High", exact: true }).click();
+  await message.fill("What is in this picture?");
+  await message.press("Enter");
+  await page.getByText(/^check passed/).waitFor();
+  await page.getByRole("button", { name: "Send" }).waitFor();
+  const sent = requests.at(-1);
+  assert.equal(sent.reasoning_effort, "high");
+  assert.ok(JSON.stringify(sent.messages).includes("data:image/png;base64,"));
+  await page.screenshot({ path: join(out, "5-image-and-check.png") });
+
+  await message.fill("/compact");
+  await message.press("Enter");
+  await page.getByText(/^Summarized the conversation/).waitFor();
 
   // The key came back from Windows Credential Manager, and is in no file.
   assert.deepEqual([...authorizations], ["Bearer e2e-secret-key"]);
@@ -113,7 +146,7 @@ try {
   assert.ok(existsSync(saved));
   assert.ok(!readFileSync(saved, "utf8").includes("e2e-secret-key"));
   assert.deepEqual(problems, []);
-  console.log("::notice title=desktop e2e::setup, saved key, edit, approval, check result and undo passed in the built app");
+  console.log("::notice title=desktop e2e::setup, saved key, edit, approval, reopen, undo, image, check, effort and compact passed in the built app");
 } catch (error) {
   await page?.screenshot({ path: join(out, "failure.png") }).catch(() => {});
   console.log(`::error title=desktop e2e::${String(error.message ?? error).replaceAll("\n", " ").slice(0, 900)}`);

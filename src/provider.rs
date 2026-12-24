@@ -722,6 +722,9 @@ pub struct OpenAiProvider {
     cfg: OpenAiConfig,
     agent: ureq::Agent,
     compat: Compat,
+    /// Whether the last cancelled request's thread was joined.
+    #[cfg(test)]
+    worker_joined: AtomicBool,
 }
 
 pub(crate) fn install_crypto_provider() {
@@ -751,11 +754,13 @@ impl OpenAiProvider {
             // Local inference must not be routed through an environment proxy.
             builder = builder.proxy(None);
         }
-        let agent: ureq::Agent = builder.build().into();
+        let agent = crate::net::agent(builder.build());
         Self {
             cfg,
             agent,
             compat: Compat::default(),
+            #[cfg(test)]
+            worker_joined: Default::default(),
         }
     }
 
@@ -1069,11 +1074,26 @@ struct Attempt {
     retry_after: Option<Duration>,
 }
 
+/// How long cancellation waits for the request thread to end.
+const CANCEL_JOIN_GRACE: Duration = Duration::from_millis(200);
+
+fn join_within(worker: std::thread::JoinHandle<()>, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while !worker.is_finished() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.join().is_ok()
+}
+
 impl OpenAiProvider {
     /// The HTTP exchange runs on a worker thread so that cancellation is
     /// observed within ~50 ms even while connecting or while a stream is
-    /// stalled. On cancel the worker is told to stop and abandoned; a worker
-    /// blocked in a socket read exits at its next read or at `read_timeout`.
+    /// stalled. On cancel the worker is told to stop, closes its connection and
+    /// is joined. Only one still resolving a name or connecting is left to
+    /// finish by itself, within the connect timeout.
     fn attempt(
         &self,
         body: Arc<Vec<u8>>,
@@ -1087,6 +1107,7 @@ impl OpenAiProvider {
         let worker = std::thread::Builder::new()
             .name("whim-http".into())
             .spawn(move || {
+                crate::net::cancel_on(stop2.clone());
                 let r = http_exchange(&agent, &cfg, &body, &tx, &stop2);
                 let _ = tx.send(WorkerMsg::Done(r));
             })
@@ -1097,6 +1118,11 @@ impl OpenAiProvider {
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 stop.store(true, Ordering::SeqCst);
+                // Unblocks a worker waiting to hand over output.
+                drop(rx);
+                let _joined = join_within(worker, CANCEL_JOIN_GRACE);
+                #[cfg(test)]
+                self.worker_joined.store(_joined, Ordering::SeqCst);
                 return Err(ProviderError::Interrupted);
             }
             if last_emit.elapsed() >= PROGRESS_INTERVAL {
@@ -1610,5 +1636,69 @@ mod tests {
         assert!(!is_loopback_url("https://api.openai.com/v1"));
         assert!(!is_loopback_url("http://127.0.0.1.evil.com/v1"));
         assert!(!is_loopback_url("http://localhost@evil.com/v1"));
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    /// Cancels while the server is silent after `prefix`, then checks that the
+    /// request thread was joined and the server saw the connection close.
+    fn cancel_closes_the_connection(prefix: &'static str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut request = Vec::new();
+            // The request body is JSON, so it ends with the closing brace.
+            while !request.ends_with(b"}") {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(prefix.as_bytes()).unwrap();
+            // Long enough for the client to be waiting on the socket.
+            std::thread::sleep(Duration::from_millis(200));
+            let cancelled_at = Instant::now();
+            cancel2.store(true, Ordering::SeqCst);
+            // End of stream or a reset: either way the client has closed.
+            let _ = stream.read(&mut buf);
+            let _ = closed_tx.send(cancelled_at.elapsed());
+        });
+
+        let mut provider = OpenAiProvider::new(OpenAiConfig {
+            base_url: base,
+            retries: 0,
+            ..Default::default()
+        });
+        let r = provider.complete(&[Message::user("hi")], &[], &mut |_| {}, Some(&cancel));
+        assert_eq!(r, Err(ProviderError::Interrupted));
+        assert!(provider.worker_joined.load(Ordering::SeqCst));
+        let closed_after = closed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the connection stayed open");
+        assert!(
+            closed_after < Duration::from_millis(500),
+            "closed {closed_after:?} after cancel"
+        );
+    }
+
+    #[test]
+    fn cancel_before_headers_closes_the_connection() {
+        cancel_closes_the_connection("");
+    }
+
+    #[test]
+    fn cancel_during_a_stalled_stream_closes_the_connection() {
+        cancel_closes_the_connection(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+        ));
     }
 }

@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use whim::agent::{Agent, AgentConfig};
-use whim::host::{Event, Host, Past, Reply, history, sessions};
+use whim::command_rules::CommandRules;
+use whim::host::{Event, Host, Past, Reply, history, replay, sessions};
+use whim::image::Image;
 use whim::message::ToolCall;
 use whim::permissions::{Mode, PermissionPolicy};
 use whim::provider::{ModelResponse, ScriptedProvider, text_response, tool_response};
@@ -219,11 +221,111 @@ fn a_saved_session_is_listed_and_read_back() {
         history(&resumed),
         [
             Past::Said {
-                text: "Greet me\nplease".into()
+                text: "Greet me\nplease".into(),
+                images: vec![]
             },
             Past::Text {
                 text: "Hello.".into()
             }
         ]
     );
+}
+
+#[test]
+fn a_reopened_session_replays_its_diffs_and_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, rx) = start(agent(
+        dir.path(),
+        vec![
+            call("write", json!({"path": "a.txt", "content": "new\n"})),
+            text_response("Changed."),
+        ],
+        Mode::Allow,
+    ));
+    host.set_check(Some("echo fine")).unwrap();
+    host.run("make a file").unwrap();
+    let live = done(&rx);
+    let id = host.session_id().to_string();
+    drop(host);
+
+    let shown = replay(dir.path(), &id).expect("a record");
+    let kinds: Vec<&str> = shown.iter().filter_map(|e| e["type"].as_str()).collect();
+    assert_eq!(kinds.first(), Some(&"started"));
+    assert_eq!(kinds.last(), Some(&"done"));
+    let change = shown.iter().find(|e| e["type"] == "file_changed").unwrap();
+    assert_eq!(change["diff"]["added"], 1);
+    assert_eq!(shown.last().unwrap()["verification"]["status"], "verified");
+    assert!(
+        live.iter()
+            .any(|e| matches!(e, Event::Notice { text } if text.starts_with("check passed")))
+    );
+    assert!(replay(dir.path(), "../../x").is_none());
+
+    // Used since without the record, as from the terminal: it no longer matches.
+    let mut other = Agent::resume(
+        dir.path(),
+        Box::new(ScriptedProvider::new(vec![text_response("Hi.")])),
+        AgentConfig::default(),
+        PermissionPolicy::default(),
+        Redactor::from_env(std::iter::empty()),
+        &id,
+    )
+    .unwrap();
+    other.run("hello");
+    assert!(replay(dir.path(), &id).is_none());
+}
+
+#[test]
+fn a_check_that_a_deny_rule_matches_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = agent(dir.path(), vec![], Mode::Allow);
+    a.permissions = PermissionPolicy::new(Mode::Ask, Mode::Allow)
+        .with_rules(CommandRules::new(&[], &["rm".to_string()]).unwrap());
+    let (host, _rx) = start(a);
+    assert!(host.set_check(Some("rm -rf x")).is_err());
+    assert!(host.set_check(Some("echo ok")).is_ok());
+    assert!(host.set_effort(Some("enormous")).is_err());
+}
+
+#[test]
+fn images_go_with_the_task_and_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, rx) = start(agent(
+        dir.path(),
+        vec![text_response("A picture.")],
+        Mode::Allow,
+    ));
+    let image = Image::from_bytes("shot.png", b"\x89PNG\r\n\x1a\nrest").unwrap();
+    assert!(Image::from_bytes("notes.png", b"text").is_err());
+    host.run_with("what is this?", vec![image]).unwrap();
+    let events = done(&rx);
+    assert_eq!(
+        events.first(),
+        Some(&Event::Started {
+            task: "what is this?".into(),
+            images: vec!["shot.png".into()]
+        })
+    );
+}
+
+#[test]
+fn compacting_replaces_the_conversation_with_a_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, rx) = start(agent(
+        dir.path(),
+        vec![text_response("Hello."), text_response("We said hello.")],
+        Mode::Allow,
+    ));
+    host.run("greet me").unwrap();
+    done(&rx);
+    host.compact(None).unwrap();
+    let events = until(&rx, |e| {
+        matches!(e, Event::Compacted { .. } | Event::Error { .. })
+    });
+    assert_eq!(events.first(), Some(&Event::Compacting));
+    assert!(matches!(
+        events.last(),
+        Some(Event::Compacted { note: None, .. })
+    ));
+    assert!(!host.is_busy());
 }
