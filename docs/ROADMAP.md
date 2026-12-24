@@ -16,7 +16,21 @@ Version 0.2.0. CI passes on Linux, Windows and macOS. In `main`:
 
 Most of this is tested against stub providers only. Its effect on real task success and cost is unmeasured.
 
-## Next: v0.3, ready for someone else to use
+## Next: v0.3, a desktop app on a dependable core
+
+User experience decides whether a product gets used, so the desktop app is a top priority. The terminal client stays.
+
+### Desktop app
+
+| Item | Done when |
+|---|---|
+| Design the main flows: setup, a task, approvals, diffs, undo, sessions | The screens are agreed before the app is built |
+| A stable interface between the runtime and a UI (streamed events, approvals, cancel) | The app drives the same agent loop as the CLI, with the same permission rules |
+| Choose the UI framework (Tauri is one candidate, since the runtime is Rust) | A small prototype has measured size, memory and startup time |
+| First usable app | A new user can set up a provider and complete a task without a terminal |
+| Installers for Windows, macOS and Linux | Each one installs and runs on a clean machine |
+
+### Core the app depends on
 
 | Item | Done when |
 |---|---|
@@ -52,6 +66,7 @@ Stage 3 stays as a regression suite only.
 
 - **Leaderboards against zero spend.** The goal is to lead on speed, task success, token efficiency and resource use. Public leaderboards need paid inference, which the project does not currently buy. Unresolved.
 - **License.** Needed before a release or outside contributions.
+- **App signing against zero spend.** Without paid signing certificates, macOS and Windows warn people when they open a downloaded app.
 - **Test access to hosted providers.** v0.3 needs an API key, for example for a free tier.
 
 ## Every milestone
