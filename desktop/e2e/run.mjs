@@ -2,7 +2,7 @@
 // stub model server: saved key, streamed reply, edit, approval, check and undo.
 // Usage: node run.mjs <path to whim-desktop.exe>
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -46,6 +46,15 @@ const app = spawn(exe, [], {
   },
   stdio: "inherit",
 });
+let exited;
+app.on("exit", (code, signal) => (exited = `code ${code} signal ${signal}`));
+
+// Says why the debugging port never opened: a dead app, or a flag the web view never got.
+function diagnose() {
+  const command = "Get-CimInstance Win32_Process -Filter \"name='msedgewebview2.exe'\" | ForEach-Object CommandLine | Where-Object { $_ -notmatch '--type=' }";
+  const browser = execFileSync("powershell", ["-NoProfile", "-Command", command], { encoding: "utf8" });
+  console.log(`::error title=desktop e2e state::app ${exited ?? "running"}; web view: ${browser.replaceAll(/\s+/g, " ").slice(0, 1500) || "not running"}`);
+}
 
 let browser;
 let page;
@@ -54,7 +63,10 @@ try {
     try {
       browser = await chromium.connectOverCDP("http://127.0.0.1:9333");
     } catch (error) {
-      if (i > 120) throw error;
+      if (i > 120 || exited) {
+        diagnose();
+        throw error;
+      }
       await new Promise((r) => setTimeout(r, 500));
     }
   }
