@@ -23,6 +23,8 @@ const server = createServer((request, response) => {
   request.on("data", (d) => (body += d));
   request.on("end", () => {
     if (request.url.endsWith("/models")) return response.end(JSON.stringify({ data: [{ id: "stub" }] }));
+    // Questions about the server's limits are not part of the script.
+    if (request.method === "GET") return response.writeHead(404).end();
     authorizations.add(request.headers.authorization);
     const results = JSON.parse(body).messages.filter((m) => m.role === "tool").length;
     const delta =
