@@ -1,4 +1,4 @@
-# Decision log (research proposal)
+# Decision log
 
 ## Accepted direction
 
@@ -13,14 +13,17 @@
 
 - **D-009 Provider neutrality (owner decision, 2026-12-19):** Whim is not local-models-first. Hosted APIs (OpenAI, OpenRouter, other OpenAI-compatible services) and local servers (llama.cpp, Ollama, LM Studio, vLLM) are equal, first-class providers. Docs, presets and defaults should not steer users toward either. Some current code defaults (the `llamacpp` fallback preset, a 12,288-token context budget, 1,024 max tokens) date from the small-local-model research phase and are documented as such, not as recommendations.
 
+- **D-010 License: Apache 2.0 (owner decision, 2026-12-24).** No paid code-signing certificates.
+- **D-011 Desktop app (2026-12-24).** A desktop app is a high priority, on Windows first and then the Microsoft Store, with macOS later. It is built with Tauri 2 over the same runtime as the terminal client; see the [measurements and reasoning](../prototypes/desktop-shell/README.md).
+- **D-012 Standalone harness.** Whim is its own runtime, not an extension of an upstream agent (settled by D-008 and the code on `main`).
+
 ## Unresolved / must not be advertised as decided
 
 - Which benchmark tasks, local-model hardware and paid API budget.
-- Whether the initial implementation is a standalone harness or a proven upstream extension.
 - State store and event protocol.
 - OS sandboxing approach, especially Windows.
 - Model adapter/provider combinations and caching behavior.
-- Licensing and contribution policy.
+- Contribution policy.
 - Whether Whim remains the permanent project/product name.
 - Whether an efficiency gain generalizes across both local and frontier models.
 

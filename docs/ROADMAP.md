@@ -1,6 +1,6 @@
 # Roadmap
 
-Whim aims to be a coding agent people can rely on every day: correct and safe first, then complete, then fast. This is a plan, not a promise. It has no dates. It was written against `main` at `fe2f691` (December 2026).
+Whim aims to be a coding agent people can rely on every day: correct and safe first, then complete, then fast. This is a plan, not a promise. It has no dates. It was last updated against `main` at `2afb948` (December 2026).
 
 **Ordering rule:** if people would not use Whim without something, it comes before speed work. Features that cost something are paid for only when used.
 
@@ -13,6 +13,9 @@ Version 0.2.0. CI passes on Linux, Windows and macOS. In `main`:
 - **Context:** staged compaction, overflow recovery, `/compact`, instruction files.
 - **Sessions and terminal:** resume, fork, line editor, command approval rules, background commands.
 - **Extensions:** MCP tools, user skills, one-at-a-time delegation in Git worktrees, language server navigation, repository maps, images.
+- **Providers:** any OpenAI-compatible endpoint, plus ChatGPT plan sign-in, which has not been tried against OpenAI's live service.
+- **Desktop app:** an early [Windows app](../desktop/README.md), unreleased, tested only against a stub model server.
+- **License:** Apache 2.0.
 
 Most of this is tested against stub providers only. Its effect on real task success and cost is unmeasured.
 
@@ -24,10 +27,11 @@ User experience decides whether a product gets used, so the desktop app is a top
 
 | Item | Done when |
 |---|---|
-| Design the main flows: setup, a task, approvals, diffs, undo, sessions | The screens are agreed before the app is built |
+| Design the main flows: setup, a task, approvals, diffs, undo, sessions | Done: screens in [desktop/screens](../desktop/screens) |
 | A stable interface between the runtime and a UI ([`whim::host`](../src/host.rs)) | Done: the app and the CLI build the same agent, with the same permission rules |
 | UI framework: Tauri 2, chosen on 2026-12-24 ([measurements](../prototypes/desktop-shell/README.md)) | Done. The slow first launch still needs checking on a real PC |
-| First usable app | A new user can set up a provider and complete a task without a terminal |
+| First usable app | A new user can set up a provider and complete a task without a terminal. Built, but no real model has been run through it |
+| Close the gaps listed in the [app's README](../desktop/README.md#not-done-yet) | Images, `/compact`, check commands, reasoning effort, diffs in reopened sessions and ChatGPT sign-in work in the app |
 | Microsoft Store release, as an MSIX package | The app installs from the Store on a clean Windows machine |
 
 There is no budget for signing certificates. The [Store re-signs MSIX packages for free](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options), so Store installs show no SmartScreen warning. It does not do that for MSI or EXE installers. Tauri [builds only those two](https://v2.tauri.app/distribute/microsoft-store/), so choosing it means adding an MSIX step, for which Microsoft documents a [tool](https://learn.microsoft.com/windows/apps/dev-tools/winapp-cli/guides/tauri). Direct downloads ship unsigned with checksums.
@@ -36,7 +40,7 @@ There is no budget for signing certificates. The [Store re-signs MSIX packages f
 
 | Item | Done when |
 |---|---|
-| Validate real providers end to end, hosted and local | At least one of each completes a multi-file task with tool calls, and the defects found are fixed |
+| Validate real providers end to end, hosted and local | At least one of each completes a multi-file task with tool calls, and the defects found are fixed. A local llama.cpp server has done so on Linux; no hosted provider or ChatGPT plan has |
 | Replace research-era defaults (`llamacpp` fallback, 12,288-token context, 1,024 max tokens) | A new user with only an API key or a running local server gets a working setup without tuning |
 | Close known defects ([#4](https://github.com/EvanGribar/Whim/issues/4): HTTP cancel leaves a worker thread) | Regression test passes on all three systems |
 | First binary release (the workflow exists, no tag yet) | Archives and checksums download and run on all three systems |
@@ -48,7 +52,7 @@ There is no budget for signing certificates. The [Store re-signs MSIX packages f
 |---|---|
 | OS sandbox for `exec` | An approved command currently has the user's full privileges. Linux and macOS first; Windows needs its own design |
 | MCP OAuth sign-in | Servers that require it cannot be used today |
-| Native provider APIs, where the OpenAI-compatible endpoint loses features | Whim speaks chat completions only |
+| Native provider APIs, where the OpenAI-compatible endpoint loses features | Whim speaks chat completions, and the Responses API only for ChatGPT plans |
 | Web fetch as an optional tool | Reading docs currently needs a shell command or an MCP server |
 | Syntax check for TypeScript and JSX | Common languages that are not covered |
 
