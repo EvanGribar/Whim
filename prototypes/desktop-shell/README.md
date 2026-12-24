@@ -22,3 +22,21 @@ trimmed (all locales are included). Tauri uses the machine's WebView2 runtime,
 which is why it is small; its slow first launch is probably WebView2 setting up
 on a fresh machine, which was not isolated. Nothing was installed from the MSIX.
 The Store has not seen either package.
+
+## Decision: Tauri 2 (2026-12-24)
+
+Evan asked for the best option, not limited to the two measured.
+
+- **Electron:** starts faster, but is about 70 times the download for about the same memory.
+- **Native Rust toolkits (GPUI, Slint, egui, Iced):** not measured. They might use
+  less memory or start faster. The screens would have to be rebuilt, and this app
+  is mostly selectable text and diffs that screen readers must handle, which a web
+  view already does. A [comparison by GPUI Kit](https://gpui-kit.com/docs/comparison/)
+  says GPUI accessibility needs per-app validation, Iced's is still open work, and
+  a minimal GPUI binary is about 12 MB, larger than this whole Tauri shell.
+- **WinUI 3:** Windows only, and not Rust, so macOS and Linux would need a second app.
+
+Open: the slow first launch. Check it on a real PC, and if it shows there, paint a
+native window background before the web view is ready
+([Microsoft's guidance](https://learn.microsoft.com/microsoft-edge/webview2/concepts/performance)).
+Revisit the choice if memory or startup misses the goal once the runtime is connected.
