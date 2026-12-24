@@ -3,3 +3,7 @@
 /.whim/
 __pycache__/
 /target/
+
+# The update signing key (desktop/README.md). The repository is public.
+*.key
+*.key.pub

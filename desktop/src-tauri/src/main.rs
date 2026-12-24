@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod keys;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -370,7 +371,9 @@ fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(App::default())
+        .manage(update::Ready::default())
         .invoke_handler(tauri::generate_handler![
             get_setup,
             connect,
@@ -387,6 +390,8 @@ fn main() {
             pick_folder,
             list_models,
             detect_local,
+            update::check_update,
+            update::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Whim");

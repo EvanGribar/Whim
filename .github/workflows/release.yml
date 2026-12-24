@@ -171,9 +171,80 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  desktop:
+    name: desktop installer (windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The installed app compares this number with the one in latest.json.
+      - name: Check the version matches the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p 'require("./desktop/src-tauri/tauri.conf.json").version')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* && "${GITHUB_REF_NAME}" != "v${VERSION}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match the app version ${VERSION} in tauri.conf.json" >&2
+            exit 1
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build the installer
+        working-directory: desktop
+        shell: bash
+        env:
+          WHIM_UPDATE_PUBKEY: ${{ vars.WHIM_UPDATE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          (cd ui && npm ci && npm run build)
+          npx --yes @tauri-apps/cli@2.13.1 build -- --locked
+
+      # Signed in its own step, so the private key is never in the build's environment.
+      - name: Sign the update and describe it
+        working-directory: desktop
+        shell: bash
+        env:
+          WHIM_UPDATE_PUBKEY: ${{ vars.WHIM_UPDATE_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          NAME="Whim_${VERSION}_x64-setup.exe"
+          cp "src-tauri/target/release/bundle/nsis/${NAME}" dist/
+          (cd dist && sha256sum "${NAME}" > "${NAME}.sha256")
+          if [ -z "${WHIM_UPDATE_PUBKEY}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]; then
+            echo "::warning title=no update key::This installer will not update itself. See desktop/README.md#releasing."
+            exit 0
+          fi
+          npx --yes @tauri-apps/cli@2.13.1 signer sign -p "${KEY_PASSWORD}" "dist/${NAME}" > /dev/null
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${NAME}"
+          URL="${URL}" NAME="${NAME}" node -e '
+            const fs = require("fs");
+            const { VERSION, URL, NAME } = process.env;
+            const signature = fs.readFileSync(`dist/${NAME}.sig`, "utf8").trim();
+            fs.writeFileSync("dist/latest.json", JSON.stringify({ version: VERSION, platforms: { "windows-x86_64": { signature, url: URL } } }, null, 2));
+          '
+          rm "dist/${NAME}.sig"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop
+          path: desktop/dist/*
+          if-no-files-found: error
+
   publish:
     name: publish release
-    needs: build
+    needs: [build, desktop]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

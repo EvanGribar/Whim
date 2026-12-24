@@ -36,6 +36,34 @@ It reads the same config file, environment variables and instruction files as th
 terminal client. API keys typed in the app are kept in Windows Credential Manager,
 one per server, and are never written to a file.
 
+## Updates
+
+The installed app looks for a newer release when it opens and every six hours,
+downloads it, checks its signature and then offers **Restart to update**. Nothing
+is installed until that is pressed, and not while a task is running.
+
+Store installs are updated by the Store, so the app does nothing there. The bare
+`whim-desktop.exe` from CI never updates itself.
+
+## Releasing
+
+A `v*` tag builds the installer along with the terminal client. The tag must match
+`version` in `src-tauri/tauri.conf.json`. Updates need a signing key, made once
+(this is free and is not a Windows code-signing certificate). From a clone of the
+repository, with Node and the [GitHub CLI](https://cli.github.com):
+
+```powershell
+npx @tauri-apps/cli signer generate -w whim-update.key
+Get-Content -Raw whim-update.key | gh secret set TAURI_SIGNING_PRIVATE_KEY
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD   # paste the password you chose
+Get-Content -Raw whim-update.key.pub | gh variable set WHIM_UPDATE_PUBKEY
+```
+
+Keep a copy of `whim-update.key` and its password somewhere safe, outside the
+repository. If they are lost, installed copies can no longer be updated and have
+to be reinstalled by hand. A release built without the key has an installer that
+does not update itself.
+
 ## Not done yet
 
 - No real model has been run through the app; the test uses a stub server.
@@ -43,4 +71,4 @@ one per server, and are never written to a file.
 - ChatGPT sign-in has not been tried against the real service.
 - A session last used from the terminal reopens with its messages and tool calls
   only, without diffs or check results.
-- No installer or Store package yet, and the slow first launch is unchecked on a real PC.
+- No Store package or published release yet, and the slow first launch is unchecked on a real PC.
