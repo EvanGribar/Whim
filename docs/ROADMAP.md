@@ -30,6 +30,8 @@ User experience decides whether a product gets used, so the desktop app is a top
 | First usable app | A new user can set up a provider and complete a task without a terminal |
 | Installers for Windows, macOS and Linux | Each one installs and runs on a clean machine |
 
+There is no budget for signing certificates. Releases ship unsigned with checksums, and the install guide explains the macOS and Windows warnings. [SignPath Foundation](https://signpath.org/terms) signs open source projects for free, so apply for Windows once it has releases to show. Apple notarization needs a paid developer account.
+
 ### Core the app depends on
 
 | Item | Done when |
@@ -37,7 +39,6 @@ User experience decides whether a product gets used, so the desktop app is a top
 | Validate real providers end to end, hosted and local | At least one of each completes a multi-file task with tool calls, and the defects found are fixed |
 | Replace research-era defaults (`llamacpp` fallback, 12,288-token context, 1,024 max tokens) | A new user with only an API key or a running local server gets a working setup without tuning |
 | Close known defects ([#4](https://github.com/EvanGribar/Whim/issues/4): HTTP cancel leaves a worker thread) | Regression test passes on all three systems |
-| Choose a license | `LICENSE` is in the repository |
 | First binary release (the workflow exists, no tag yet) | Archives and checksums download and run on all three systems |
 | Daily use on Windows and macOS | A week of real tasks, with the problems found filed or fixed |
 
@@ -65,8 +66,6 @@ Stage 3 stays as a regression suite only.
 ## Open questions
 
 - **Leaderboards against zero spend.** The goal is to lead on speed, task success, token efficiency and resource use. Public leaderboards need paid inference, which the project does not currently buy. Unresolved.
-- **License.** Needed before a release or outside contributions.
-- **App signing against zero spend.** Without paid signing certificates, macOS and Windows warn people when they open a downloaded app.
 - **Test access to hosted providers.** v0.3 needs an API key, for example for a free tier.
 
 ## Every milestone
