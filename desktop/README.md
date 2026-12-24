@@ -47,8 +47,18 @@ Store installs are updated by the Store, so the app does nothing there. The bare
 
 ## Releasing
 
-A `v*` tag builds the installer along with the terminal client. The tag must match
-`version` in `src-tauri/tauri.conf.json`. Updates need a signing key, made once
+[Release Please](https://github.com/googleapis/release-please) keeps a release
+pull request open with the next version and changelog. Merging it tags the
+version, which builds the installer along with the terminal client. The release
+stays a draft until every file is attached. If a build fails, re-run it from the
+Actions tab.
+
+Only `feat:` and `fix:` titles (or ones marked breaking with `!`) appear in the
+changelog and raise the version. Squash merge pull requests with such a title, so
+each change is listed once. The repository setting **Actions > General > Allow
+GitHub Actions to create and approve pull requests** has to be on.
+
+Updates need a signing key, made once
 (this is free and is not a Windows code-signing certificate). From a clone of the
 repository, with Node and the [GitHub CLI](https://cli.github.com):
 
