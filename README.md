@@ -259,7 +259,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - If Whim itself is killed with SIGKILL on Unix, its background commands keep running.
 - In the Windows console a multi-line paste is recognised by its speed, which is not covered by an automated test.
 - A process that deliberately escapes with `setsid` (Unix) is not killed; Whim stops reading its output after a short grace. On Windows there is a brief window between spawning a command and adding it to the Job Object.
-- After Ctrl-C, an abandoned HTTP request thread can linger until the server responds or the read timeout passes; it sends nothing further to the terminal.
+- Ctrl-C closes the connection of a request in progress, except while its server name is being resolved or the TCP connection is being opened; that thread ends within the connect timeout and sends nothing to the terminal.
 - Raw reasoning text from thinking models is never displayed. Interactive terminals show a self-erasing progress line (phase, estimated token count, and elapsed time) while waiting or thinking; non-interactive stderr, `--json` mode, and `TERM=dumb` omit it.
 - Delegation is explicit and runs one task at a time. A worktree shares Git metadata and offers no OS sandbox. MCP support covers tools only (no OAuth sign-in, resources, prompts, sampling or elicitation). See [docs/MCP.md](docs/MCP.md).
 - Undo covers only Whim's own `edit`/`write` tools, not files changed by shell commands or MCP tools.
