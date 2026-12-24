@@ -1,6 +1,7 @@
 import { FolderSimpleIcon, GearSixIcon, NotePencilIcon } from "@phosphor-icons/react";
 import { type ReactNode } from "react";
 import type { SessionEntry } from "../api";
+import { UpdateButton } from "./UpdateButton";
 
 const row = "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] hover:bg-accent disabled:opacity-50";
 
@@ -66,6 +67,7 @@ export function Sidebar({
           );
         })}
       </div>
+      <UpdateButton busy={busy} />
       <Item icon={<GearSixIcon size={16} />} onClick={onSettings} disabled={busy}>Settings</Item>
     </nav>
   );

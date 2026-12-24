@@ -18,7 +18,7 @@ jobs:
   windows:
     name: desktop app (windows)
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -68,4 +68,33 @@ jobs:
         with:
           name: whim-desktop-screenshots
           path: desktop/e2e/out/
+          if-no-files-found: ignore
+      # Two throwaway installers signed with a throwaway key: the older one must
+      # update itself to the newer one.
+      - name: Build installers for the update test
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          tauri() { npx --yes @tauri-apps/cli@2.13.1 "$@"; }
+          tauri signer generate --ci -p "" -w "$RUNNER_TEMP/test.key"
+          export WHIM_UPDATE_PUBKEY="$(cat "$RUNNER_TEMP/test.key.pub")"
+          export WHIM_UPDATE_URL=http://127.0.0.1:9444/latest.json
+          for version in 0.0.1 99.0.0; do
+            echo "{\"version\":\"$version\",\"plugins\":{\"updater\":{\"dangerousInsecureTransportProtocol\":true}}}" > "$RUNNER_TEMP/test.json"
+            tauri build --config "$RUNNER_TEMP/test.json" -- --locked
+          done
+          tauri signer sign -f "$RUNNER_TEMP/test.key" -p "" src-tauri/target/release/bundle/nsis/Whim_99.0.0_x64-setup.exe
+      - name: Test updating the installed app
+        working-directory: desktop/e2e
+        shell: bash
+        run: |
+          nsis=../src-tauri/target/release/bundle/nsis
+          node update.mjs "$nsis/Whim_0.0.1_x64-setup.exe" "$nsis/Whim_99.0.0_x64-setup.exe" 99.0.0
+      - name: Upload update screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: whim-desktop-update-screenshots
+          path: desktop/e2e/out/*update*.png
           if-no-files-found: ignore
