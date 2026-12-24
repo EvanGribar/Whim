@@ -16,6 +16,7 @@ const project = mkdtempSync(join(tmpdir(), "whim-e2e-"));
 writeFileSync(join(project, "greeting.txt"), "hello\n");
 
 const authorizations = new Set();
+let answers = 0;
 const call = (name, args) => ({ tool_calls: [{ index: 0, id: `call_${name}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 const server = createServer((request, response) => {
   let body = "";
@@ -28,6 +29,7 @@ const server = createServer((request, response) => {
       results === 0 ? call("write", { path: "greeting.txt", content: "hello from the app\n" })
       : results === 1 ? call("exec", { cmd: "echo checked" })
       : { content: "Finished by the stub." };
+    if (delta.content) answers += 1;
     response.writeHead(200, { "content-type": "text/event-stream" });
     const send = (choice) => response.write(`data: ${JSON.stringify({ choices: [{ index: 0, ...choice }] })}\n\n`);
     send({ delta });
@@ -93,8 +95,10 @@ try {
   await page.screenshot({ path: join(out, "2-approval.png") });
   assert.equal(readFileSync(join(project, "greeting.txt"), "utf8"), "hello from the app\n");
   await page.getByRole("button", { name: "Allow once" }).click();
-  await page.getByText("Finished by the stub.").waitFor();
   await page.getByText("Unverified").waitFor();
+  // The runtime asks once for a check after an edit, so there can be two answers,
+  // and each must be shown exactly once.
+  assert.equal(await page.getByText("Finished by the stub.", { exact: true }).count(), answers);
   await page.screenshot({ path: join(out, "3-done.png") });
 
   await page.getByRole("button", { name: "Undo" }).click();
