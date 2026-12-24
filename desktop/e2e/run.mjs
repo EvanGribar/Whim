@@ -42,6 +42,7 @@ const app = spawn(exe, [], {
   env: {
     ...process.env,
     WHIM_CONFIG: join(project, "no-config.json"),
+    // Ignored on some machines; CI also sets the WebView2 policy to the same value.
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=9333",
   },
   stdio: "inherit",

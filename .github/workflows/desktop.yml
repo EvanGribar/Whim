@@ -44,6 +44,14 @@ jobs:
       - name: Build the app
         working-directory: desktop/src-tauri
         run: cargo build --locked --release
+      # The runner's web view ignores the environment variable, so the debugging
+      # port is opened by policy, on this throwaway machine only.
+      - name: Let the test attach to the web view
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'whim-desktop.exe' -Value '--remote-debugging-port=9333' | Out-Null
       - name: Test the built app
         working-directory: desktop/e2e
         run: |
