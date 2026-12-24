@@ -1,5 +1,5 @@
 import { ArrowCounterClockwiseIcon, CaretDownIcon, XIcon } from "@phosphor-icons/react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { Button } from "@/registry/default/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/registry/default/ui/collapsible";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/registry/default/ui/tooltip";
@@ -63,6 +63,22 @@ function Count({ added, removed }: { added: number; removed: number }) {
   );
 }
 
+// Enough for the sample Rust; the app will need a real highlighter.
+const TOKENS = /(\/\/.*$)|("[^"]*")|\b(impl|pub|fn|let|self|use|mut)\b|\b(\d+(?:\.\d+)?)\b/g;
+const COLOURS = ["text-muted-foreground", "text-emerald-700 dark:text-emerald-300", "text-violet-700 dark:text-violet-300", "text-amber-700 dark:text-amber-300"];
+
+function highlight(text: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  let last = 0;
+  for (const m of text.matchAll(TOKENS)) {
+    const kind = m.slice(1).findIndex(Boolean);
+    out.push(text.slice(last, m.index), <span key={m.index} className={COLOURS[kind]}>{m[0]}</span>);
+    last = m.index + m[0].length;
+  }
+  out.push(text.slice(last));
+  return out;
+}
+
 const TINT = {
   "+": "bg-emerald-500/10 dark:bg-emerald-400/10",
   "-": "bg-red-500/[0.09] dark:bg-red-400/10",
@@ -89,7 +105,7 @@ export function Changes({ onClose }: { onClose: () => void }) {
       </div>
       <div className={`flex min-h-0 flex-col gap-2 overflow-auto px-2 pb-2 ${undone ? "opacity-40" : ""}`}>
         {FILES.map((file) => (
-          <Collapsible key={file.path} defaultOpen className="shrink-0 overflow-hidden rounded-md bg-muted">
+          <Collapsible key={file.path} defaultOpen className="shrink-0 overflow-hidden rounded-lg bg-muted">
             <CollapsibleTrigger className="group flex h-9 w-full items-center gap-2 px-3 text-[13px]">
               <span className="font-medium">{file.path}</span>
               <Count added={file.added} removed={file.removed} />
@@ -101,7 +117,7 @@ export function Changes({ onClose }: { onClose: () => void }) {
                   <div key={i} className={`flex ${TINT[kind]}`}>
                     <span className="w-10 shrink-0 pr-2 text-right text-muted-foreground/70 select-none">{n}</span>
                     <span className="w-4 shrink-0 text-muted-foreground select-none">{kind === "-" ? "−" : kind.trim()}</span>
-                    <code className="whitespace-pre">{text}</code>
+                    <code className="whitespace-pre">{highlight(text)}</code>
                   </div>
                 ))}
               </pre>

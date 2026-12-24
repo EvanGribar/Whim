@@ -82,10 +82,11 @@ export function Setup() {
   const [where, setWhere] = useState<Where>("hosted");
   const [key, setKey] = useState("sk-or-v1-3f9a2c7b51d84e06");
   const [show, setShow] = useState(false);
+  const [folder, setFolder] = useState("C:\\Users\\Maya\\code\\tally");
   return (
     <div className="flex h-full flex-col bg-frame">
       <TitleBar />
-      <main className="mx-2 mb-2 grid min-h-0 flex-1 place-items-center rounded-[10px] bg-background text-[14px]">
+      <main className="mx-2 mb-2 grid min-h-0 flex-1 place-items-center rounded-[18px] bg-background text-[14px]">
         <form className="flex w-[560px] flex-col pb-10" onSubmit={(e) => e.preventDefault()}>
           <div className="mx-auto"><Mark size={40} /></div>
           <h1 className="mt-5 mb-8 text-center text-[26px] leading-8 font-semibold tracking-[-0.02em]">Where should your model run?</h1>
@@ -121,11 +122,13 @@ export function Setup() {
                 <Field label="Model"><Pick label="Model" items={["qwen3:14b", "qwen3:4b", "gpt-oss:20b"]} /></Field>
               </>
             )}
+            <Field label="Folder">
+              <Button variant="outline" type="button" className="justify-start font-normal" onClick={() => setFolder("C:\\Users\\Maya\\code\\tally")}>
+                <FolderSimpleIcon /> {folder || "Choose a project folder"}
+              </Button>
+            </Field>
           </div>
-          <div className="mt-6 flex items-center justify-between">
-            <Button variant="ghost" type="button"><FolderSimpleIcon /> Choose a project folder</Button>
-            <Button type="submit" size="lg" className="key-action px-6" disabled={where === "hosted" && !key}>Start</Button>
-          </div>
+          <Button type="submit" size="lg" className="key-action mt-4 self-end px-6" disabled={!folder || (where === "hosted" && !key)}>Start</Button>
         </form>
       </main>
     </div>

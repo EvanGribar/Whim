@@ -94,7 +94,10 @@ function Composer({ waiting }: { waiting: boolean }) {
           </Button>
           <Tooltip>
             <TooltipTrigger render={<button type="button" aria-label="Context 34% full" className="grid size-7 place-items-center" />}>
-              <span className="size-3.5 rounded-full" style={{ background: "conic-gradient(var(--foreground) 34%, color-mix(in srgb, var(--foreground) 18%, transparent) 0)", mask: "radial-gradient(circle, transparent 4.5px, #000 5px)" }} />
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" strokeWidth="2" className="-rotate-90" aria-hidden>
+                <circle cx="8" cy="8" r="6" className="stroke-foreground/15" />
+                <circle cx="8" cy="8" r="6" className="stroke-foreground/70" strokeLinecap="round" pathLength="100" strokeDasharray="34 100" />
+              </svg>
             </TooltipTrigger>
             <TooltipPopup>Context 34% full</TooltipPopup>
           </Tooltip>
@@ -121,7 +124,7 @@ export function Task() {
       </TitleBar>
       <div className="flex min-h-0 flex-1">
         {sidebar && <Sidebar waiting={answer === "waiting"} />}
-        <main className={`${sidebar ? "" : "ml-2 "}mr-2 mb-2 flex min-w-0 flex-1 overflow-hidden rounded-[10px] bg-background text-[14px] leading-[22px]`}>
+        <main className={`${sidebar ? "" : "ml-2 "}mr-2 mb-2 flex min-w-0 flex-1 overflow-hidden rounded-[18px] bg-background text-[14px] leading-[22px]`}>
           <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex h-12 shrink-0 items-center gap-3 px-4">
               <h1 className="text-[13px] font-medium">Fix invoice rounding</h1>
@@ -138,11 +141,10 @@ export function Task() {
                   <Step icon={<TerminalIcon size={16} />} detail={<>test result: ok. 14 passed; 0 failed</>}>Ran cargo test</Step>
                 </div>
                 {/* Whim's own check, kept apart from what the model claims. */}
-                <div className="flex items-center gap-2.5 rounded-xl bg-emerald-500/10 py-2 pr-2 pl-3 min-h-11">
+                <div className="flex w-fit items-center gap-2 rounded-full bg-emerald-500/10 py-1.5 pr-3.5 pl-2.5 text-[13px]">
                   <CheckCircleIcon size={18} weight="fill" className="text-emerald-600 dark:text-emerald-400" />
                   <span className="font-medium">Verified</span>
                   <span className="text-muted-foreground">cargo test passed after the last edit</span>
-                  {!changes && <Button variant="ghost" size="sm" className="ml-auto" onClick={() => setChanges(true)}>Review</Button>}
                 </div>
                 <Said>Add a regression test for the three-line case.</Said>
                 <Step icon={<PencilSimpleIcon size={16} />} detail="+11">Edited tests/invoice.rs</Step>
