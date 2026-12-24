@@ -3,11 +3,42 @@
   "productName": "Whim",
   "version": "0.2.0",
   "identifier": "dev.whim.desktop",
-  "build": { "frontendDist": "../ui/dist" },
-  "app": {
-    "windows": [{ "title": "Whim", "width": 1280, "height": 800, "minWidth": 900, "minHeight": 600, "decorations": false, "dragDropEnabled": false, "backgroundColor": "#f3f3f3" }],
-    "security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src ipc: http://ipc.localhost" }
+  "build": {
+    "frontendDist": "../ui/dist"
   },
-  "bundle": { "active": true, "targets": ["nsis"], "icon": ["icons/icon.ico", "icons/icon.png"] },
-  "plugins": { "updater": { "pubkey": "", "windows": { "installMode": "passive" } } }
+  "app": {
+    "windows": [
+      {
+        "title": "Whim",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
+        "decorations": false,
+        "dragDropEnabled": false,
+        "backgroundColor": "#f3f3f3"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
 }
