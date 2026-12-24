@@ -221,6 +221,10 @@ jobs:
           NAME="Whim_${VERSION}_x64-setup.exe"
           cp "src-tauri/target/release/bundle/nsis/${NAME}" dist/
           (cd dist && sha256sum "${NAME}" > "${NAME}.sha256")
+          # The same installer under a name that never changes, for the README's
+          # releases/latest/download link.
+          cp "dist/${NAME}" dist/Whim-setup.exe
+          (cd dist && sha256sum Whim-setup.exe > Whim-setup.exe.sha256)
           if [ -z "${WHIM_UPDATE_PUBKEY}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]; then
             echo "::warning title=no update key::This installer will not update itself. See desktop/README.md#releasing."
             exit 0

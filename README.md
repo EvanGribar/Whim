@@ -8,18 +8,26 @@ Whim runs on your machine and edits code in one workspace directory. The model c
 
 ## Install
 
-There is no tagged release yet, so build from source. This requires a Rust toolchain (1.88+) and the C compiler Rust already expects on your platform (MSVC Build Tools on Windows, Xcode command-line tools on macOS, gcc or clang on Linux); TLS uses `ring`, so CMake is not needed.
+### Windows desktop app
+
+**[Download Whim for Windows](https://github.com/EvanGribar/Whim/releases/latest/download/Whim-setup.exe)**
+
+1. Open the downloaded `Whim-setup.exe`.
+2. The installer is not code-signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
+3. Follow the installer, then open Whim from the Start menu.
+
+It needs no administrator rights and no developer tools, and it updates itself. It is an early app: see [desktop/README.md](desktop/README.md) for what is missing.
+
+![The desktop app showing a task, with demo data](desktop/screens/task.png)
+
+### Terminal client
+
+Download the archive for Windows, macOS (Apple silicon) or Linux (x86-64) from the [latest release](https://github.com/EvanGribar/Whim/releases/latest), or build it from source with a Rust toolchain (1.88+) and your platform's C compiler (MSVC Build Tools on Windows, Xcode command-line tools on macOS, gcc or clang on Linux). TLS uses `ring`, so CMake is not needed.
 
 ```sh
 cargo install --path .          # installs the `whim` binary
 # or: cargo build --release && ./target/release/whim
 ```
-
-## Desktop app (Windows, early)
-
-A window over the same runtime as the terminal client: setup for a local or hosted provider, streamed tasks, approvals with diffs, undo and past sessions. It is not released or signed yet, and no real model has been run through it. See [desktop/README.md](desktop/README.md) for how to build it and what is missing.
-
-![The desktop app showing a task, with demo data](desktop/screens/task.png)
 
 ## Quick start
 
