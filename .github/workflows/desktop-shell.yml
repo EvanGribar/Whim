@@ -43,8 +43,11 @@ jobs:
           Copy-Item tauri/target/release/whim-shell-tauri.exe tauri/out/Whim.exe
           $tauri = ./bench/msix.ps1 -Folder tauri/out -Exe Whim.exe -Out "$env:RUNNER_TEMP/tauri.msix"
           $electron = ./bench/msix.ps1 -Folder electron/out/Whim-win32-x64 -Exe Whim.exe -Out "$env:RUNNER_TEMP/electron.msix"
-          node bench/measure.mjs tauri tauri/out Whim.exe $tauri
-          node bench/measure.mjs electron electron/out/Whim-win32-x64 Whim.exe $electron
+          # Twice, in both orders: whichever runs first pays for a cold machine.
+          node bench/measure.mjs electron-first electron/out/Whim-win32-x64 Whim.exe $electron
+          node bench/measure.mjs tauri-second tauri/out Whim.exe $tauri
+          node bench/measure.mjs tauri-third tauri/out Whim.exe $tauri
+          node bench/measure.mjs electron-fourth electron/out/Whim-win32-x64 Whim.exe $electron
           $os = (Get-CimInstance Win32_OperatingSystem).Caption
           $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
           $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
