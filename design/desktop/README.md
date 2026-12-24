@@ -17,7 +17,7 @@ Design guidance: [product-design-rules](https://github.com/smmd999/product-desig
 
 ## What the screens assume that Whim does not do yet
 
-- Saving an API key, in Windows Credential Manager. The CLI reads keys only from environment variables.
+- Saving an API key, in Windows Credential Manager (decided for the app). The CLI reads keys only from environment variables, and stays that way.
 - Finding a running local server and listing its models.
 - A UI interface to the runtime for streamed events, approvals and cancel (see [the roadmap](../../docs/ROADMAP.md)).
 - Listing sessions across projects, and more than one task running at once.
