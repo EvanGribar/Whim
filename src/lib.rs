@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod answer_format;
 mod catalog;
+pub mod chatgpt;
 pub mod checkpoint;
 pub mod cli;
 pub mod command_rules;
@@ -26,6 +27,7 @@ pub mod process;
 pub mod provider;
 pub mod redact;
 pub mod repetition;
+mod responses;
 pub mod secret;
 pub mod syntax;
 pub mod text;

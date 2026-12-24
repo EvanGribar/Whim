@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use ignore::WalkBuilder;
 
+use crate::chatgpt::is_auth_file;
 use crate::workspace::{IGNORED_DIRS, Workspace};
 
 #[derive(Debug, Default, Clone)]
@@ -95,7 +96,7 @@ pub(crate) fn walk_entries(
         } else {
             continue;
         };
-        if !ws.contains(&real) {
+        if !ws.contains(&real) || is_auth_file(&real) {
             continue;
         }
         let rel = ws.rel(path);

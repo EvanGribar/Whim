@@ -50,6 +50,12 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.openai.com/v1",
         key_env: Some("OPENAI_API_KEY"),
     },
+    // Signed in with `whim login`; uses the ChatGPT plan, not an API key.
+    Preset {
+        name: "chatgpt",
+        base_url: crate::chatgpt::API_BASE_URL,
+        key_env: None,
+    },
     Preset {
         name: "openrouter",
         base_url: "https://openrouter.ai/api/v1",
@@ -203,6 +209,11 @@ impl Settings {
     /// Local presets, `custom`, and hosted presets with an overridden `--base-url` origin
     /// are unaffected.
     pub fn validate_for_inference(&self) -> Result<(), String> {
+        if self.provider == "chatgpt" && !self.model_explicit {
+            return Err(
+                "provider 'chatgpt' requires a model name: run `whim models`, then pass -m <model>, set WHIM_MODEL, or set \"model\" in your config file".into(),
+            );
+        }
         let Some(expected_key_env) = self.preset_key_env else {
             return Ok(());
         };
@@ -375,6 +386,15 @@ pub fn resolve(
     }
     s.api_key = s.api_key.filter(|k| !k.expose().is_empty());
     if s.api_key.is_none() {
+        s.api_key_env = None;
+    }
+
+    // The plan token is only for OpenAI, and no API key is used with it.
+    if s.provider == "chatgpt" {
+        if s.base_url != crate::chatgpt::API_BASE_URL {
+            return Err("provider 'chatgpt' does not allow another base URL; unset --base-url, WHIM_BASE_URL and \"base_url\"".into());
+        }
+        s.api_key = None;
         s.api_key_env = None;
     }
 

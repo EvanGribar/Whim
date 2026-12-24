@@ -127,9 +127,14 @@ pub(crate) fn is_temporary(e: &ProviderError, local: bool, took: Duration) -> bo
         } => {
             // An empty account does not refill by waiting.
             let d = detail.to_ascii_lowercase();
-            !["insufficient_quota", "billing", "credits"]
-                .iter()
-                .any(|p| d.contains(p))
+            ![
+                "insufficient_quota",
+                "billing",
+                "credits",
+                "usage_limit_exceeded",
+            ]
+            .iter()
+            .any(|p| d.contains(p))
         }
         ProviderError::Http { status, .. } => matches!(status, 408 | 502 | 503 | 504 | 529),
         // A local server that does not answer is not running: say so at once.

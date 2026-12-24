@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::compat::{self, Compat};
 use crate::message::{Message, ToolCall};
 use crate::repetition::{Loop, RepetitionDetector, find_loop};
+use crate::responses;
 use crate::secret::Secret;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -36,6 +37,9 @@ pub struct ModelResponse {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub finish_reason: String,
+    /// Responses API reasoning items as a JSON array, opaque and encrypted,
+    /// which must accompany the tool calls when they are sent back.
+    pub reasoning_items: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +287,7 @@ pub fn parse_completion(body: &Value) -> Result<ModelResponse, ProviderError> {
         plain_reasoning,
         tool_calls,
         usage: parse_usage(body),
+        reasoning_items: String::new(),
         finish_reason: choice
             .get("finish_reason")
             .and_then(Value::as_str)
@@ -539,12 +544,67 @@ impl StreamAssembler {
             plain_reasoning: self.plain_reasoning,
             tool_calls,
             usage: self.usage,
+            reasoning_items: String::new(),
             finish_reason: self.finish_reason.unwrap_or_else(|| "stop".into()),
         }
     }
 }
 
 // ---------- OpenAI-compatible HTTP provider ----------
+
+/// Which request and response format the endpoint speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Api {
+    #[default]
+    ChatCompletions,
+    /// The Responses API, as required for ChatGPT plan usage.
+    Responses,
+}
+
+/// A credential that expires, such as an OAuth access token.
+pub trait TokenSource: std::fmt::Debug + Send + Sync {
+    fn token(&self) -> Result<Secret, String>;
+    /// A new token after the server refused `refused`.
+    fn refresh(&self, refused: &Secret) -> Result<Secret, String>;
+}
+
+enum Assembler {
+    Chat(Box<StreamAssembler>),
+    Responses(Box<responses::Assembler>),
+}
+
+impl Assembler {
+    fn feed(&mut self, chunk: &Value) -> Result<Option<String>, ProviderError> {
+        match self {
+            Self::Chat(a) => a.feed(chunk),
+            Self::Responses(a) => a.feed(chunk),
+        }
+    }
+    fn progress(&self) -> Progress {
+        match self {
+            Self::Chat(a) => a.progress(),
+            Self::Responses(a) => a.progress(),
+        }
+    }
+    fn repetition(&self) -> Option<Loop> {
+        match self {
+            Self::Chat(a) => a.repetition(),
+            Self::Responses(a) => a.repetition(),
+        }
+    }
+    fn is_complete(&self, saw_done: bool) -> bool {
+        match self {
+            Self::Chat(a) => saw_done || a.has_finish_reason(),
+            Self::Responses(a) => a.is_complete(),
+        }
+    }
+    fn finish(self) -> ModelResponse {
+        match self {
+            Self::Chat(a) => a.finish(),
+            Self::Responses(a) => a.finish(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OpenAiConfig {
@@ -572,6 +632,9 @@ pub struct OpenAiConfig {
     pub retries: u32,
     /// Wait before the first retry; it doubles each time.
     pub retry_base: Duration,
+    pub api: Api,
+    /// Supplies `api_key` before each request when set.
+    pub auth: Option<Arc<dyn TokenSource>>,
 }
 
 impl Default for OpenAiConfig {
@@ -593,6 +656,8 @@ impl Default for OpenAiConfig {
             effort: None,
             retries: 3,
             retry_base: Duration::from_secs(1),
+            api: Api::ChatCompletions,
+            auth: None,
         }
     }
 }
@@ -699,12 +764,22 @@ impl OpenAiProvider {
     }
 
     pub fn build_payload(&self, messages: &[Message], tools: &[Value]) -> Value {
+        if self.cfg.api == Api::Responses {
+            let effort = self.cfg.effort.as_deref();
+            return responses::build_payload(&self.cfg.model, effort, messages, tools);
+        }
         let mut payload = json!({
             "model": self.cfg.model,
             "messages": messages,
             "stream": self.cfg.stream,
         });
         compat::attach_images(messages, &mut payload["messages"]);
+        // Left over from a session that used the Responses API.
+        if let Some(wire) = payload["messages"].as_array_mut() {
+            for m in wire.iter_mut().filter_map(Value::as_object_mut) {
+                m.remove("reasoning_items");
+            }
+        }
         payload[self.compat.max_tokens_field()] = json!(self.cfg.max_tokens);
         if !self.compat.no_temperature {
             payload["temperature"] = json!(self.cfg.temperature);
@@ -762,7 +837,11 @@ fn http_exchange(
     tx: &mpsc::SyncSender<WorkerMsg>,
     stop: &AtomicBool,
 ) -> Result<ModelResponse, ProviderError> {
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let path = match cfg.api {
+        Api::ChatCompletions => "chat/completions",
+        Api::Responses => "responses",
+    };
+    let url = format!("{}/{path}", cfg.base_url.trim_end_matches('/'));
     let mut req = agent.post(&url).header("Content-Type", "application/json");
     if let Some(key) = cfg.api_key.as_ref().filter(|k| !k.expose().is_empty()) {
         if !key_allowed_for(&cfg.base_url, cfg.allow_insecure_http) {
@@ -800,7 +879,7 @@ fn http_exchange(
     }
     let stopped = || stop.load(Ordering::SeqCst);
 
-    if !cfg.stream {
+    if !cfg.stream && cfg.api == Api::ChatCompletions {
         let mut raw = Vec::new();
         reader
             .read_to_end(&mut raw)
@@ -813,7 +892,11 @@ fn http_exchange(
         return parse_completion(&v).map(mark_repetition);
     }
 
-    let mut asm = StreamAssembler::new(cfg.max_response_bytes as usize);
+    let max = cfg.max_response_bytes as usize;
+    let mut asm = match cfg.api {
+        Api::ChatCompletions => Assembler::Chat(Box::new(StreamAssembler::new(max))),
+        Api::Responses => Assembler::Responses(Box::new(responses::Assembler::new(max))),
+    };
     let mut lines = BufReader::new(reader);
     let mut line = Vec::new();
     let mut event_data: Option<String> = None;
@@ -828,7 +911,7 @@ fn http_exchange(
     }
 
     let dispatch = |raw_data: &str,
-                    asm: &mut StreamAssembler,
+                    asm: &mut Assembler,
                     saw_data: &mut bool,
                     saw_done: &mut bool,
                     last_progress: &mut Progress|
@@ -921,7 +1004,11 @@ fn http_exchange(
         let Some(rest) = text.strip_prefix("data:") else {
             // A server that ignored stream=true and returned a plain JSON body.
             let trimmed = text.trim();
-            if !saw_data && event_data.is_none() && trimmed.starts_with('{') {
+            if cfg.api == Api::ChatCompletions
+                && !saw_data
+                && event_data.is_none()
+                && trimmed.starts_with('{')
+            {
                 let mut rest = trimmed.to_string();
                 lines
                     .read_to_string(&mut rest)
@@ -944,7 +1031,7 @@ fn http_exchange(
     if !saw_data {
         return Err(ProviderError::Malformed("empty stream".into()));
     }
-    if !saw_done && !asm.has_finish_reason() {
+    if !asm.is_complete(saw_done) {
         return Err(ProviderError::Connection(
             "stream ended before completion".into(),
         ));
@@ -1064,7 +1151,20 @@ impl Provider for OpenAiProvider {
         };
         let mut body = encode(self)?;
         let mut retry = 0;
+        let mut refused = None;
+        let mut refreshed = false;
         loop {
+            if let Some(auth) = &self.cfg.auth {
+                let token = match &refused {
+                    Some(old) => auth.refresh(old),
+                    None => auth.token(),
+                };
+                self.cfg.api_key = Some(token.map_err(|detail| ProviderError::Http {
+                    status: 401,
+                    detail,
+                })?);
+                refused = None;
+            }
             let mut seen = Attempt::default();
             let started = Instant::now();
             let err = match self.attempt(body.clone(), on_text, cancel, &mut seen) {
@@ -1073,6 +1173,15 @@ impl Provider for OpenAiProvider {
             };
             if seen.showed_text {
                 return Err(err);
+            }
+            // The token can be refused before its stated expiry.
+            if matches!(err, ProviderError::Http { status: 401, .. })
+                && self.cfg.auth.is_some()
+                && !refreshed
+            {
+                refreshed = true;
+                refused = self.cfg.api_key.clone();
+                continue;
             }
             if let ProviderError::Http { status, detail } = &err
                 && let Some(note) = self.compat.adapt(*status, detail)

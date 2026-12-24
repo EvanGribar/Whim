@@ -4564,6 +4564,7 @@ dependencies = [
  "libc",
  "memchr",
  "regex",
+ "ring",
  "rustls",
  "rustyline",
  "serde",

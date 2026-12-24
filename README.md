@@ -27,6 +27,10 @@ whim --provider openrouter -m <model-id>
 export OPENAI_API_KEY=...
 whim --provider openai -m <model-id>
 
+# Your ChatGPT Plus or Pro plan (no API key, see below):
+whim login
+whim --provider chatgpt -m <model-id>
+
 # Local server, e.g. llama.cpp or Ollama:
 #   llama-server -m qwen3-4b.gguf --jinja --port 8080
 whim --provider llamacpp
@@ -84,6 +88,7 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
 | Provider preset | Where it runs | Base URL | API key from |
 |---|---|---|---|
 | `openai` | hosted | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `chatgpt` | hosted | `https://api.openai.com/v1` | none (`whim login`) |
 | `openrouter` | hosted | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
 | `llamacpp` | local | `http://127.0.0.1:8080/v1` | none |
 | `ollama` | local | `http://127.0.0.1:11434/v1` | none |
@@ -96,6 +101,16 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
 Some built-in defaults still date from the research phase, which used small local models, and are not a recommendation: with no provider set Whim uses the `llamacpp` preset with model name `local`, `context_budget` is 12,288 tokens and `max_tokens` is 1,024. If you don't set `max_tokens`, Whim raises it to 4,096 for the rest of the session after the first reply that gets cut off, and retries that reply; a value you set is never raised. With a larger model, hosted or local, set `-m`, `--context-budget` and `--max-tokens` (or their config keys) to match it.
 
 API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file and never accepted on the command line. A preset's variable is only used for that preset's exact origin: `--provider openai --base-url https://other.example/v1` does **not** send `OPENAI_API_KEY`, and it is never sent to a local server. Any key is refused over plain `http://` to a non-loopback host unless you pass `--allow-insecure-http`.
+
+### ChatGPT plan
+
+`whim login` uses OpenAI's [Sign in with ChatGPT for open-source apps](https://developers.openai.com/siwc/token-sharing-open-source): you approve Whim in your browser, and `--provider chatgpt` requests then count against your ChatGPT plan instead of API billing. Whim still runs its own agent loop and tools. `whim models` lists what your plan offers, `whim logout` revokes the sign-in (`--forget` also drops the app registration, to switch accounts), and usage is at <https://chatgpt.com/settings/usage>.
+
+- Tokens are stored in `chatgpt-auth.json` next to your config file (owner-only on Linux and macOS; on Windows it relies on your profile folder's permissions) and are sent only to OpenAI. `--base-url` is refused for this provider. Whim's file tools refuse to open that file with any provider, but an approved shell command runs as you and can read it.
+- **Not yet tried against OpenAI's live service.** The flow follows OpenAI's documentation and is tested against a local stand-in, so expect rough edges and please report them.
+- The browser calls back to `127.0.0.1` on the machine running Whim, so signing in over SSH needs that port forwarded.
+- Plan usage does not accept `--temperature`, `--seed` or `--max-tokens`, and always streams.
+- Claude Pro and Max subscriptions are not supported: Anthropic [does not permit](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) other apps to sign users in with them or route requests through them. Use an Anthropic model through an API key (for example on OpenRouter) instead.
 
 ### Command rules
 

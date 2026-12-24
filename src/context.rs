@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use crate::fileio::BoundedLines;
 use crate::image::IMAGE_TOKENS;
-use crate::message::{Message, Role};
+use crate::message::{Message, Reasoning, Role};
 use crate::text;
 use crate::tools::{ErrorClass, ToolOutput};
 
@@ -22,10 +22,11 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
         .map(|m| {
             let mut t =
                 4 + m.content.as_deref().map_or(0, estimate_tokens) + m.images.len() * IMAGE_TOKENS;
-            t += m
-                .reasoning
-                .as_ref()
-                .map_or(0, |r| estimate_tokens(r.text()));
+            t += m.reasoning.as_ref().map_or(0, |r| match r {
+                // Encrypted items are far longer than the tokens they cost.
+                Reasoning::Items(t) => estimate_tokens(t) / 4,
+                _ => estimate_tokens(r.text()),
+            });
             for tc in &m.tool_calls {
                 t += 8
                     + estimate_tokens(&tc.function.name)

@@ -23,8 +23,7 @@ use crate::instructions::{self, Instructions};
 use crate::mcp;
 use crate::message::Role;
 use crate::permissions::{Approval, Approver, Capability, Mode, PermissionPolicy};
-use crate::provider::{OpenAiConfig, OpenAiProvider};
-use crate::redact::Redactor;
+use crate::provider::{Api, OpenAiConfig, OpenAiProvider, TokenSource};
 use crate::text;
 use crate::workspace::Workspace;
 
@@ -36,7 +35,19 @@ pub fn assemble(
     resume: Option<&str>,
     persist: bool,
 ) -> Result<(Agent, Instructions), String> {
+    let chatgpt = (s.provider == "chatgpt")
+        .then(|| cli::chatgpt_session(s))
+        .transpose()?;
+    if chatgpt.as_ref().is_some_and(|c| c.account().is_none()) {
+        return Err("not signed in to ChatGPT; run `whim login`".into());
+    }
     let provider = OpenAiProvider::new(OpenAiConfig {
+        api: if chatgpt.is_some() {
+            Api::Responses
+        } else {
+            Api::ChatCompletions
+        },
+        auth: chatgpt.map(|c| Arc::new(c) as Arc<dyn TokenSource>),
         base_url: s.base_url.clone(),
         model: s.model.clone(),
         api_key: s.api_key.clone(),
@@ -77,7 +88,7 @@ pub fn assemble(
         syntax_check: s.syntax_check,
         ..Default::default()
     };
-    let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
+    let redactor = cli::redactor(s);
     let agent = match resume {
         Some(id) => Agent::resume(workspace, Box::new(provider), config, perms, redactor, id),
         None => Agent::new(workspace, Box::new(provider), config, perms, redactor),
