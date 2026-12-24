@@ -74,7 +74,7 @@ pub async fn check_update(
         .pubkey(pubkey)
         .timeout(Duration::from_secs(30))
         // The installer ends this process, so stop the agent and what it started.
-        .on_before_exit(move || *closing.state::<App>().host() = None)
+        .on_before_exit(move || *closing.state::<App>().running() = None)
         .build()
         .map_err(|e| e.to_string())?;
     let Some(mut update) = updater.check().await.map_err(|e| e.to_string())? else {
@@ -99,7 +99,10 @@ pub async fn check_update(
 
 /// Run the downloaded installer. On success the app exits and reopens updated.
 #[tauri::command(async)]
-pub fn install_update(ready: State<Ready>) -> Result<(), String> {
+pub fn install_update(app: State<App>, ready: State<Ready>) -> Result<(), String> {
+    if app.running().as_ref().is_some_and(|r| r.host.is_busy()) {
+        return Err("a task is still running".into());
+    }
     let ready = ready.get();
     let (update, bytes) = ready.as_ref().ok_or("no update is downloaded")?;
     update.install(bytes).map_err(|e| e.to_string())
