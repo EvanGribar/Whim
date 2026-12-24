@@ -886,7 +886,13 @@ impl Agent {
     /// Reasoning models expect the thinking behind a tool call to come back with
     /// its result; without it they start their reasoning over at every step.
     fn reasoning_to_return(&self, resp: &ModelResponse) -> Option<Reasoning> {
-        if !self.return_reasoning || resp.reasoning.trim().is_empty() {
+        if !self.return_reasoning {
+            return None;
+        }
+        if !resp.reasoning_items.is_empty() {
+            return Some(Reasoning::Items(resp.reasoning_items.clone()));
+        }
+        if resp.reasoning.trim().is_empty() {
             return None;
         }
         let text = self.redactor.text(&resp.reasoning);
