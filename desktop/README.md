@@ -15,8 +15,10 @@ cd ui && npm install && npm run build
 cd ../src-tauri && cargo run --release
 ```
 
-Every CI run of the `desktop` workflow uploads `whim-desktop.exe`. It is not
-signed, so Windows asks before running it. It needs the WebView2 runtime, which
+Releases carry an installer, linked from the top-level README. To try an
+unreleased build, every CI run of the `desktop` workflow uploads the installer
+(`whim-desktop-installer`) and the bare `whim-desktop.exe`. Neither is
+code-signed, so Windows asks before running it. It needs the WebView2 runtime, which
 Windows 11 includes.
 
 ## In the composer
@@ -81,4 +83,4 @@ does not update itself.
 - ChatGPT sign-in has not been tried against the real service.
 - A session last used from the terminal reopens with its messages and tool calls
   only, without diffs or check results.
-- No Store package or published release yet, and the slow first launch is unchecked on a real PC.
+- No Store package yet, and the slow first launch is unchecked on a real PC.

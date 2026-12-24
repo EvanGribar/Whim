@@ -69,6 +69,18 @@ jobs:
           name: whim-desktop-screenshots
           path: desktop/e2e/out/
           if-no-files-found: ignore
+      # The installer a person can try before a release. Built here, before the
+      # throwaway ones below overwrite the bundle folder.
+      - name: Build the installer
+        working-directory: desktop
+        env:
+          WHIM_UPDATE_PUBKEY: ${{ vars.WHIM_UPDATE_PUBKEY }}
+        run: npx --yes @tauri-apps/cli@2.13.1 build -- --locked
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: whim-desktop-installer
+          path: desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
       # Two throwaway installers signed with a throwaway key: the older one must
       # update itself to the newer one.
       - name: Build installers for the update test
