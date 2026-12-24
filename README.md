@@ -23,7 +23,9 @@ A window over the same runtime as the terminal client: setup for a local or host
 
 ## Quick start
 
-Pick a provider. A hosted API needs only a key in an environment variable; a local server needs to be running first.
+Start a local model server or set a hosted API key, then run `whim`. With no provider configured, Whim uses a local server that answers on its default port (llama.cpp, then Ollama, LM Studio, vLLM), else `OPENAI_API_KEY`, else `OPENROUTER_API_KEY`, else your ChatGPT sign-in, and prints what it picked. On a local server it also picks the loaded model, or the first one listed. A hosted provider needs `-m`, because which model you pay for is your choice; leaving it out lists what the provider offers.
+
+To choose yourself:
 
 ```sh
 # Hosted API (key read from the environment):
@@ -40,7 +42,7 @@ whim --provider chatgpt -m <model-id>
 # Local server, e.g. llama.cpp or Ollama:
 #   llama-server -m qwen3-4b.gguf --jinja --port 8080
 whim --provider llamacpp
-whim --provider ollama -m qwen3:4b
+whim --provider ollama -m qwen3:4b     # -m is optional on a local server
 ```
 
 Once a provider is set (on the command line or in the config file below), the rest works the same whichever you chose:
@@ -86,8 +88,7 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
   "provider": "openrouter",
   "model": "<model-id>",
   "exec": "ask",
-  "max_turns": 16,
-  "context_budget": 12288
+  "max_turns": 16
 }
 ```
 
@@ -104,7 +105,18 @@ User config file (JSON): `$WHIM_CONFIG`, else `$XDG_CONFIG_HOME/whim/config.json
 
 `custom` covers any other OpenAI-compatible endpoint, hosted or self-hosted. Every preset goes through the same agent loop, tools, permission policy and context handling. Provider-specific behavior is limited to a few request fields: llama.cpp's `cache_prompt` hint for loopback servers, `cache_control` for Claude models on OpenRouter (both turned off by `--no-cache`), and the field that carries `--effort`. See [Model options](docs/WORKFLOWS.md#model-options-and-failures).
 
-Some built-in defaults still date from the research phase, which used small local models, and are not a recommendation: with no provider set Whim uses the `llamacpp` preset with model name `local`, `context_budget` is 12,288 tokens and `max_tokens` is 1,024. If you don't set `max_tokens`, Whim raises it to 4,096 for the rest of the session after the first reply that gets cut off, and retries that reply; a value you set is never raised. With a larger model, hosted or local, set `-m`, `--context-budget` and `--max-tokens` (or their config keys) to match it.
+### Token limits
+
+You normally don't set these. When a session starts, Whim asks the server for its context window (llama.cpp, Ollama, LM Studio, vLLM, OpenRouter, and services that list it under `/models`). The reply limit is a quarter of the window, between 1,024 and 8,192 tokens, and history is compacted to fit what is left. A reply that gets cut off is retried with up to twice that limit, or more on a large window, never over 32,768.
+
+| Window not reported | `context_budget` | `max_tokens` |
+|---|---|---|
+| Server on this machine | 12,288 | 3,072 |
+| Hosted, including OpenAI and ChatGPT plans | 128,000 | 8,192 |
+
+`--context-budget`, `--max-tokens` and their config keys override this, and a `max_tokens` you set is never raised. If a model refuses a reply limit as too large, Whim lowers it. A prompt rejected as too long makes Whim compact and lower its budget.
+
+Ollama cuts off a prompt that does not fit without saying so, and often loads models with a 4,096-token window. Whim loads the model to read the real number, and warns when it is small; set `OLLAMA_CONTEXT_LENGTH` for the Ollama server to raise it.
 
 API keys are read only from environment variables (`--api-key-env VAR`, `WHIM_API_KEY`, or the preset's own variable). They are never stored in the config file and never accepted on the command line. A preset's variable is only used for that preset's exact origin: `--provider openai --base-url https://other.example/v1` does **not** send `OPENAI_API_KEY`, and it is never sent to a local server. Any key is refused over plain `http://` to a non-loopback host unless you pass `--allow-insecure-http`.
 

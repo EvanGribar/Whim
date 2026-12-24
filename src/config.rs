@@ -128,7 +128,10 @@ pub struct Settings {
     pub api_key_env: Option<String>,
     pub api_key: Option<Secret>,
     pub temperature: f64,
+    /// True when a provider or base URL was configured.
+    pub provider_explicit: bool,
     pub max_tokens: u32,
+    pub max_tokens_explicit: bool,
     /// Limit for retrying a cut-off reply. `None` when the user set `max_tokens`.
     pub raised_max_tokens: Option<u32>,
     pub seed: Option<i64>,
@@ -138,6 +141,9 @@ pub struct Settings {
     pub write: Mode,
     pub max_turns: u32,
     pub context_budget: usize,
+    pub context_budget_explicit: bool,
+    /// Set once the server has been asked for its limits.
+    pub limits_checked: bool,
     pub allow_insecure_http: bool,
     pub test_commands: Vec<String>,
     pub allow_commands: Vec<String>,
@@ -174,15 +180,19 @@ impl Default for Settings {
             api_key_env: None,
             api_key: None,
             temperature: 0.0,
-            max_tokens: 1024,
-            raised_max_tokens: Some(4096),
+            provider_explicit: false,
+            max_tokens: 3072,
+            max_tokens_explicit: false,
+            raised_max_tokens: Some(6144),
             seed: Some(0),
             cache_prompt: true,
             stream: true,
             exec: Mode::Ask,
             write: Mode::Allow,
             max_turns: 16,
-            context_budget: 12_288,
+            context_budget: LOCAL_CONTEXT,
+            context_budget_explicit: false,
+            limits_checked: false,
             test_commands: Vec::new(),
             allow_commands: Vec::new(),
             deny_commands: Vec::new(),
@@ -230,6 +240,46 @@ impl Settings {
             ));
         }
         Ok(())
+    }
+}
+
+/// Assumed window of a local server that does not report one. Some cut off a
+/// longer prompt without saying so, so this stays small.
+const LOCAL_CONTEXT: usize = 12_288;
+/// Assumed window of a hosted service that does not report one. A smaller real
+/// window rejects the prompt, and the agent then lowers its budget.
+const HOSTED_CONTEXT: usize = 128_000;
+/// A larger window is left partly unused: every request resends the history.
+const MAX_CONTEXT_BUDGET: usize = 200_000;
+
+impl Settings {
+    /// Set whichever limits the user did not, from the server's context window
+    /// and output limit where those are known.
+    pub fn fit_limits(&mut self, window: Option<usize>, max_output: Option<u32>) {
+        let assumed = if is_loopback_url(&self.base_url) {
+            LOCAL_CONTEXT
+        } else {
+            HOSTED_CONTEXT
+        };
+        let size = window.unwrap_or(if self.context_budget_explicit {
+            self.context_budget
+        } else {
+            assumed
+        });
+        if !self.max_tokens_explicit {
+            let cap = max_output.unwrap_or(u32::MAX);
+            let tokens = |n: usize| n.min(u32::MAX as usize) as u32;
+            self.max_tokens = tokens((size / 4).clamp(1024, 8192)).min(cap);
+            let raised = tokens((size / 2).min(32_768)).min(cap);
+            self.raised_max_tokens = (raised > self.max_tokens).then_some(raised);
+        }
+        if !self.context_budget_explicit {
+            self.context_budget = match window {
+                // Leave room in the window for the reply.
+                Some(w) => (w - (self.max_tokens as usize).min(w / 2)).min(MAX_CONTEXT_BUDGET),
+                None => assumed,
+            };
+        }
     }
 }
 
@@ -316,6 +366,7 @@ pub fn resolve(
         .clone()
         .or_else(|| env("WHIM_BASE_URL"))
         .or(f.base_url.clone());
+    s.provider_explicit = provider.is_some() || explicit_url.is_some();
     let mut preset_key_env = None;
     match provider.as_deref() {
         Some("custom") => {
@@ -413,6 +464,7 @@ pub fn resolve(
     s.temperature = o.temperature.or(f.temperature).unwrap_or(s.temperature);
     if let Some(n) = o.max_tokens.or(f.max_tokens) {
         s.max_tokens = n;
+        s.max_tokens_explicit = true;
         s.raised_max_tokens = None;
     }
     s.seed = o.seed.or(f.seed).or(s.seed);
@@ -424,10 +476,11 @@ pub fn resolve(
     };
     s.retries = o.retries.or(f.retries).unwrap_or(s.retries).min(10);
     s.max_turns = o.max_turns.or(f.max_turns).unwrap_or(s.max_turns);
-    s.context_budget = o
-        .context_budget
-        .or(f.context_budget)
-        .unwrap_or(s.context_budget);
+    if let Some(n) = o.context_budget.or(f.context_budget) {
+        s.context_budget = n;
+        s.context_budget_explicit = true;
+    }
+    s.fit_limits(None, None);
     s.test_commands = f.test_commands.clone().unwrap_or_default();
     s.test_commands.extend(o.test_commands.iter().cloned());
     s.allow_commands = f.allow_commands.clone().unwrap_or_default();
@@ -502,7 +555,7 @@ mod tests {
             let s = resolve(f, None, &|_| None, &o).unwrap();
             (s.max_tokens, s.raised_max_tokens)
         };
-        assert_eq!(get(None, Overrides::default()), (1024, Some(4096)));
+        assert_eq!(get(None, Overrides::default()), (3072, Some(6144)));
         let flag = Overrides {
             max_tokens: Some(1024),
             ..Default::default()
