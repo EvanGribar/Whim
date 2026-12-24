@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Compact coding agent runtime for hosted and local models"
+license = "Apache-2.0"
 publish = false
 
 [dependencies]

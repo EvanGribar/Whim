@@ -282,4 +282,4 @@ Tests use a scripted provider and in-process HTTP servers; they never run infere
 - Winning benchmarks by truncation, skipped verification or unsafe permissions.
 - Claiming improvements that have not been measured on matched workloads.
 
-**License:** none selected yet. This repository does not grant an open-source license; one must be chosen before accepting outside contributions or publishing a release.
+**License:** [Apache 2.0](LICENSE).
