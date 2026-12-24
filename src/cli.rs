@@ -8,23 +8,21 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::agent::{
-    Agent, AgentConfig, AgentResult, SYSTEM_PROMPT, Status, UiEvent, valid_session_id,
-};
+use crate::agent::{Agent, AgentResult, SYSTEM_PROMPT, Status, UiEvent, valid_session_id};
 use crate::command_rules::{CommandRules, parse_rule};
 use crate::compat::parse_effort;
 use crate::config::{self, Overrides, PRESETS, Settings};
-use crate::context::{ContextBudget, estimate_schema_tokens, estimate_tokens};
+use crate::context::{estimate_schema_tokens, estimate_tokens};
 use crate::diff::{Diff, LineKind, diff};
 use crate::events::{load_events, summarize};
 use crate::fileio;
+use crate::host::{self, load_instructions};
 use crate::image::Image;
 use crate::input::{Input, LineInput};
-use crate::instructions::{self, Instructions};
 use crate::jobs::{self, JobState};
 use crate::mcp;
-use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
-use crate::provider::{OpenAiConfig, OpenAiProvider, Progress};
+use crate::permissions::{Approval, Capability, Mode};
+use crate::provider::Progress;
 use crate::redact::Redactor;
 use crate::text;
 use crate::tools::{ToolOutput, default_registry, is_background, preview_edit};
@@ -441,7 +439,7 @@ fn verification_line(style: &Style, v: &Verification) -> Option<String> {
     })
 }
 
-fn tool_summary(name: &str, args: &Value) -> String {
+pub(crate) fn tool_summary(name: &str, args: &Value) -> String {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     let line = match name {
         "read" => {
@@ -510,7 +508,7 @@ fn render_diff(style: &Style, d: &Diff, max: usize) -> String {
 }
 
 /// What an `edit` or `write` waiting for approval would change.
-fn proposed_diff(ws: &Workspace, tool: &str, args: &Value) -> Option<Diff> {
+pub(crate) fn proposed_diff(ws: &Workspace, tool: &str, args: &Value) -> Option<Diff> {
     let s = |k: &str| args.get(k).and_then(Value::as_str);
     let real = ws.resolve(s("path")?).ok()?;
     let current = fileio::display_text(ws, &real, 1024 * 1024);
@@ -525,7 +523,7 @@ fn proposed_diff(ws: &Workspace, tool: &str, args: &Value) -> Option<Diff> {
     }
 }
 
-fn result_summary(out: &ToolOutput) -> String {
+pub(crate) fn result_summary(out: &ToolOutput) -> String {
     let first = text::printable(out.text.lines().next().unwrap_or(""));
     let first = first.as_ref();
     let lines = out.text.lines().count();
@@ -667,42 +665,23 @@ fn build_agent(
     interactive_ui: bool,
 ) -> Result<Agent, String> {
     let workspace = cli.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
-    let provider = OpenAiProvider::new(OpenAiConfig {
-        base_url: s.base_url.clone(),
-        model: s.model.clone(),
-        api_key: s.api_key.clone(),
-        allow_insecure_http: s.allow_insecure_http,
-        temperature: s.temperature,
-        max_tokens: s.max_tokens,
-        raised_max_tokens: s.raised_max_tokens,
-        seed: s.seed,
-        cache_prompt: s.cache_prompt,
-        stream: s.stream,
-        effort: s.effort.clone(),
-        retries: s.retries,
-        ..Default::default()
-    });
-    let mut perms = PermissionPolicy::new(s.exec, s.write)
-        .with_rules(CommandRules::new(&s.allow_commands, &s.deny_commands)?);
-    perms.mcp = s.mcp;
-    if !s.mcp_forced {
-        for server in &s.mcp_servers {
-            if let Some(m) = server.permission {
-                perms.mcp_servers.insert(server.name.clone(), m);
-            }
-        }
-    }
     // Set when an approval question already showed the diff of the next change.
     let previewed = Arc::new(AtomicBool::new(false));
+    // Read before the session exists, so a wrong path leaves nothing behind.
+    let images = cli
+        .images
+        .iter()
+        .map(|p| Image::load(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (mut agent, instructions) = host::assemble(&workspace, s, resume, !cli.no_persist)?;
     if approver_available() {
-        let rules = perms.shared_rules();
-        perms = perms.with_approver(tty_approver(
+        let approver = tty_approver(
             Workspace::new(&workspace).ok(),
-            rules,
+            agent.permissions.shared_rules(),
             previewed.clone(),
-        ));
+        );
+        agent.permissions.approver = Some(approver);
     }
-    let instructions = load_instructions(&workspace, s);
     if interactive_ui && !instructions.is_empty() {
         let style = Style::new();
         eprintln!(
@@ -715,33 +694,6 @@ fn build_agent(
             eprintln!("note: instruction file {path} not loaded: {why}");
         }
     }
-    let config = AgentConfig {
-        system_prompt: instructions.apply(SYSTEM_PROMPT),
-        max_turns: s.max_turns,
-        budget: ContextBudget {
-            max_tokens: s.context_budget,
-            ..Default::default()
-        },
-        persist: !cli.no_persist,
-        test_commands: s.test_commands.clone(),
-        reasoning_answer: s.reasoning_answer,
-        answer_format_retry: s.answer_format_retry,
-        verify_nudge: s.verify_nudge,
-        syntax_check: s.syntax_check,
-        ..Default::default()
-    };
-    // Read before the session exists, so a wrong path leaves nothing behind.
-    let images = cli
-        .images
-        .iter()
-        .map(|p| Image::load(p))
-        .collect::<Result<Vec<_>, _>>()?;
-    let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
-    let mut agent = match resume {
-        Some(id) => Agent::resume(&workspace, Box::new(provider), config, perms, redactor, id),
-        None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),
-    }
-    .map_err(|e| format!("cannot start session in {}: {e}", workspace.display()))?;
     if let Some(cmd) = &cli.until {
         set_until(&mut agent, cmd)?;
     }
@@ -841,8 +793,7 @@ fn set_until(agent: &mut Agent, cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Start the configured MCP servers and register their tools. A server that
-/// fails to start is reported and skipped; the session still runs.
+/// Start the configured MCP servers, saying how each went.
 fn start_mcp(agent: &mut Agent, s: &Settings) {
     let style = Style::new();
     let effective = |cfg: &mcp::config::McpServerConfig| {
@@ -852,80 +803,33 @@ fn start_mcp(agent: &mut Agent, s: &Settings) {
             cfg.permission.unwrap_or(s.mcp)
         }
     };
-    let mut immediate = Vec::new();
-    for cfg in &s.mcp_servers {
-        if !cfg.defer {
-            immediate.push(cfg.clone());
-        } else if effective(cfg) != Mode::Deny {
-            agent.defer_mcp(cfg.clone());
-        }
-    }
-    for report in mcp::start_cancellable(immediate, agent.workspace().root(), None) {
-        let ms = report.elapsed.as_millis() as u64;
-        match report.result {
-            Ok(c) => {
-                let rejected = agent.add_external_tools(c.specs());
-                let count = c.tools.len() - rejected.len();
-                agent.log_event(
-                    "mcp_server",
-                    json!({"server": report.name, "ok": true, "protocol": c.protocol, "tools": count, "ms": ms,
-                           "skipped": c.skipped.len() + rejected.len()}),
-                );
+    for start in host::connect_mcp(agent, s) {
+        match start.result {
+            Ok((protocol, count, skipped)) => {
                 eprintln!(
                     "{}",
                     style.dim(&format!(
-                        "mcp {}: {count} tool(s), protocol {} ({ms} ms)",
-                        report.name, c.protocol
+                        "mcp {}: {count} tool(s), protocol {protocol} ({} ms)",
+                        start.name, start.ms
                     ))
                 );
-                for (name, why) in &c.skipped {
+                for line in skipped {
                     eprintln!(
                         "{}",
-                        style.yellow(&format!("mcp {}: skipped tool {name}: {why}", report.name))
+                        style.yellow(&format!("mcp {}: skipped tool {line}", start.name))
                     );
                 }
-                for name in rejected {
-                    eprintln!(
-                        "{}",
-                        style.yellow(&format!(
-                            "mcp {}: skipped tool {name}: name already in use",
-                            report.name
-                        ))
-                    );
-                }
-                // Keep the server alive for the session: tools hold it.
-                drop(c.server);
             }
-            Err(e) => {
-                agent.log_event(
-                    "mcp_server",
-                    json!({"server": report.name, "ok": false, "error": e, "ms": ms}),
-                );
-                eprintln!(
-                    "{}",
-                    style.yellow(&format!("mcp {}: not started: {e}", report.name))
-                );
-            }
+            Err(e) => eprintln!(
+                "{}",
+                style.yellow(&format!("mcp {}: not started: {e}", start.name))
+            ),
         }
     }
     if !approver_available() && s.mcp_servers.iter().any(|c| effective(c) == Mode::Ask) {
         eprintln!(
             "note: MCP tools need approval but there is no terminal to ask; they will be refused (use --mcp allow or set \"permission\" per server)"
         );
-    }
-}
-
-/// Instruction files for `workspace`, or none when disabled or the workspace is missing.
-fn load_instructions(workspace: &Path, s: &Settings) -> Instructions {
-    if !s.instructions {
-        return Instructions::default();
-    }
-    match std::fs::canonicalize(workspace) {
-        Ok(root) => instructions::load(
-            &root,
-            instructions::user_file(s.config_path.as_deref()).as_deref(),
-        ),
-        Err(_) => Instructions::default(),
     }
 }
 
@@ -1557,13 +1461,13 @@ fn cmd_undo(cli: &Cli) -> Result<i32, String> {
     Ok(0)
 }
 
-struct SessionInfo {
-    id: String,
-    modified: std::time::SystemTime,
+pub(crate) struct SessionInfo {
+    pub(crate) id: String,
+    pub(crate) modified: std::time::SystemTime,
 }
 
 /// Saved sessions that can be resumed, oldest first by last activity.
-fn list_sessions(dir: &Path) -> Vec<SessionInfo> {
+pub(crate) fn list_sessions(dir: &Path) -> Vec<SessionInfo> {
     let mut out: Vec<SessionInfo> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
             .flatten()
