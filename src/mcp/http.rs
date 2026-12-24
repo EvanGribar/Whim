@@ -4,8 +4,8 @@
 //! stream scoped to the request. For `initialize`-era (legacy) servers the
 //! transport also carries the `Mcp-Session-Id` the server assigns and ends the
 //! session with DELETE on close. Each request runs on a worker thread so a
-//! wait can be cancelled promptly; an abandoned worker ends at its next read
-//! or at the read timeout (the same limitation as model requests, issue #4).
+//! wait can be cancelled promptly; a cancelled worker closes its connection and
+//! ends (see `crate::net`).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -161,7 +161,7 @@ impl HttpTransport {
         Self {
             shared: Arc::new(Shared {
                 url: url.to_string(),
-                agent: builder.build().into(),
+                agent: crate::net::agent(builder.build()),
                 auth,
                 state: Mutex::new(State {
                     era: Era::Legacy(None),
@@ -372,6 +372,7 @@ impl Transport for HttpTransport {
         thread::Builder::new()
             .name("whim-mcp-http".into())
             .spawn(move || {
+                crate::net::cancel_on(stop.clone());
                 let r = shared.exchange(id, &msg, &headers, &stop);
                 shared
                     .stops
@@ -528,5 +529,43 @@ mod tests {
         assert_eq!(r.next_event().unwrap().as_deref(), Some("second"));
         assert_eq!(r.next_event().unwrap().as_deref(), Some("tail"));
         assert_eq!(r.next_event().unwrap(), None);
+    }
+
+    #[test]
+    fn a_cancelled_request_closes_its_connection() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (waiting_tx, waiting_rx) = channel();
+        let (closed_tx, closed_rx) = channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .unwrap();
+            waiting_tx.send(()).unwrap();
+            let _ = stream.read(&mut buf);
+            closed_tx.send(Instant::now()).unwrap();
+        });
+
+        let transport = HttpTransport::new(&url, &[], None, Duration::from_secs(60));
+        let pending = transport.start(1, "tools/list", json!({}), &[]).unwrap();
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let cancelled_at = Instant::now();
+        transport.cancel(1, "interrupted");
+        let closed_at = closed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the connection stayed open");
+        assert!(closed_at - cancelled_at < Duration::from_millis(500));
+        drop(pending);
     }
 }

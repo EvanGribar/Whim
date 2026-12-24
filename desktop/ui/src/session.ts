@@ -2,7 +2,7 @@
 import type { Event, FileDiff, Past, Verification } from "./api";
 
 export type Item =
-  | { kind: "said"; text: string }
+  | { kind: "said"; text: string; images: string[] }
   | { kind: "text"; text: string }
   | { kind: "tool"; summary: string; ok?: boolean; result?: string }
   | { kind: "check"; verification: Verification }
@@ -20,19 +20,34 @@ export type Session = {
 
 export const empty: Session = { items: [], changes: {}, approval: null, busy: false, context: 0 };
 
-export type Action = Event | { type: "opened"; history: Past[] } | { type: "answered" };
+export type Action = Event | { type: "opened"; events: Event[] | null; history: Past[] } | { type: "answered" };
 
 const add = (s: Session, item: Item): Session => ({ ...s, items: [...s.items, item] });
 
 export function reduce(s: Session, a: Action): Session {
   switch (a.type) {
     case "opened":
+      // A recorded session is played back as it happened, diffs and checks included.
+      if (a.events) return { ...a.events.reduce(reduce, empty), busy: false, approval: null };
       return {
         ...empty,
-        items: a.history.map((p): Item => (p.type === "tool" ? { kind: "tool", summary: p.summary } : { kind: p.type, text: p.text })),
+        items: a.history.map((p): Item =>
+          p.type === "tool"
+            ? { kind: "tool", summary: p.summary }
+            : p.type === "said"
+              ? { kind: "said", text: p.text, images: p.images }
+              : { kind: "text", text: p.text },
+        ),
       };
     case "started":
-      return add({ ...s, busy: true }, { kind: "said", text: a.task });
+      return add({ ...s, busy: true }, { kind: "said", text: a.task, images: a.images ?? [] });
+    case "compacting":
+      return { ...s, busy: true };
+    case "compacted": {
+      const what = a.note ? `Shortened old steps (${a.note})` : "Summarized the conversation";
+      const text = `${what}: about ${a.tokens_before.toLocaleString()} to ${a.tokens_after.toLocaleString()} tokens.`;
+      return add({ ...s, busy: false, context: a.context_percent }, { kind: "notice", text });
+    }
     case "text": {
       const last = s.items.at(-1);
       return last?.kind === "text"

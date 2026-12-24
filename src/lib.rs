@@ -22,6 +22,7 @@ pub mod loop_guard;
 pub mod mcp;
 pub mod message;
 mod navigation;
+mod net;
 pub mod permissions;
 pub mod process;
 pub mod provider;

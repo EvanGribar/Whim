@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useReducer, useState } from "react";
-import { backend, type Choice, type Mode, type Opened, type SessionEntry, type Setup } from "./api";
+import { backend, type Choice, type Image, type Mode, type Opened, type SessionEntry, type Setup } from "./api";
 import { SetupScreen } from "./screens/Setup";
 import { Task } from "./screens/Task";
 import { empty, reduce } from "./session";
+import { usePreferences } from "./preferences";
 
 export function App() {
   const [setup, setSetup] = useState<Setup | null>(null);
@@ -11,6 +12,7 @@ export function App() {
   const [sessions, setSessions] = useState<SessionEntry[]>([]);
   const [current, setCurrent] = useState("");
   const [mode, setMode] = useState<Mode>("ask");
+  const [preferences, setPreferences] = usePreferences(setup);
 
   const fail = useCallback((error: unknown) => dispatch({ type: "error", message: String(error) }), []);
   const refresh = useCallback(() => backend.listSessions().then(setSessions, fail), [fail]);
@@ -18,7 +20,7 @@ export function App() {
     (opened: Opened) => {
       setCurrent(opened.session_id);
       // The demo sends its events after this, so nothing is lost by resetting.
-      dispatch({ type: "opened", history: opened.history });
+      dispatch({ type: "opened", events: opened.events, history: opened.history });
       setScreen("task");
       refresh();
     },
@@ -82,15 +84,28 @@ export function App() {
         // A session with nothing said yet has no transcript to resume.
         open(session.items.length ? current : null, next);
       }}
-      onSend={(text) => {
-        if (session.approval) {
-          const { id } = session.approval;
-          dispatch({ type: "answered" });
-          backend.answer(id, "deny", text).catch(fail);
-        } else {
-          backend.send(text).catch(fail);
+      preferences={preferences}
+      onPreferences={setPreferences}
+      onSend={async (text: string, images: Image[]) => {
+        const { effort, check } = preferences;
+        const command = /^\/compact(\s|$)/.test(text.trim());
+        try {
+          if (session.approval) {
+            const { id } = session.approval;
+            dispatch({ type: "answered" });
+            await backend.answer(id, "deny", text);
+          } else if (command) {
+            await backend.compact(text.trim().slice("/compact".length).trim() || null, effort);
+          } else {
+            await backend.send(text, { images, effort, check: check.trim() || null });
+          }
+          return true;
+        } catch (error) {
+          fail(error);
+          return false;
         }
       }}
+      onCompact={() => backend.compact(null, preferences.effort).catch(fail)}
       onAnswer={(choice: Choice) => {
         if (!session.approval) return;
         const { id } = session.approval;

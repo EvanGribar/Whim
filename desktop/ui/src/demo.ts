@@ -41,7 +41,7 @@ const test: FileDiff = {
 };
 
 const script: Event[] = [
-  { type: "started", task: "Invoice totals are a cent off when a discount applies. Find out why and fix it." },
+  { type: "started", task: "Invoice totals are a cent off when a discount applies. Find out why and fix it.", images: [] },
   { type: "tool_start", name: "read", summary: "read src/invoice.rs" },
   { type: "tool_end", name: "read", ok: true, summary: "ok · 51 line(s)" },
   { type: "text", delta: "Each line was rounded after the discount, so the rounding error added up. `total()` now adds exact amounts and rounds once." },
@@ -58,7 +58,7 @@ const script: Event[] = [
     context_percent: 34,
     verification: { status: "verified", reason: "cargo test passed after the last edit", test_command: "cargo test" },
   },
-  { type: "started", task: "Add a regression test for the three-line case." },
+  { type: "started", task: "Add a regression test for the three-line case.", images: [] },
   { type: "tool_start", name: "edit", summary: "edit tests/invoice.rs" },
   { type: "file_changed", path: "tests/invoice.rs", created: false, diff: test },
   { type: "tool_end", name: "edit", ok: true, summary: "ok" },
@@ -70,10 +70,10 @@ const setup = { provider: "openrouter", base_url: null, model: "qwen/qwen3-coder
 
 export const demo: Backend = {
   getSetup: async () => (new URLSearchParams(location.search).get("screen") === "setup" ? null : setup),
-  connect: async () => ({ session_id: "demo", history: [] }),
+  connect: async () => ({ session_id: "demo", events: null, history: [] }),
   openSession: async (_mode, id) => {
     if (id === null) setTimeout(() => script.forEach(emit));
-    return { session_id: "demo", history: [] };
+    return { session_id: "demo", events: null, history: [] };
   },
   listSessions: async () => {
     const now = Date.now() / 1000;
@@ -83,7 +83,18 @@ export const demo: Backend = {
       { id: "c", title: "Explain the sync retry logic", modified: now - 90000 },
     ];
   },
-  send: async (task) => emit({ type: "started", task }),
+  send: async (task, { images }) => emit({ type: "started", task, images: images.map((i) => i.name) }),
+  compact: async () => {
+    emit({ type: "compacting" });
+    setTimeout(() => emit({ type: "compacted", tokens_before: 4200, tokens_after: 900, context_percent: 8, note: null }), 600);
+  },
+  chatgptAccount: async () => null,
+  chatgptLogin: async (onLink) => {
+    onLink("https://auth.openai.com/authorize?demo");
+    await new Promise((r) => setTimeout(r, 1500));
+    return "maya@example.com";
+  },
+  chatgptLogout: async () => {},
   answer: async (_id, choice) => {
     emit({ type: "tool_start", name: "exec", summary: "$ cargo test --test invoice" });
     emit({ type: "tool_end", name: "exec", ok: choice !== "deny", summary: choice === "deny" ? "denied" : "ok" });

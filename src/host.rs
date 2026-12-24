@@ -4,6 +4,8 @@
 //! The terminal client and the desktop app both build their agent with
 //! [`assemble`], so they share the permission rules and everything else.
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -19,11 +21,13 @@ use crate::config::Settings;
 use crate::context::ContextBudget;
 use crate::diff::{Diff, LineKind};
 use crate::events::load_events;
+use crate::image::{Image, MAX_IMAGES};
 use crate::instructions::{self, Instructions};
 use crate::mcp;
 use crate::message::Role;
 use crate::permissions::{Approval, Approver, Capability, Mode, PermissionPolicy};
 use crate::provider::{Api, OpenAiConfig, OpenAiProvider, TokenSource};
+use crate::redact::Redactor;
 use crate::text;
 use crate::workspace::Workspace;
 
@@ -222,6 +226,8 @@ pub enum Event {
     /// A task was accepted and the agent is working on it.
     Started {
         task: String,
+        /// Names of the images sent with it.
+        images: Vec<String>,
     },
     /// Streamed answer text.
     Text {
@@ -265,6 +271,15 @@ pub enum Event {
         verification: crate::verify::Verification,
         context_percent: u8,
     },
+    /// The conversation is being summarized; [`Event::Compacted`] follows.
+    Compacting,
+    Compacted {
+        tokens_before: usize,
+        tokens_after: usize,
+        context_percent: u8,
+        /// Why there is no summary, when old steps were shortened instead.
+        note: Option<String>,
+    },
     Undone {
         restored: Vec<String>,
         removed: Vec<String>,
@@ -296,8 +311,91 @@ struct Pending {
 }
 
 enum Command {
-    Run(String),
+    Run(String, Vec<Image>),
+    Compact(Option<String>),
+    Effort(Option<String>),
+    Check(Option<String>),
     Undo,
+}
+
+/// A deny rule wins even over the person's own check command.
+pub(crate) fn check_allowed(rules: &CommandRules, command: &str) -> Result<(), String> {
+    match rules.denied(command) {
+        Some(rule) => Err(format!("the check matches the denied command `{rule}`")),
+        None => Ok(()),
+    }
+}
+
+/// What the front end was shown, kept next to the session so that reopening it
+/// brings back diffs and check results, which the transcript does not hold.
+const VIEW_LOG: &str = "view.jsonl";
+const MAX_VIEW_BYTES: u64 = 32 * 1024 * 1024;
+
+struct ViewLog {
+    path: PathBuf,
+    redactor: Redactor,
+    /// Streamed text not written yet, so a reply is one line and not hundreds.
+    text: String,
+}
+
+impl ViewLog {
+    fn record(&mut self, event: &Event) {
+        match event {
+            Event::Text { delta } => self.text.push_str(delta),
+            // Only matters while it is happening.
+            Event::Generating | Event::Approval { .. } | Event::Compacting => {}
+            _ => {
+                if !self.text.is_empty() {
+                    let delta = std::mem::take(&mut self.text);
+                    self.write(&Event::Text { delta });
+                }
+                self.write(event);
+            }
+        }
+    }
+
+    /// A failure only costs the replay, so it is not reported.
+    fn write(&self, event: &Event) {
+        // Never follow a link that a repository may have shipped.
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| !m.is_file()) {
+            return;
+        }
+        let Ok(value) = serde_json::to_value(event) else {
+            return;
+        };
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        if let Ok(mut file) = options.open(&self.path) {
+            let _ = file.write_all(format!("{}\n", self.redactor.value(&value)).as_bytes());
+        }
+    }
+}
+
+/// The events of a saved session as they were shown, or `None` when the record
+/// is missing or the session has since been used without it (from the terminal,
+/// say). [`history`] is the fallback.
+pub fn replay(workspace: &Path, session_id: &str) -> Option<Vec<Value>> {
+    if session_id.is_empty()
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let dir = workspace.join(".whim").join("sessions").join(session_id);
+    let path = dir.join(VIEW_LOG);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_VIEW_BYTES {
+        return None;
+    }
+    let shown = load_events(&path).ok()?;
+    let logged = load_events(&dir.join("events.jsonl")).ok()?;
+    let count = |events: &[Value], kind: &str| events.iter().filter(|e| e["type"] == kind).count();
+    (count(&shown, "started") == count(&logged, "task")
+        && count(&shown, "undone") == count(&logged, "undo"))
+    .then_some(shown)
 }
 
 /// Recover the data from a poisoned lock: every value here stays valid.
@@ -311,6 +409,7 @@ pub struct Host {
     pending: Arc<Mutex<Option<Pending>>>,
     cancel: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
+    rules: Arc<Mutex<CommandRules>>,
     session_id: String,
 }
 
@@ -380,10 +479,24 @@ impl Host {
         let cancel = agent.cancel_handle();
         let busy = Arc::new(AtomicBool::new(false));
         let session_id = agent.session_id().to_string();
+        let rules = agent.permissions.shared_rules();
+        let log = agent.session_dir().map(|dir| {
+            Mutex::new(ViewLog {
+                path: dir.join(VIEW_LOG),
+                redactor: agent.redactor(),
+                text: String::new(),
+            })
+        });
+        let sink: Sink = Arc::new(move |event: Event| {
+            if let Some(log) = &log {
+                lock(log).record(&event);
+            }
+            sink(event);
+        });
 
         agent.permissions.approver = Some(approver(
             Workspace::new(agent.workspace().root()).ok(),
-            agent.permissions.shared_rules(),
+            rules.clone(),
             pending.clone(),
             cancel.clone(),
             sink.clone(),
@@ -417,23 +530,69 @@ impl Host {
         }));
 
         let working = busy.clone();
+        let percent = |agent: &Agent| {
+            let usage = agent.context_usage();
+            (usage.estimated_tokens * 100 / usage.budget_tokens.max(1)).min(100) as u8
+        };
         std::thread::spawn(move || {
             // Ends when the `Host` is dropped, which also drops the agent and
             // stops its background commands.
             for command in inbox {
                 match command {
-                    Command::Run(task) => {
-                        sink(Event::Started { task: task.clone() });
+                    Command::Run(task, images) => {
+                        let names = images.iter().map(|i| i.name.clone()).collect();
+                        if let Err(message) = images
+                            .into_iter()
+                            .try_for_each(|image| agent.attach_image(image))
+                        {
+                            working.store(false, Ordering::SeqCst);
+                            sink(Event::Error { message });
+                            continue;
+                        }
+                        sink(Event::Started {
+                            task: task.clone(),
+                            images: names,
+                        });
                         let r = agent.run(&task);
-                        let usage = agent.context_usage();
-                        let percent = usage.estimated_tokens * 100 / usage.budget_tokens.max(1);
+                        let context_percent = percent(&agent);
                         working.store(false, Ordering::SeqCst);
                         sink(Event::Done {
                             status: r.status.as_str().into(),
                             stop_reason: r.stop_reason,
                             final_answer: r.final_answer,
                             verification: r.verification,
-                            context_percent: percent.min(100) as u8,
+                            context_percent,
+                        });
+                    }
+                    Command::Effort(effort) => {
+                        agent.set_effort(effort.as_deref());
+                    }
+                    Command::Check(check) => agent.config.until = check,
+                    Command::Compact(focus) => {
+                        sink(Event::Compacting);
+                        // Without a summary, shorten old steps, which needs no model.
+                        let done = match agent.summarize_history(focus.as_deref()) {
+                            Ok(report) => Ok((report, None)),
+                            Err(e) if e.ends_with("interrupted") => Err(e),
+                            Err(e) => {
+                                let report = agent.compact_now();
+                                if report.changed() {
+                                    Ok((report, Some(e)))
+                                } else {
+                                    Err(e)
+                                }
+                            }
+                        };
+                        let context_percent = percent(&agent);
+                        working.store(false, Ordering::SeqCst);
+                        sink(match done {
+                            Ok((report, note)) => Event::Compacted {
+                                tokens_before: report.tokens_before,
+                                tokens_after: report.tokens_after,
+                                context_percent,
+                                note,
+                            },
+                            Err(message) => Event::Error { message },
                         });
                     }
                     Command::Undo => {
@@ -458,6 +617,7 @@ impl Host {
             pending,
             cancel,
             busy,
+            rules,
             session_id,
         }
     }
@@ -474,16 +634,51 @@ impl Host {
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err("a task is already running".into());
         }
-        self.commands
-            .send(command)
-            .map_err(|_| "the agent thread has stopped".into())
+        self.queue(command)
     }
 
     pub fn run(&self, task: &str) -> Result<(), String> {
+        self.run_with(task, Vec::new())
+    }
+
+    /// Run `task` with images attached to it.
+    pub fn run_with(&self, task: &str, images: Vec<Image>) -> Result<(), String> {
         if task.trim().is_empty() {
             return Err("the task is empty".into());
         }
-        self.send(Command::Run(task.to_string()))
+        if images.len() > MAX_IMAGES {
+            return Err(format!("at most {MAX_IMAGES} images can be sent at once"));
+        }
+        self.send(Command::Run(task.to_string(), images))
+    }
+
+    /// Replace the conversation with a model-written summary.
+    pub fn compact(&self, focus: Option<&str>) -> Result<(), String> {
+        let focus = focus.map(str::trim).filter(|f| !f.is_empty());
+        self.send(Command::Compact(focus.map(str::to_string)))
+    }
+
+    /// Reasoning effort from the next task on; `None` leaves it to the model.
+    pub fn set_effort(&self, effort: Option<&str>) -> Result<(), String> {
+        let effort = effort.map(crate::compat::parse_effort).transpose()?;
+        self.queue(Command::Effort(effort))
+    }
+
+    /// A command to run after each task from now on, until it passes. Like
+    /// `--until` in the terminal, it is the person's own command and needs no
+    /// approval.
+    pub fn set_check(&self, command: Option<&str>) -> Result<(), String> {
+        let command = command.map(str::trim).filter(|c| !c.is_empty());
+        if let Some(command) = command {
+            check_allowed(&lock(&self.rules), command)?;
+        }
+        self.queue(Command::Check(command.map(str::to_string)))
+    }
+
+    fn queue(&self, command: Command) -> Result<(), String> {
+        self.commands
+            .send(command)
+            .map_err(|_| "the agent thread has stopped".into())
     }
 
     /// Revert the file changes of the last task that made any.
@@ -572,7 +767,7 @@ pub fn sessions(workspace: &Path) -> Vec<SessionEntry> {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Past {
-    Said { text: String },
+    Said { text: String, images: Vec<String> },
     Text { text: String },
     Tool { summary: String },
 }
@@ -591,7 +786,8 @@ pub fn history(agent: &Agent) -> Vec<Past> {
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 if !said.is_empty() {
-                    out.push(Past::Said { text: said });
+                    let images = m.images.iter().map(|i| i.name.clone()).collect();
+                    out.push(Past::Said { text: said, images });
                 }
             }
             Role::Assistant => {

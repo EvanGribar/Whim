@@ -659,6 +659,15 @@ impl Agent {
         Ok(())
     }
 
+    /// Where this session is saved, unless persistence is off.
+    pub(crate) fn session_dir(&self) -> Option<&Path> {
+        self.session_dir.as_deref()
+    }
+
+    pub(crate) fn redactor(&self) -> Redactor {
+        self.redactor.clone()
+    }
+
     /// Change the model's reasoning effort from the next request on.
     pub fn set_effort(&mut self, effort: Option<&str>) -> bool {
         self.provider.set_effort(effort)

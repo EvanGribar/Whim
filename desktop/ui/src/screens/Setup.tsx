@@ -79,7 +79,7 @@ function Pick({ items, value, label, onChange }: { items: Record<string, string>
   );
 }
 
-const HOSTED = { openrouter: "OpenRouter", openai: "OpenAI", custom: "Custom endpoint" };
+const HOSTED = { openrouter: "OpenRouter", openai: "OpenAI", chatgpt: "ChatGPT plan", custom: "Custom endpoint" };
 const LOCAL: Record<string, string> = { ollama: "Ollama", lmstudio: "LM Studio", llamacpp: "llama.cpp", vllm: "vLLM" };
 
 export function SetupScreen({ saved, onDone, onBack }: { saved: Setup | null; onDone: (setup: Setup, opened: Opened) => void; onBack?: () => void }) {
@@ -96,6 +96,26 @@ export function SetupScreen({ saved, onDone, onBack }: { saved: Setup | null; on
   const [models, setModels] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [account, setAccount] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [link, setLink] = useState("");
+
+  useEffect(() => {
+    backend.chatgptAccount().then(setAccount, () => {});
+  }, []);
+
+  const signIn = async () => {
+    setSigningIn(true);
+    setError("");
+    setLink("");
+    try {
+      setAccount(await backend.chatgptLogin(setLink));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSigningIn(false);
+    }
+  };
 
   useEffect(() => {
     backend.detectLocal().then((found) => {
@@ -106,6 +126,7 @@ export function SetupScreen({ saved, onDone, onBack }: { saved: Setup | null; on
 
   const provider = where === "local" ? server : hosted;
   const custom = where === "hosted" && hosted === "custom";
+  const plan = where === "hosted" && hosted === "chatgpt";
   const found = running?.find((l) => l.provider === server);
 
   useEffect(() => {
@@ -120,17 +141,17 @@ export function SetupScreen({ saved, onDone, onBack }: { saved: Setup | null; on
       stale = true;
       clearTimeout(timer);
     };
-  }, [where, hosted, custom, url, key]);
+  }, [where, hosted, custom, url, key, account]);
 
   const offered = where === "local" ? (found?.models ?? []) : models;
-  const ready = !busy && provider !== "" && model.trim() !== "" && folder !== "" && (!custom || url.trim() !== "");
+  const ready = !busy && provider !== "" && model.trim() !== "" && folder !== "" && (!custom || url.trim() !== "") && (!plan || account !== null);
 
   const start = async () => {
     setBusy(true);
     setError("");
     const chosen: Setup = { provider, base_url: custom ? url.trim() : null, model: model.trim(), folder };
     try {
-      onDone(chosen, await backend.connect(chosen, where === "hosted" ? key || null : null));
+      onDone(chosen, await backend.connect(chosen, where === "hosted" && !plan ? key || null : null));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -152,7 +173,7 @@ export function SetupScreen({ saved, onDone, onBack }: { saved: Setup | null; on
           <h1 className="mt-5 mb-8 text-center text-[26px] leading-8 font-semibold tracking-[-0.02em]">Where should your model run?</h1>
           <div role="radiogroup" aria-label="Where the model runs" className="grid grid-cols-2 gap-3">
             <Card kind="local" picked={where} onPick={(w) => { setModel(""); setWhere(w); }} title="On this PC" note={running?.length ? `${LOCAL[running[0].provider]} found` : ""} />
-            <Card kind="hosted" picked={where} onPick={(w) => { setModel(""); setWhere(w); }} title="Hosted API" note="Bring a key" />
+            <Card kind="hosted" picked={where} onPick={(w) => { setModel(""); setWhere(w); }} title="Hosted API" note="Key or ChatGPT" />
           </div>
           <div className="mt-3 flex flex-col gap-2 rounded-2xl bg-muted p-4">
             {where === "hosted" ? (
@@ -163,6 +184,22 @@ export function SetupScreen({ saved, onDone, onBack }: { saved: Setup | null; on
                     <InputGroup><InputGroupInput aria-label="Address" placeholder="https://example.com/v1" value={url} onChange={(e) => setUrl(e.target.value)} /></InputGroup>
                   </Field>
                 )}
+                {plan ? (
+                  <Field label="Account">
+                    {account !== null ? (
+                      <span className="flex min-h-8 items-center gap-2">
+                        <CheckCircleIcon size={16} weight="fill" className="shrink-0 text-emerald-600" />
+                        <span className="truncate">{account || "Signed in"}</span>
+                        <Button variant="ghost" size="sm" type="button" className="ml-auto" onClick={() => backend.chatgptLogout().then(() => setAccount(null), (e) => setError(String(e)))}>Sign out</Button>
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-2">
+                        <Button variant="outline" type="button" loading={signingIn} onClick={signIn}>Continue with ChatGPT</Button>
+                        {signingIn && link && <Button variant="ghost" size="sm" type="button" onClick={() => navigator.clipboard.writeText(link)}>Copy sign-in link</Button>}
+                      </span>
+                    )}
+                  </Field>
+                ) : (
                 <Field label="API key">
                   <InputGroup>
                     <InputGroupInput type={show ? "text" : "password"} value={key} onChange={(e) => setKey(e.target.value)} aria-label="API key" placeholder={saved?.provider === hosted ? "Saved" : ""} />
@@ -177,6 +214,7 @@ export function SetupScreen({ saved, onDone, onBack }: { saved: Setup | null; on
                     </InputGroupAddon>
                   </InputGroup>
                 </Field>
+                )}
               </>
             ) : (
               <Field label="Server">
