@@ -2001,7 +2001,8 @@ fn front_ends_get_a_diff_for_each_file_change() {
 fn files_changed_by_a_background_command_undo_verification() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("test.sh"), "exit 0\n").unwrap();
-    let run = |background: &str, wait: f64| {
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    let run = |background: &str, last: (&str, serde_json::Value)| {
         let p = ScriptedProvider::new(vec![
             tool_response(vec![
                 call("1", "exec", json!({"cmd": background, "background": true})),
@@ -2011,7 +2012,7 @@ fn files_changed_by_a_background_command_undo_verification() {
                     json!({"path": "a.txt", "content": background}),
                 ),
                 call("3", "exec", json!({"cmd": "sh test.sh"})),
-                call("4", "job", json!({"id": "job1", "wait": wait})),
+                call("4", last.0, last.1),
             ]),
             text_response("done"),
         ]);
@@ -2024,11 +2025,21 @@ fn files_changed_by_a_background_command_undo_verification() {
         a.run("x").verification
     };
     // A quiet server leaves the test result standing.
-    let v = run("sleep 30", 0.0);
+    let v = run("sleep 30", ("job", json!({"id": "job1"})));
     assert_eq!(v.status, VerificationStatus::Verified, "{}", v.reason);
-    // One that writes a source file after the tests passed does not.
-    let v = run("sleep 1.6; echo x > gen.txt; sleep 30", 2.0);
-    assert_eq!(v.status, VerificationStatus::Unverified);
+
+    // One that writes a source file after the tests passed does not. It writes
+    // only once the call after the tests opens the pipe, so a slow machine
+    // cannot put the file there before they run.
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(dir.path().join(".git/go"))
+        .status();
+    assert!(fifo.unwrap().success());
+    let v = run(
+        "echo x > .git/go; echo x > gen.txt; sleep 30",
+        ("exec", json!({"cmd": "cat .git/go"})),
+    );
+    assert_eq!(v.status, VerificationStatus::Unverified, "{}", v.reason);
     assert!(v.reason.contains("background"), "{}", v.reason);
 }
 
