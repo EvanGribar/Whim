@@ -1,0 +1,6 @@
+tauri/target/
+tauri/out/
+tauri/gen/
+electron/node_modules/
+electron/out/
+electron/app/

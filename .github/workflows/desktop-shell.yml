@@ -1,0 +1,51 @@
+name: desktop-shell
+
+on:
+  pull_request:
+    paths: ["prototypes/desktop-shell/**", ".github/workflows/desktop-shell.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: measure shells (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the screens
+        working-directory: design/desktop
+        run: |
+          npm ci
+          npx vite build
+      - name: Build the Tauri shell
+        working-directory: prototypes/desktop-shell/tauri
+        run: cargo build --release
+      - name: Build the Electron shell
+        working-directory: prototypes/desktop-shell/electron
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          mkdir -p app && cp main.js package.json ../bench/ready.js app/
+          cp -r ../../../design/desktop/dist app/ui
+          npx electron-packager app Whim --platform=win32 --arch=x64 --electron-version=45.8.2 --out=out --asar
+      - name: Measure
+        working-directory: prototypes/desktop-shell
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory tauri/out | Out-Null
+          Copy-Item tauri/target/release/whim-shell-tauri.exe tauri/out/Whim.exe
+          $tauri = ./bench/msix.ps1 -Folder tauri/out -Exe Whim.exe -Out "$env:RUNNER_TEMP/tauri.msix"
+          $electron = ./bench/msix.ps1 -Folder electron/out/Whim-win32-x64 -Exe Whim.exe -Out "$env:RUNNER_TEMP/electron.msix"
+          node bench/measure.mjs tauri tauri/out Whim.exe $tauri
+          node bench/measure.mjs electron electron/out/Whim-win32-x64 Whim.exe $electron
+          $os = (Get-CimInstance Win32_OperatingSystem).Caption
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+          Write-Host "::notice title=desktop-shell machine::$os, $($cpu.NumberOfLogicalProcessors) logical CPUs, $ram GB RAM, GitHub-hosted VM"
