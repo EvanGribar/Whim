@@ -28,5 +28,6 @@ one per server, and are never written to a file.
 - No real model has been run through the app; the test uses a stub server.
 - One task at a time, and the sidebar lists one project's sessions.
 - Images, `/compact`, checking with `--until`, and reasoning effort are not in the app.
+- There is no ChatGPT sign-in in the app; use the terminal client for a ChatGPT plan.
 - A reopened session shows its messages and tool calls, not its diffs or check results.
 - No installer or Store package yet, and the slow first launch is unchecked on a real PC.

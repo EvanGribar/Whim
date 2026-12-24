@@ -1,19 +1,25 @@
 # Whim
 
-**A compact coding agent runtime, written in Rust, that runs on your machine and works with the model provider you choose, hosted or local.**
+**A compact coding agent, written in Rust, that runs on your machine and works with the model provider you choose, hosted or local. It has a terminal client and an early Windows desktop app.**
 
-> Status: **v0.2.0, active engineering** (December 2026). Whim works with any OpenAI-compatible chat-completions endpoint, but it is young: expect rough edges, and read [Limitations](#limitations) before giving it shell access. The Stage 1 ([pilot](evaluation/PILOT.md)), Stage 2 ([report](evaluation/STAGE2.md)), and Stage 3 ([Whim vs. OpenCode](evaluation/s3/README.md)) evaluation reports are preserved verbatim, including negative results.
+> Status: **v0.2.0, active engineering** (December 2026). Whim works with any OpenAI-compatible chat-completions endpoint, or with a ChatGPT plan, but it is young: expect rough edges, and read [Limitations](#limitations) before giving it shell access. The Stage 1 ([pilot](evaluation/PILOT.md)), Stage 2 ([report](evaluation/STAGE2.md)), and Stage 3 ([Whim vs. OpenCode](evaluation/s3/README.md)) evaluation reports are preserved verbatim, including negative results.
 
 Whim runs on your machine and edits code in one workspace directory. The model can be anywhere: a hosted API such as OpenAI or OpenRouter, a local server such as llama.cpp, Ollama, LM Studio or vLLM, or any other OpenAI-compatible endpoint. Whim treats hosted and local providers as equals and does not steer you toward either; pick whichever model does the job. There is no Whim server, account, or telemetry: your prompts go only to the provider you configure.
 
 ## Install
 
-Requires a Rust toolchain (1.88+) and the C compiler Rust already expects on your platform (MSVC Build Tools on Windows, Xcode command-line tools on macOS, gcc or clang on Linux); TLS uses `ring`, so CMake is not needed.
+There is no tagged release yet, so build from source. This requires a Rust toolchain (1.88+) and the C compiler Rust already expects on your platform (MSVC Build Tools on Windows, Xcode command-line tools on macOS, gcc or clang on Linux); TLS uses `ring`, so CMake is not needed.
 
 ```sh
 cargo install --path .          # installs the `whim` binary
 # or: cargo build --release && ./target/release/whim
 ```
+
+## Desktop app (Windows, early)
+
+A window over the same runtime as the terminal client: setup for a local or hosted provider, streamed tasks, approvals with diffs, undo and past sessions. It is not released or signed yet, and no real model has been run through it. See [desktop/README.md](desktop/README.md) for how to build it and what is missing.
+
+![The desktop app showing a task, with demo data](desktop/screens/task.png)
 
 ## Quick start
 
@@ -248,7 +254,7 @@ It is shown after the answer (`verification: unverified (files changed but no te
 - Search skips files over 4 MiB and UTF-16 files; edits are limited to files up to 8 MiB.
 - Token counts in the CLI are estimates (~4 bytes/token, calibrated against server-reported usage once a request has been answered). Compaction keeps the estimate under the budget; it cannot know a server's window in advance, so set `--context-budget` to your model's window minus room for `--max-tokens`, or rely on overflow recovery.
 - Automatic compaction is deterministic and drops detail: the stub or note is all the model sees of an old step unless it reads the stored text back. Model-written summaries only happen on `/compact`. Whether either helps task completion has not been measured.
-- Automated tests use a scripted provider and in-process HTTP servers. No specific provider, hosted or local, has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
+- Automated tests use a scripted provider and in-process HTTP servers. The recorded real-model runs all used a local llama.cpp server on Linux. No hosted provider has been validated end to end yet, and differences in how providers implement streaming and tool calls may surface rough edges.
 - CI runs the full test suite on Linux, Windows and macOS, with Windows-specific tests for process cleanup (Job Object), timeouts, cancellation and quoting; the Unix-specific symlink, FIFO and permission-bit tests do not run on Windows, and Whim has not yet been used day to day on Windows or macOS.
 - If Whim itself is killed with SIGKILL on Unix, its background commands keep running.
 - In the Windows console a multi-line paste is recognised by its speed, which is not covered by an automated test.
@@ -281,12 +287,13 @@ cargo clippy --all-targets
 cargo fmt --check
 ```
 
-Tests use a scripted provider and in-process HTTP servers; they never run inference. CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests on Linux/Windows/macOS, an MSRV check and `cargo audit`. Regression tests for the PR #2 review findings live in `tests/tools.rs`, `tests/agent.rs`, `tests/provider_http.rs` and the module unit tests.
+Tests use a scripted provider and in-process HTTP servers; they never run inference. CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests on Linux/Windows/macOS, an MSRV check, `cargo audit` and the evaluation harness tests. A separate workflow (`desktop.yml`) builds the Windows app and drives it against a stub model server. Regression tests for the PR #2 review findings live in `tests/tools.rs`, `tests/agent.rs`, `tests/provider_http.rs` and the module unit tests.
 
 ## Project documents
 
 - [Security and privacy](docs/SECURITY.md): threat model and the current implementation's guarantees.
-- [Decision log](docs/DECISIONS.md), [Architecture proposal](docs/ARCHITECTURE.md), [Product specification](docs/PRODUCT_SPEC.md), [Roadmap](docs/ROADMAP.md).
+- [On-demand workflows](docs/WORKFLOWS.md), [MCP servers](docs/MCP.md), [Desktop app](desktop/README.md).
+- [Decision log](docs/DECISIONS.md), [Architecture](docs/ARCHITECTURE.md), [Product specification](docs/PRODUCT_SPEC.md), [Roadmap](docs/ROADMAP.md).
 - Research record: [Research synthesis](docs/RESEARCH.md), [Competitive landscape](docs/COMPETITIVE_LANDSCAPE.md), [Evaluation protocol](docs/BENCHMARKS.md), [Sources](docs/REFERENCES.md), [evaluation/](evaluation/README.md).
 
 ## Non-goals

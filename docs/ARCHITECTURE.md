@@ -1,4 +1,36 @@
-# Architecture options and proposal — not an implementation
+# Architecture
+
+## As built
+
+One Rust crate holds the runtime. The terminal client and the Windows app both build their agent with `whim::host::assemble`, so they share permission rules and settings.
+
+```text
+  terminal client (cli, input)        desktop app (desktop/, Tauri + React)
+                      \                 /
+                       host (assemble, events, approvals, cancel, undo)
+                                   |
+                   agent (turn loop, loop guard, verify, context)
+             /                     |                          \
+  provider (chat completions,   tools + permissions       events, sessions,
+  responses, chatgpt)           workspace, process, jobs, checkpoint
+                                mcp, navigation
+```
+
+| Area | Modules in `src/` |
+|---|---|
+| Turn loop and stopping | `agent`, `loop_guard`, `repetition`, `verify`, `answer_format` |
+| Model providers | `provider`, `responses`, `compat`, `chatgpt`, `message` |
+| Context | `context`, `instructions`, `catalog` |
+| Tools and safety | `tools`, `workspace`, `walk`, `fileio`, `process`, `jobs`, `permissions`, `command_rules`, `redact`, `secret`, `syntax`, `diff` |
+| Extensions | `mcp/`, `navigation`, `workflows`, `image` |
+| Sessions | `events`, `checkpoint` |
+| Front ends and settings | `host`, `cli`, `input`, `config` |
+
+Sessions are an append-only JSONL event log plus an atomically written transcript under `.whim/sessions/`. There is no OS sandbox and no plugin API.
+
+## The original proposal
+
+Everything below was written before any code, as research. Parts of it were built differently or not at all.
 
 ## Design principle: rich capabilities, demand-loaded costs
 
@@ -67,7 +99,9 @@ Retry only transient failures using budgeted exponential backoff. Stop on repeat
 
 Out of initial build until evidence. If enabled: explicit task scopes, budgets, immutable/isolated worktrees when writing code, structured merge/review, limited depth and fan-out. Compare cost/success against a single-agent baseline. Spawn no subagent by default simply because one is available.
 
-## Language decision: not yet made
+## Language decision
+
+Decided on 2026-12-19: Rust ([D-008](DECISIONS.md)). The comparison below is the record from before that.
 
 **TypeScript/Node:** fastest initial implementation, strong SDK/ecosystem and accessible debugging; may cost more startup/runtime memory.
 

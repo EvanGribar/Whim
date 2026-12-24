@@ -1,4 +1,6 @@
-# Whim product requirements — proposal (no implementation yet)
+# Whim product requirements
+
+> Written as a proposal before any code, and kept as the description of where Whim is heading. For what works today see the [README](../README.md); for what comes next see the [roadmap](ROADMAP.md).
 
 ## Product promise
 
@@ -29,7 +31,7 @@ A local app that orchestrates AI agents with rich real-world capabilities and **
 | Tools | Shell, filesystem, typed registry | MCP client, skills, plugin API, bounded programmatic orchestration | Browser/desktop tools |
 | Security | Permission scopes, local-only defaults, secret redaction, path checks | OS sandbox integrations, hardened MCP boundaries | Policy verification and red-team suite |
 | Agents | Single competent agent | Bounded subagents, task delegation, shared artifacts | Self-improving agent policies |
-| UX | CLI + headless JSON output | TUI, SDK, optional native app | Distributed operation (out of local-only scope if mandatory) |
+| UX | CLI + headless JSON output | TUI, SDK, desktop app | Distributed operation (out of local-only scope if mandatory) |
 | Diagnostics | Provider usage, latency, tool time, task traces | Trace replay, benchmark exports, regressions | Profile-guided optimization |
 
 This is a **destination map**, not an instruction to implement all capabilities before proving one advantage.
