@@ -268,12 +268,17 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout for gh to read the repository from.
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
+            # release-please leaves a draft, so the updater never sees a
+            # release before its installer and signature are attached.
+            gh release edit "$TAG" --draft=false
           else
             EXTRA_ARGS=()
             if [[ "$TAG" == *-* ]]; then
