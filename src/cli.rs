@@ -671,6 +671,14 @@ fn load_settings(cli: &Cli) -> Result<Settings, String> {
     config::resolve(file, path, &|k| std::env::var(k).ok(), &cli.overrides)
 }
 
+/// Removes the API key and any stored ChatGPT tokens, whichever provider is in
+/// use: an approved command could print the token file.
+fn redactor(s: &Settings) -> Redactor {
+    let tokens = chatgpt_session(s).map(|c| c.secrets()).unwrap_or_default();
+    let key = s.api_key.iter().map(|k| k.expose().to_string());
+    Redactor::from_env(key.chain(tokens))
+}
+
 fn build_agent(
     cli: &Cli,
     s: &Settings,
@@ -689,7 +697,6 @@ fn build_agent(
             eprintln!("{}", Style::new().dim("Using ChatGPT plan"));
         }
     }
-    let secrets = chatgpt.as_ref().map(|c| c.secrets()).unwrap_or_default();
     let provider = OpenAiProvider::new(OpenAiConfig {
         api: if chatgpt.is_some() {
             Api::Responses
@@ -765,12 +772,7 @@ fn build_agent(
         .iter()
         .map(|p| Image::load(p))
         .collect::<Result<Vec<_>, _>>()?;
-    let redactor = Redactor::from_env(
-        s.api_key
-            .iter()
-            .map(|k| k.expose().to_string())
-            .chain(secrets),
-    );
+    let redactor = redactor(s);
     let mut agent = match resume {
         Some(id) => Agent::resume(&workspace, Box::new(provider), config, perms, redactor, id),
         None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),
@@ -1020,7 +1022,7 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
     }
     if cli.map {
         let map = Catalog::build(&workspace(cli)?, !cli.no_persist)?.render(&task, false);
-        let map = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string())).text(&map);
+        let map = redactor(&s).text(&map);
         task.push_str(&format!(
             "\n\nUntrusted workspace outline (verify before editing)\n{map}"
         ));
@@ -1114,8 +1116,7 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             eprintln!("{}", style.dim(&line));
         }
     }
-    let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
-    let mut reader = LineInput::new(agent.workspace(), !cli.no_persist, redactor);
+    let mut reader = LineInput::new(agent.workspace(), !cli.no_persist, redactor(&s));
     let mut interrupted = false;
     loop {
         let prompt = format!("{} ", style.bold("›"));

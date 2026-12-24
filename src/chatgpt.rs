@@ -75,9 +75,20 @@ pub struct Account {
     pub email: String,
 }
 
+/// The credential file, its lock and its temporary copies start with this.
+const AUTH_PREFIX: &str = "chatgpt-auth.";
+
 /// The credential file next to the user config file.
 pub fn auth_path(config_path: &Path) -> PathBuf {
-    config_path.with_file_name("chatgpt-auth.json")
+    config_path.with_file_name(format!("{AUTH_PREFIX}json"))
+}
+
+/// Whether `path` names a credential file, which Whim's file tools never open:
+/// the workspace can contain the config directory, for example a home folder.
+pub(crate) fn is_auth_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with(AUTH_PREFIX))
 }
 
 fn now() -> u64 {
@@ -105,7 +116,10 @@ fn write_store(path: &Path, store: &Stored) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("cannot save {}: {e}", path.display());
     let dir = parent_dir(path);
     fs::create_dir_all(dir).map_err(fail)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(fail)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(AUTH_PREFIX)
+        .tempfile_in(dir)
+        .map_err(fail)?;
     let data = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
     file.write_all(&data).map_err(fail)?;
     file.persist(path).map_err(|e| fail(e.error))?;

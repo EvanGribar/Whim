@@ -10,6 +10,8 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use crate::chatgpt::is_auth_file;
+
 /// Directory names never traversed by search or listings.
 pub const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -141,6 +143,11 @@ impl Workspace {
         }
         if !self.contains(&resolved) {
             return Err(PathError::Escape(raw.to_string()));
+        }
+        if is_auth_file(&resolved) {
+            return Err(PathError::Invalid(format!(
+                "{raw} holds Whim's sign-in tokens"
+            )));
         }
         Ok(resolved)
     }

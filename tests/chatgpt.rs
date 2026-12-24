@@ -352,6 +352,36 @@ fn expired_tokens_are_refreshed_and_a_spent_plan_is_not_retried() {
 }
 
 #[test]
+fn file_tools_never_open_the_token_file() {
+    let (endpoints, state) = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chatgpt-auth.json");
+    sign_in(&endpoints, &path, &state).0.unwrap();
+
+    // A workspace that contains the config directory, such as a home folder.
+    let workspace = whim::workspace::Workspace::new(dir.path()).unwrap();
+    assert!(workspace.resolve("chatgpt-auth.json").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&path, dir.path().join("innocent.txt")).unwrap();
+        assert!(workspace.resolve("innocent.txt").is_err());
+    }
+    let mut found = Vec::new();
+    whim::walk::walk_files(
+        &workspace,
+        workspace.root(),
+        100,
+        None,
+        &mut Default::default(),
+        |file| {
+            found.push(file.rel);
+            true
+        },
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
 fn sign_in_without_plan_permission_saves_no_tokens() {
     let (endpoints, state) = serve();
     state.lock().unwrap().scope = "openid profile email".into();
