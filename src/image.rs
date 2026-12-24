@@ -32,6 +32,15 @@ pub struct Image {
     data: Arc<str>,
 }
 
+fn too_large(name: &dyn std::fmt::Display) -> String {
+    let limit = MAX_IMAGE_BYTES / 1024 / 1024;
+    format!("image {name}: larger than {limit} MiB")
+}
+
+fn wrong_type(name: &dyn std::fmt::Display) -> String {
+    format!("image {name}: not a PNG, JPEG, GIF or WebP file")
+}
+
 /// The type is taken from the content, never from the file name.
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -63,22 +72,32 @@ impl Image {
             .and_then(|f| f.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))
             .map_err(|e| format!("image {shown}: {e}"))?;
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return Err(format!(
-                "image {shown}: larger than {} MiB",
-                MAX_IMAGE_BYTES / 1024 / 1024
-            ));
+            return Err(too_large(&shown));
         }
-        let mime = sniff(&bytes)
-            .ok_or_else(|| format!("image {shown}: not a PNG, JPEG, GIF or WebP file"))?;
+        let mime = sniff(&bytes).ok_or_else(|| wrong_type(&shown))?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Ok(Self::new(&name, mime, &bytes))
+    }
+
+    /// An image that is already in memory, such as one pasted into a window.
+    pub fn from_bytes(name: &str, bytes: &[u8]) -> Result<Self, String> {
+        let shown = text::printable(name);
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(too_large(&shown));
+        }
+        let mime = sniff(bytes).ok_or_else(|| wrong_type(&shown))?;
+        Ok(Self::new(name, mime, bytes))
+    }
+
+    fn new(name: &str, mime: &str, bytes: &[u8]) -> Self {
         let mut h = DefaultHasher::new();
         bytes.hash(&mut h);
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        Ok(Self {
-            name: text::clip(&text::printable(&name), 120),
+        Self {
+            name: text::clip(&text::printable(name), 120).to_string(),
             id: format!("img_{:016x}", h.finish()),
             mime: mime.into(),
-            data: base64(&bytes).into(),
-        })
+            data: base64(bytes).into(),
+        }
     }
 
     /// Where the data is stored. `None` when a transcript holds an ID that this

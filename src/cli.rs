@@ -808,9 +808,7 @@ fn build_agent(
 
 /// The user's own command needs no approval, but a deny rule still wins.
 fn set_until(agent: &mut Agent, cmd: &str) -> Result<(), String> {
-    if let Some(rule) = agent.permissions.rules().denied(cmd) {
-        return Err(format!("the check matches the denied command `{rule}`"));
-    }
+    host::check_allowed(&agent.permissions.rules(), cmd)?;
     agent.config.until = Some(cmd.trim().to_string());
     Ok(())
 }

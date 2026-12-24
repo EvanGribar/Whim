@@ -10,7 +10,7 @@ export type FileDiff = { added: number; removed: number; lines: Line[] };
 export type Verification = { status: "verified" | "unverified" | "failed" | "no_changes"; reason: string; test_command: string | null };
 
 export type Event =
-  | { type: "started"; task: string }
+  | { type: "started"; task: string; images: string[] }
   | { type: "text"; delta: string }
   | { type: "generating" }
   | { type: "tool_start"; name: string; summary: string }
@@ -19,23 +19,33 @@ export type Event =
   | { type: "approval"; id: number; capability: string; tool: string; detail: string; diff: FileDiff | null; prefixes: string[] }
   | { type: "notice"; text: string }
   | { type: "done"; status: string; stop_reason: string; final_answer: string; verification: Verification; context_percent: number }
+  | { type: "compacting" }
+  | { type: "compacted"; tokens_before: number; tokens_after: number; context_percent: number; note: string | null }
   | { type: "undone"; restored: string[]; removed: string[]; commands: number; warnings: string[] }
   | { type: "error"; message: string };
 
 export type Setup = { provider: string; base_url: string | null; model: string; folder: string };
-export type Past = { type: "said"; text: string } | { type: "text"; text: string } | { type: "tool"; summary: string };
-export type Opened = { session_id: string; history: Past[] };
+export type Past = { type: "said"; text: string; images: string[] } | { type: "text"; text: string } | { type: "tool"; summary: string };
+export type Opened = { session_id: string; events: Event[] | null; history: Past[] };
 export type SessionEntry = { id: string; title: string; modified: number };
 export type Local = { provider: string; models: string[] };
 export type Mode = "ask" | "allow" | "read";
 export type Choice = "once" | "always" | "deny";
+export type Image = { name: string; data: number[] };
+/** What goes with a task besides its text. */
+export type Options = { images: Image[]; effort: string | null; check: string | null };
 
 export interface Backend {
   getSetup(): Promise<Setup | null>;
   connect(setup: Setup, key: string | null): Promise<Opened>;
   openSession(mode: Mode, id: string | null): Promise<Opened>;
   listSessions(): Promise<SessionEntry[]>;
-  send(task: string): Promise<void>;
+  send(task: string, options: Options): Promise<void>;
+  compact(focus: string | null, effort: string | null): Promise<void>;
+  /** The signed-in ChatGPT account's address. */
+  chatgptAccount(): Promise<string | null>;
+  chatgptLogin(onLink: (url: string) => void): Promise<string>;
+  chatgptLogout(): Promise<void>;
   answer(id: number, choice: Choice, reason: string | null): Promise<void>;
   cancel(): Promise<void>;
   undo(): Promise<void>;
@@ -50,7 +60,18 @@ const tauri: Backend = {
   connect: (setup, key) => invoke("connect", { setup, key }),
   openSession: (mode, id) => invoke("open_session", { mode, id }),
   listSessions: () => invoke("list_sessions"),
-  send: (task) => invoke("send", { task }),
+  send: (task, options) => invoke("send", { task, ...options }),
+  compact: (focus, effort) => invoke("compact", { focus, effort }),
+  chatgptAccount: () => invoke("chatgpt_account"),
+  chatgptLogin: async (onLink) => {
+    const stop = await listen<string>("chatgpt-link", (e) => onLink(e.payload));
+    try {
+      return await invoke<string>("chatgpt_login");
+    } finally {
+      stop();
+    }
+  },
+  chatgptLogout: () => invoke("chatgpt_logout"),
   answer: (id, choice, reason) => invoke("answer", { id, choice, reason }),
   cancel: () => invoke("cancel"),
   undo: () => invoke("undo"),

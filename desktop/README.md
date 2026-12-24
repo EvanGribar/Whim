@@ -19,6 +19,19 @@ Every CI run of the `desktop` workflow uploads `whim-desktop.exe`. It is not
 signed, so Windows asks before running it. It needs the WebView2 runtime, which
 Windows 11 includes.
 
+## In the composer
+
+- Attach, paste or drop images (up to 8 at once, 5 MiB each).
+- **Check** takes a command that runs after each task until it passes, like
+  `--until`. It runs without approval, though deny rules still apply.
+- The effort menu sets the reasoning effort; "Default effort" keeps the config
+  file's.
+- `/compact [focus]`, or the context ring, replaces the conversation with a
+  summary.
+
+For a ChatGPT plan, choose "ChatGPT plan" in setup and continue in the browser.
+The terminal client and the app share that sign-in.
+
 It reads the same config file, environment variables and instruction files as the
 terminal client. API keys typed in the app are kept in Windows Credential Manager,
 one per server, and are never written to a file.
@@ -27,7 +40,7 @@ one per server, and are never written to a file.
 
 - No real model has been run through the app; the test uses a stub server.
 - One task at a time, and the sidebar lists one project's sessions.
-- Images, `/compact`, checking with `--until`, and reasoning effort are not in the app.
-- There is no ChatGPT sign-in in the app; use the terminal client for a ChatGPT plan.
-- A reopened session shows its messages and tool calls, not its diffs or check results.
+- ChatGPT sign-in has not been tried against the real service.
+- A session last used from the terminal reopens with its messages and tool calls
+  only, without diffs or check results.
 - No installer or Store package yet, and the slow first launch is unchecked on a real PC.
