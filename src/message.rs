@@ -61,12 +61,16 @@ pub enum Reasoning {
     /// vLLM, Ollama and OpenRouter.
     #[serde(rename = "reasoning")]
     Plain(String),
+    /// The Responses API's encrypted reasoning items, as a JSON array. Never
+    /// sent to a chat-completions server.
+    #[serde(rename = "reasoning_items")]
+    Items(String),
 }
 
 impl Reasoning {
     pub fn text(&self) -> &str {
         match self {
-            Reasoning::Content(t) | Reasoning::Plain(t) => t,
+            Reasoning::Content(t) | Reasoning::Plain(t) | Reasoning::Items(t) => t,
         }
     }
 
@@ -74,6 +78,8 @@ impl Reasoning {
         match self {
             Reasoning::Content(t) => Reasoning::Content(f(t)),
             Reasoning::Plain(t) => Reasoning::Plain(f(t)),
+            // Ciphertext: editing it would make the server refuse the request.
+            Reasoning::Items(t) => Reasoning::Items(t.clone()),
         }
     }
 }

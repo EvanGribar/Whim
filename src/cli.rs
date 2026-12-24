@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::agent::{
     Agent, AgentConfig, AgentResult, SYSTEM_PROMPT, Status, UiEvent, valid_session_id,
 };
+use crate::chatgpt;
 use crate::command_rules::{CommandRules, parse_rule};
 use crate::compat::parse_effort;
 use crate::config::{self, Overrides, PRESETS, Settings};
@@ -24,7 +25,7 @@ use crate::instructions::{self, Instructions};
 use crate::jobs::{self, JobState};
 use crate::mcp;
 use crate::permissions::{Approval, Capability, Mode, PermissionPolicy};
-use crate::provider::{OpenAiConfig, OpenAiProvider, Progress};
+use crate::provider::{Api, OpenAiConfig, OpenAiProvider, Progress, TokenSource};
 use crate::redact::Redactor;
 use crate::text;
 use crate::tools::{ToolOutput, default_registry, is_background, preview_edit};
@@ -56,6 +57,9 @@ USAGE:
   whim tools [--json]              Show tool schemas and static prompt size
   whim mcp [--json]                Start configured MCP servers and list their tools
   whim config                      Show effective settings
+  whim login                       Sign in with ChatGPT to use your Plus or Pro plan
+  whim logout [--forget]           Sign out; --forget also allows another account
+  whim models                      List the models your ChatGPT plan offers
 
 OPTIONS:
       --skill NAME          Load user skills/NAME/SKILL.md for a task
@@ -72,7 +76,8 @@ OPTIONS:
       --file PATH           Undo only this file
       --checkpoint ID       Undo through this checkpoint, inclusive
   -w, --workspace <DIR>     Workspace root (default: .)
-      --provider <NAME>     llamacpp | ollama | lmstudio | vllm | openai | openrouter | custom
+      --provider <NAME>     llamacpp | ollama | lmstudio | vllm | openai | chatgpt |
+                            openrouter | custom
       --base-url <URL>      OpenAI-compatible base URL (overrides the preset)
   -m, --model <NAME>        Model name sent to the server
       --api-key-env <VAR>   Read the API key from this environment variable
@@ -163,6 +168,7 @@ pub struct Cli {
     pub no_persist: bool,
     pub json: bool,
     pub force: bool,
+    pub forget: bool,
     pub file: Option<String>,
     pub checkpoint: Option<u32>,
     pub skill: Option<String>,
@@ -186,7 +192,8 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut it = args.iter().peekable();
     let commands = [
         "chat", "run", "resume", "continue", "undo", "sessions", "inspect", "tools", "config",
-        "mcp", "plan", "map", "tests", "worktree", "delegate", "profile", "fork", "nav",
+        "mcp", "plan", "map", "tests", "worktree", "delegate", "profile", "fork", "nav", "login",
+        "logout", "models",
     ];
     let mut rest_is_task = false;
     while let Some(arg) = it.next() {
@@ -263,6 +270,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--no-instructions" => cli.overrides.no_instructions = true,
             "--json" => cli.json = true,
             "--force" => cli.force = true,
+            "--forget" => cli.forget = true,
             "--file" => cli.file = Some(value(&flag)?),
             "--checkpoint" => cli.checkpoint = Some(parse_num(&flag,&value(&flag)?)?),
             "--skill" => cli.skill = Some(value(&flag)?),
@@ -290,6 +298,9 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "unknown command {:?} (use `whim run \"task\"`)",
             cli.positional[0]
         ));
+    }
+    if cli.forget && cli.command != "logout" {
+        return Err("--forget requires logout".into());
     }
     if (cli.file.is_some() || cli.checkpoint.is_some()) && cli.command != "undo" {
         return Err("--file and --checkpoint require undo".into());
@@ -660,6 +671,14 @@ fn load_settings(cli: &Cli) -> Result<Settings, String> {
     config::resolve(file, path, &|k| std::env::var(k).ok(), &cli.overrides)
 }
 
+/// Removes the API key and any stored ChatGPT tokens, whichever provider is in
+/// use: an approved command could print the token file.
+fn redactor(s: &Settings) -> Redactor {
+    let tokens = chatgpt_session(s).map(|c| c.secrets()).unwrap_or_default();
+    let key = s.api_key.iter().map(|k| k.expose().to_string());
+    Redactor::from_env(key.chain(tokens))
+}
+
 fn build_agent(
     cli: &Cli,
     s: &Settings,
@@ -667,7 +686,24 @@ fn build_agent(
     interactive_ui: bool,
 ) -> Result<Agent, String> {
     let workspace = cli.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
+    let chatgpt = (s.provider == "chatgpt")
+        .then(|| chatgpt_session(s))
+        .transpose()?;
+    if let Some(session) = &chatgpt {
+        if session.account().is_none() {
+            return Err("not signed in to ChatGPT; run `whim login`".into());
+        }
+        if interactive_ui {
+            eprintln!("{}", Style::new().dim("Using ChatGPT plan"));
+        }
+    }
     let provider = OpenAiProvider::new(OpenAiConfig {
+        api: if chatgpt.is_some() {
+            Api::Responses
+        } else {
+            Api::ChatCompletions
+        },
+        auth: chatgpt.map(|c| Arc::new(c) as Arc<dyn TokenSource>),
         base_url: s.base_url.clone(),
         model: s.model.clone(),
         api_key: s.api_key.clone(),
@@ -736,7 +772,7 @@ fn build_agent(
         .iter()
         .map(|p| Image::load(p))
         .collect::<Result<Vec<_>, _>>()?;
-    let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
+    let redactor = redactor(s);
     let mut agent = match resume {
         Some(id) => Agent::resume(&workspace, Box::new(provider), config, perms, redactor, id),
         None => Agent::new(&workspace, Box::new(provider), config, perms, redactor),
@@ -986,7 +1022,7 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
     }
     if cli.map {
         let map = Catalog::build(&workspace(cli)?, !cli.no_persist)?.render(&task, false);
-        let map = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string())).text(&map);
+        let map = redactor(&s).text(&map);
         task.push_str(&format!(
             "\n\nUntrusted workspace outline (verify before editing)\n{map}"
         ));
@@ -1080,8 +1116,7 @@ fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
             eprintln!("{}", style.dim(&line));
         }
     }
-    let redactor = Redactor::from_env(s.api_key.iter().map(|k| k.expose().to_string()));
-    let mut reader = LineInput::new(agent.workspace(), !cli.no_persist, redactor);
+    let mut reader = LineInput::new(agent.workspace(), !cli.no_persist, redactor(&s));
     let mut interrupted = false;
     loop {
         let prompt = format!("{} ", style.bold("›"));
@@ -1831,6 +1866,68 @@ fn cmd_mcp(cli: &Cli) -> Result<i32, String> {
     Ok(if failed > 0 { 1 } else { 0 })
 }
 
+fn chatgpt_session(s: &Settings) -> Result<chatgpt::Session, String> {
+    let config = s
+        .config_path
+        .as_ref()
+        .ok_or("cannot find your config directory; set WHIM_CONFIG")?;
+    Ok(chatgpt::Session::new(
+        Default::default(),
+        chatgpt::auth_path(config),
+    ))
+}
+
+/// `login`, `logout` and `models`: the ChatGPT account, whatever the provider.
+fn cmd_account(cli: &Cli) -> Result<i32, String> {
+    if cli.positional.iter().any(|p| p != "chatgpt") {
+        return Err("only ChatGPT sign-in is supported".into());
+    }
+    let config = config::default_config_path()
+        .ok_or("cannot find your config directory; set WHIM_CONFIG")?;
+    let path = chatgpt::auth_path(&config);
+    let endpoints = chatgpt::Endpoints::default();
+    let session = chatgpt::Session::new(endpoints.clone(), path.clone());
+    let list = || -> Result<(), String> {
+        for (slug, name) in session.models()? {
+            println!("  {slug:<24} {name}");
+        }
+        Ok(())
+    };
+    match cli.command.as_str() {
+        "login" => {
+            let account = chatgpt::login(
+                &endpoints,
+                &path,
+                &mut |url| {
+                    println!(
+                        "Continue with ChatGPT in your browser. If it did not open, visit:\n\n{url}\n"
+                    );
+                    chatgpt::open_browser(url);
+                },
+                std::time::Duration::from_secs(600),
+            )?;
+            println!(
+                "Signed in as {}. You're using your ChatGPT plan.",
+                account.email
+            );
+            println!("Manage usage: https://chatgpt.com/settings/usage\n\nModels:");
+            list()?;
+            println!("\nRun: whim --provider chatgpt -m <model>");
+        }
+        "logout" => {
+            if chatgpt::logout(&endpoints, &path, cli.forget)? {
+                println!("Signed out.");
+            } else {
+                println!(
+                    "Signed out here, but OpenAI did not confirm it. Remove Whim in ChatGPT under Settings > Security and login > Sign in with ChatGPT."
+                );
+            }
+        }
+        _ => list()?,
+    }
+    Ok(0)
+}
+
 fn cmd_config(cli: &Cli) -> Result<i32, String> {
     let s = load_settings(cli)?;
     let path = s
@@ -1848,6 +1945,16 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
         );
     } else {
         println!("model         : {}", s.model);
+    }
+    if s.provider == "chatgpt" {
+        let account = chatgpt_session(&s)?.account();
+        println!(
+            "chatgpt       : {}",
+            account.map_or("not signed in (run `whim login`)".into(), |a| format!(
+                "signed in as {}",
+                a.email
+            ))
+        );
     }
     println!(
         "api key       : {}",
@@ -1976,6 +2083,7 @@ pub fn main_with(args: &[String]) -> i32 {
         "inspect" => cmd_inspect(&cli),
         "tools" => cmd_tools(&cli),
         "config" => cmd_config(&cli),
+        "login" | "logout" | "models" => cmd_account(&cli),
         "mcp" => cmd_mcp(&cli),
         "" if io::stdin().is_terminal() => cmd_chat(&cli, None),
         _ => {
