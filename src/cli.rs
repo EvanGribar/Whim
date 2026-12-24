@@ -14,6 +14,7 @@ use crate::command_rules::{CommandRules, parse_rule};
 use crate::compat::parse_effort;
 use crate::config::{self, Overrides, PRESETS, Settings};
 use crate::context::{estimate_schema_tokens, estimate_tokens};
+use crate::detect;
 use crate::diff::{Diff, LineKind, diff};
 use crate::events::{load_events, summarize};
 use crate::fileio;
@@ -669,6 +670,28 @@ fn load_settings(cli: &Cli) -> Result<Settings, String> {
     config::resolve(file, path, &|k| std::env::var(k).ok(), &cli.overrides)
 }
 
+/// Settings for a session: the provider and model are detected when not
+/// configured, and the token limits fitted to the server.
+fn load_for_inference(cli: &Cli) -> Result<Settings, String> {
+    let path = config::default_config_path();
+    let file = match &path {
+        Some(p) => config::load_file(p)?,
+        None => None,
+    };
+    let env = |k: &str| std::env::var(k).ok();
+    let signed_in = chatgpt_session(&Settings::default()).is_ok_and(|c| c.account().is_some());
+    let (mut s, notes) = detect::resolve(file, path, &env, &cli.overrides, signed_in)?;
+    let dim = Style::new();
+    for note in notes {
+        eprintln!("{}", dim.dim(&format!("using {}", text::printable(&note))));
+    }
+    s.validate_for_inference()?;
+    if let Some(warning) = detect::apply_limits(&mut s, &|what| eprintln!("{}", dim.dim(what))) {
+        eprintln!("note: {warning}");
+    }
+    Ok(s)
+}
+
 /// Removes the API key and any stored ChatGPT tokens, whichever provider is in
 /// use: an approved command could print the token file.
 pub(crate) fn redactor(s: &Settings) -> Redactor {
@@ -900,8 +923,7 @@ fn cmd_run(cli: &Cli, resume: Option<&str>, task_words: &[String]) -> Result<i32
     if task.trim().is_empty() {
         return Err("a task is required: whim run \"describe the change\"".into());
     }
-    let mut s = load_settings(cli)?;
-    s.validate_for_inference()?;
+    let mut s = load_for_inference(cli)?;
     let plan = cli.command == "plan";
     if let Some(mode) = &cli.route {
         let fast = std::env::var("WHIM_FAST_MODEL").unwrap_or_default();
@@ -975,8 +997,7 @@ fn warn_exec_mode(s: &Settings) {
 }
 
 fn cmd_chat(cli: &Cli, resume: Option<&str>) -> Result<i32, String> {
-    let s = load_settings(cli)?;
-    s.validate_for_inference()?;
+    let s = load_for_inference(cli)?;
     let mut agent = build_agent(cli, &s, resume, true)?;
     install_interrupt_handler();
     let style = Style::new();
@@ -1877,7 +1898,15 @@ fn cmd_config(cli: &Cli) -> Result<i32, String> {
     if let Some(e) = &s.effort {
         println!("effort        : {e}");
     }
-    println!("context_budget: {}", s.context_budget);
+    println!(
+        "context_budget: {}{}",
+        s.context_budget,
+        if s.context_budget_explicit {
+            ""
+        } else {
+            " (fallback; fitted to the server when a session starts)"
+        }
+    );
     if !s.test_commands.is_empty() {
         println!("test_commands : {}", s.test_commands.join(" | "));
     }

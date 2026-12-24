@@ -62,6 +62,8 @@ pub(crate) struct Compat {
     completion_tokens: bool,
     pub no_temperature: bool,
     pub no_seed: bool,
+    /// The model's largest reply, once it has refused a bigger request.
+    pub max_output: Option<u32>,
 }
 
 impl Compat {
@@ -85,6 +87,13 @@ impl Compat {
             return Some("the model expects max_completion_tokens; using that instead");
         }
         // "must be between 0 and 1" is a wrong value, which the user should see.
+        if self.max_output.is_none()
+            && (names(&d, "max_tokens") || names(&d, "max_completion_tokens"))
+            && let Some(n) = output_cap(&d)
+        {
+            self.max_output = Some(n);
+            return Some("the model allows a smaller reply than requested; lowering the limit");
+        }
         let refused = [
             "unsupported",
             "not support",
@@ -107,6 +116,27 @@ impl Compat {
         }
         None
     }
+}
+
+/// The number in "supports at most N completion tokens" or "less than or equal
+/// to N". A prompt that does not fit the window is worded differently.
+fn output_cap(detail: &str) -> Option<u32> {
+    let number = |s: &str| {
+        let digits: String = s
+            .trim_start_matches([' ', '`', '\''])
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<u32>().ok().filter(|n| *n > 0)
+    };
+    if detail.contains("completion tokens")
+        && let Some((_, rest)) = detail.split_once("at most")
+    {
+        return number(rest);
+    }
+    detail
+        .split_once("less than or equal to")
+        .and_then(|(_, rest)| number(rest))
 }
 
 /// `param` occurs in `text` as a whole word.
@@ -294,5 +324,24 @@ mod tests {
         assert!(!is_claude("openai/gpt-6") && !is_claude("claude-local.gguf"));
         assert_eq!(parse_effort(" High ").unwrap(), "high");
         assert!(parse_effort("hard").is_err());
+    }
+
+    #[test]
+    fn lowers_the_reply_limit_to_what_the_model_allows() {
+        let mut c = Compat::default();
+        let openai = "max_tokens is too large: 8192. This model supports at most 4096 completion tokens, whereas you provided 8192.";
+        assert!(c.adapt(400, openai).is_some());
+        assert_eq!(c.max_output, Some(4096));
+        let mut c = Compat::default();
+        assert!(
+            c.adapt(400, "`max_tokens` must be less than or equal to `2048`")
+                .is_some()
+        );
+        assert_eq!(c.max_output, Some(2048));
+        // A prompt that does not fit is compacted instead.
+        let mut c = Compat::default();
+        let overflow =
+            "max_tokens is too large: 8192. This model's maximum context length is 4096 tokens";
+        assert!(c.adapt(400, overflow).is_none());
     }
 }

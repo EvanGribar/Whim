@@ -41,7 +41,7 @@ There is no budget for signing certificates. The [Store re-signs MSIX packages f
 | Item | Done when |
 |---|---|
 | Validate real providers end to end, hosted and local | At least one of each completes a multi-file task with tool calls, and the defects found are fixed. A local llama.cpp server has done so on Linux; no hosted provider or ChatGPT plan has |
-| Replace research-era defaults (`llamacpp` fallback, 12,288-token context, 1,024 max tokens) | A new user with only an API key or a running local server gets a working setup without tuning |
+| Replace research-era defaults (`llamacpp` fallback, 12,288-token context, 1,024 max tokens) | Done: provider, local model and token limits are [detected](../README.md#token-limits). Hosted providers still need a model name. Checked live against llama.cpp and Ollama only |
 | Close known defects ([#4](https://github.com/EvanGribar/Whim/issues/4): HTTP cancel leaves a worker thread) | Regression test passes on all three systems |
 | First binary release (the workflow exists, no tag yet) | Archives and checksums download and run on all three systems |
 | Daily use on Windows and macOS | A week of real tasks, with the problems found filed or fixed |

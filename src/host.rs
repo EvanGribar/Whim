@@ -19,6 +19,7 @@ use crate::cli;
 use crate::command_rules::CommandRules;
 use crate::config::Settings;
 use crate::context::ContextBudget;
+use crate::detect;
 use crate::diff::{Diff, LineKind};
 use crate::events::load_events;
 use crate::image::{Image, MAX_IMAGES};
@@ -39,6 +40,9 @@ pub fn assemble(
     resume: Option<&str>,
     persist: bool,
 ) -> Result<(Agent, Instructions), String> {
+    let mut s = s.clone();
+    detect::apply_limits(&mut s, &|_| {});
+    let s = &s;
     let chatgpt = (s.provider == "chatgpt")
         .then(|| cli::chatgpt_session(s))
         .transpose()?;
