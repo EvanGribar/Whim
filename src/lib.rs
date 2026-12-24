@@ -13,6 +13,7 @@ pub mod context;
 pub mod diff;
 pub mod events;
 pub mod fileio;
+pub mod host;
 pub mod image;
 pub mod input;
 pub mod instructions;

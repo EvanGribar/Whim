@@ -25,8 +25,8 @@ User experience decides whether a product gets used, so the desktop app is a top
 | Item | Done when |
 |---|---|
 | Design the main flows: setup, a task, approvals, diffs, undo, sessions | The screens are agreed before the app is built |
-| A stable interface between the runtime and a UI (streamed events, approvals, cancel) | The app drives the same agent loop as the CLI, with the same permission rules |
-| Choose the UI framework (Tauri is one candidate, since the runtime is Rust) | A small prototype has measured size, memory and startup time |
+| A stable interface between the runtime and a UI ([`whim::host`](../src/host.rs)) | Done: the app and the CLI build the same agent, with the same permission rules |
+| UI framework: Tauri 2, chosen on 2026-12-24 ([measurements](../prototypes/desktop-shell/README.md)) | Done. The slow first launch still needs checking on a real PC |
 | First usable app | A new user can set up a provider and complete a task without a terminal |
 | Microsoft Store release, as an MSIX package | The app installs from the Store on a clean Windows machine |
 
