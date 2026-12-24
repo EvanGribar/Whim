@@ -42,11 +42,15 @@ fn fake_model_server(bodies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
-        for body in bodies {
+        let mut bodies = bodies.into_iter();
+        let mut next = bodies.next();
+        while let Some(body) = &next {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
             let mut len = 0usize;
             loop {
                 let mut line = String::new();
@@ -57,6 +61,13 @@ fn fake_model_server(bodies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
                 if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = v.trim().parse().unwrap();
                 }
+            }
+            // Questions about the server's limits are not part of the script.
+            if request_line.starts_with("GET ") {
+                let none =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(none.as_bytes()).unwrap();
+                continue;
             }
             let mut buf = vec![0; len];
             reader.read_exact(&mut buf).unwrap();
@@ -69,6 +80,7 @@ fn fake_model_server(bodies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
                 b.len()
             );
             stream.write_all(resp.as_bytes()).unwrap();
+            next = bodies.next();
         }
     });
     (format!("http://{addr}/v1"), seen)

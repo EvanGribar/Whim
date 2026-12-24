@@ -10,6 +10,7 @@ pub mod command_rules;
 pub mod compat;
 pub mod config;
 pub mod context;
+pub mod detect;
 pub mod diff;
 pub mod events;
 pub mod fileio;

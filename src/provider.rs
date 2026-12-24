@@ -780,7 +780,11 @@ impl OpenAiProvider {
                 m.remove("reasoning_items");
             }
         }
-        payload[self.compat.max_tokens_field()] = json!(self.cfg.max_tokens);
+        payload[self.compat.max_tokens_field()] = json!(
+            self.compat
+                .max_output
+                .map_or(self.cfg.max_tokens, |cap| cap.min(self.cfg.max_tokens))
+        );
         if !self.compat.no_temperature {
             payload["temperature"] = json!(self.cfg.temperature);
         }
